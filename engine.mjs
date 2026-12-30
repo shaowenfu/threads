@@ -62,7 +62,7 @@ export function createEngine(state, save, run, engines) {
   function context(t,job) {
     const input=messages.get(job.messageId)
     // Legacy reports may include truncated worker replies and raw exception text.
-    const history=t.messages.filter(m=>m!==input&&!m.waiting&&m.status==='completed'&&
+    const history=t.messages.filter(m=>m!==input&&!m.waiting&&!m.stale&&m.status==='completed'&&
       (m.kind==='input'||m.kind==='reply'||m.kind==='report'&&m.shareable===true))
     let budget=12000
     const recent=[]
@@ -168,7 +168,7 @@ export function createEngine(state, save, run, engines) {
       if(t.id){
         const summary=validText(out.summary)?out.summary.trim().slice(0,360):'已完成，打开原会话查看结果'
         record(threads[0],threadName(t),(stale?'〔旧版记忆〕':'')+summary,
-          {kind:'report',link:t.id,targetMessageId:result.id,shareable:true})
+          {kind:'report',stale,version:ctx.version,link:t.id,targetMessageId:result.id,shareable:true})
       }
       if(stale)record(t,'系统','执行期间项目记忆发生变化，请核对这条结果。')
       dispatch(t,job,out,stale)
@@ -203,10 +203,19 @@ export function createEngine(state, save, run, engines) {
       return op==='new'&&r.targetId!=null?r.targetId:id
     }
     check(typeof text==='string' && text.length<=10000,'单次最多 10000 字符')
-    if(op==='memory'){
-      check(version===state.version,'记忆已有更新，请重新打开后编辑')
-      state.memory=text
-      state.version++
+    if(op==='memory'||op==='settings'){
+      const changed=text!==state.memory
+      check(!changed||version===state.version,'记忆已有更新，请重新打开后编辑')
+      if(op==='settings'){
+        check(validText(data.title),'请输入项目名')
+        check(engines.includes(engine),'执行器不可用')
+        state.title=data.title.trim().slice(0,50)
+        state.worker=engine
+      }
+      if(changed){
+        state.memory=text
+        state.version++
+      }
     }else if(op==='title'){
       check(text.trim(),'请输入项目名')
       state.title=text.trim().slice(0,50)

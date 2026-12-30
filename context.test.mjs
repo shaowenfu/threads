@@ -46,3 +46,32 @@ test('old raw reports and title-derived senders stay local when loading v0.1',as
   assert.doesNotMatch(JSON.stringify(sent),/PRIVATE/)
   assert.equal(legacy.threads[0].messages[0].text,'PRIVATE_BODY')
 })
+
+for(const changed of [false,true])test('settings and live work, rules changed = '+changed,async()=>{
+  const state={threads:[],worker:'demo',memory:'3 秒',version:0}
+  const pending=Promise.withResolvers(), inputs=[]
+  const {act}=createEngine(state,()=>{},async(_,c)=>{
+    inputs.push(c)
+    if(c.request==='start')return pending.promise
+    return {reply:'OK'}
+  },['demo','api'])
+  act({op:'new',text:'target'})
+  const id=act({op:'new',text:'start'})
+  act({op:'send',id,text:'queued'})
+  const settings={op:'settings',title:'改名',engine:'api',version:0,text:changed?'5 秒':'3 秒'}
+  act(settings)
+  act(settings)
+  assert.equal(state.version,Number(changed))
+  if(changed)assert.throws(()=>act({...settings,title:'冲突',text:'7 秒'}))
+  assert.equal(state.title,'改名')
+  pending.resolve({reply:'SENSITIVE_RESULT',summary:'OLD_REPORT',actions:[{to:1,text:'follow-up'}]})
+  await flush()
+  act({op:'send',text:'review'})
+  await flush()
+  assert.equal(inputs.filter(c=>c.request==='follow-up').length,Number(!changed))
+  const queued=inputs.find(c=>c.request==='queued')
+  assert.equal(queued.memory,settings.text)
+  assert.equal(JSON.stringify(queued).includes('SENSITIVE_RESULT'),!changed)
+  assert.equal(JSON.stringify(inputs.at(-1)).includes('OLD_REPORT'),!changed)
+  assert.match(JSON.stringify(state.threads[id]),/SENSITIVE_RESULT/)
+})

@@ -95,9 +95,7 @@ function route(text){
 }
 $('save').onclick=async()=>{try{
  if(!$('title').value.trim())throw Error('请填写项目名')
- await act('memory',{text:$('memo').value,version})
- await act('worker',{engine:$('worker').value})
- await act('title',{text:$('title').value});$('settings').close()
+ await act('settings',{text:$('memo').value,version,engine:$('worker').value,title:$('title').value});$('settings').close()
 }catch(e){alert(e.message)}}
 $('go').onclick=async()=>{try{
  const next=await act($('target').hidden?'new':'relay',{text:$('brief').value,to:Number($('target').value)})

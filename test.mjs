@@ -25,14 +25,16 @@ test('Coordinator stays usable while two workers are busy. Only summaries reach 
   assert.ok(!JSON.stringify(t[0]).includes('private'))
   assert.equal(calls[2].recent.length,0)
 })
-test('Fresh memory on dequeue, stale results marked and follow-up sees preceding reply',async()=>{
+test('Fresh memory on dequeue, stale results marked and follow-up sees only valid replies',async()=>{
   const {act,t,calls}=setup(async c=>{await wait(5);return {reply:'done '+c.request}})
   act({op:'new',text:'a'});act({op:'send',id:1,text:'b'})
   act({op:'memory',text:'新',version:0})
   assert.throws(()=>act({op:'memory',text:'并发改动',version:0}))
   await wait(30)
   assert.equal(calls[1].memory,'新')
-  assert.equal(calls[1].recent.at(-1).text,'done a')
+  assert.ok(!calls[1].recent.some(m=>m.text==='done a'))
+  act({op:'send',id:1,text:'c'})
+  assert.equal(calls[2].recent.at(-1).text,'done b')
   assert.ok(t[1].messages[2].stale)
 })
 test('Switch engine without changing thread, relay has no infinite loops',async()=>{
