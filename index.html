@@ -73,6 +73,12 @@ header strong{font-size:16px;font-weight:600}
 .workerBar{padding:10px 12px;border-bottom:1px solid var(--line)}
 #chooseWorker{font-weight:550;text-overflow:ellipsis}
 #back,#hideWorkers{font-size:19px;padding:0 7px}
+dialog:has(.delivery){width:min(760px,94vw)}
+.branchName{overflow-wrap:anywhere}
+.patch{margin:0;font:12px/1.6 ui-monospace,monospace;white-space:pre;overflow:auto;padding:0}
+.patch div{padding:0 10px;min-width:100%;width:max-content}
+.added{color:#275c3b;background:#e7f5e8}
+.removed{color:#9a3129;background:#fcece8}
 #workspace{padding:6px 12px;border-bottom:1px solid var(--line)}
 #branch{font:12px monospace;text-align:left;color:var(--accent)}
 #development.enabled{color:var(--accent);background:#b4523210}
@@ -237,7 +243,7 @@ footer button{padding-inline:7px}
       <select id="chooseWorker" class="grow" aria-label="切换子会话"></select>
       <small id="workerState"></small>
     </div>
-    <div id="workspace" hidden class="row"><button id="branch" class="ellipsis grow"></button></div>
+    <div id="workspace" hidden class="row"><button id="branch" class="ellipsis grow"></button><button id="changes" class="outline">查看改动</button></div>
     <div id="workerFeed" class="feed" role="log" aria-label="子会话消息"></div>
     <section class="compose">
       <div class="box">
@@ -300,7 +306,7 @@ function options(control,choices,value){
   for(const [key,text] of choices)control.add(new Option(text,key))
   control.value=value
 }
-const engineOptions=(worker=false)=>engines.filter(k=>!state?.development||k==='codex').map(key=>[key,engineName(key,worker)])
+const engineOptions=(worker=false,selected)=>engines.filter(k=>!state?.development||k==='codex'||k===selected).map(key=>[key,engineName(key,worker)])
 let hideNotice
 function notify(text){
   clearTimeout(hideNotice)
@@ -464,6 +470,80 @@ function development(){
   el(fields,'p',enabled?'主会话只读。你或 Coordinator 派给 Codex 子会话的任务可以在独立 Git 工作区修改文件、运行命令和测试，可能产生费用。':'后续调用恢复只读，保留已有分支和未提交改动。')
   if(enabled)el(fields,'small','仅对可信仓库启用。工作区从当前 HEAD 创建，不含未提交改动。此设置持续生效直至手动关闭。主会话和新子会话默认执行器都需选择 Codex。')
 }
+const stages={testing:'正在测试',reviewing:'Codex 复核中',committing:'正在提交'}
+const verdicts={approved:'复核通过',changes:'需修改',failed:'验收失败',committed:'已提交',interrupted:'已中断'}
+function pendingReview(id){
+  panel('验收进度','停止验收',()=>act('cancelCheck',{id}))
+  const callback=submit
+  const progress=el(fields,'div','','preview')
+  el(fields,'small','关闭窗口后仍会继续。可在子会话分支旁查看结果。')
+  async function update(){
+    if(!modal.open||callback!==submit)return
+    const t=thread(id)
+    if(!t.checking){
+      try{await viewChanges(id,callback)}
+      catch(e){if(callback===submit){closeModal();warn(e)}}
+      return
+    }
+    progress.textContent=stages[t.checking]+'…'
+    setTimeout(update,500)
+  }
+  update()
+}
+async function viewChanges(id,prior){
+  if(thread(id).checking)return pendingReview(id)
+  const preview=await act('changes',{id})
+  if(current!==id||(prior&&prior!==submit)||(!prior&&modal.open))return
+  const t=thread(id),v=t.verification
+  const ready=state.development&&t.engine==='codex'&&preview.files.length
+  const commit=preview.approved&&ready
+  panel('工作区改动',!ready?'关闭':commit?'确认提交到分支':'测试并复核',async()=>{
+    if(!ready)return
+    const token=preview.token
+    if(commit){
+      const result=await act('commit',{id,token,message:$('commitMessage').value})
+      notify(result.warning||'已提交至任务分支 · '+result.commit.slice(0,8))
+    }else{
+      await act('verify',{id,token})
+      pendingReview(id)
+    }
+  })
+  fields.classList.add('delivery')
+  el(fields,'small',preview.branch+' · '+preview.head.slice(0,8),'branchName')
+  if(!preview.files.length){
+    el(fields,'p','工作区没有未提交改动。')
+    if(t.lastCommit)el(fields,'small','上次提交 · '+t.lastCommit.commit.slice(0,10))
+  }
+  if(preview.files.length){
+    el(fields,'h3',preview.files.length+' 个文件 · '+preview.files.join('、'),'branchName')
+    const patch=el(fields,'pre','','preview patch')
+    for(const line of preview.diff.split('\n')){
+      el(patch,'div',line||' ',line.startsWith('+')?'added':line.startsWith('-')?'removed':'')
+    }
+  }
+  if(v?.token===preview.token||(!preview.files.length&&v?.commit===preview.head)){
+    if(v.tests)el(fields,'strong','通过测试 '+v.tests.pass+' / '+v.tests.tests+' · 跳过 '+v.tests.skipped,v.tests.passed?'good':'bad')
+    if(v.tests){
+      const evidence=el(fields,'details')
+      el(evidence,'summary','运行记录 · Node '+v.tests.node)
+      for(const run of [v.tests.focused,v.tests].filter(Boolean)){
+        el(evidence,'div',run.command+'\n通过 '+run.pass+' / '+run.tests+' · 退出码 '+run.exit,'preview')
+      }
+    }
+    if(v.tests?.log)el(fields,'div',v.tests.log,'preview')
+    if(v.reply)el(fields,'div','Codex 独立复核 · '+(v.status==='committed'?'已通过并提交':verdicts[v.status])+'\n'+v.reply,'preview')
+    if(v.error)el(fields,'p',v.error,'bad')
+    if(v.status==='approved'&&!preview.approved)el(fields,'small','任务已变化，请重新验收。','warn')
+  }
+  if(!preview.files.length)return
+  if(!ready)el(fields,'small','启用 Codex 开发模式后可运行验收。')
+  else if(commit){
+    const message=field('commitMessage','提交说明')
+    message.required=true
+    message.maxLength=500
+    el(fields,'small','仅提交本次复核的文件到当前子会话分支。不会推送或合并到主分支。')
+  }else el(fields,'small','仅在信任代码时继续。将在本机直接执行根目录 test.mjs 和 *.test.mjs，变更的测试文件还会单独执行。测试可访问本机环境。通过后由新的只读 Codex 复核，会使用账号额度。','warn')
+}
 function workspaceDetails(){
   const w=thread(current).workspace
   panel('Git 工作区','关闭',()=>{})
@@ -512,7 +592,7 @@ function navItem(t){
   const box=el(button,'span','','grow'),status=statusOf(t)
   el(box,'span',workerName(t),'title ellipsis').title=workerName(t)
   const line=el(box,'small','','ellipsis')
-  el(line,'span',pending(t).length?'待回复 '+pending(t).length:statusText[status],pending(t).length?'warn':tone(status))
+  el(line,'span',pending(t).length?'待回复 '+pending(t).length:stages[t.checking]||statusText[status],pending(t).length?'warn':tone(status))
   el(line,'span',' · '+engineName(t.engine,!!t.id)+(t.queue.length?' · 排队 '+t.queue.length:''))
   if(t.busy||t.queue.length||t.outgoing){
     const halt=action(bar,'停止',()=>stop(t),'quickStop')
@@ -521,14 +601,14 @@ function navItem(t){
 }
 function renderControls(t){
   const status=$(t.id?'workerState':'threadState')
-  status.textContent=statusText[statusOf(t)]+(t.queue.length?' · 排队 '+t.queue.length:'')
+  status.textContent=(stages[t.checking]||statusText[statusOf(t)])+(t.queue.length?' · 排队 '+t.queue.length:'')
   status.className=tone(statusOf(t))
   $(t.id?'workerStop':'stop').hidden=!t.busy&&!t.queue.length&&!t.outgoing
   const count=t.brief?.refs?.length
   $(t.id?'workerContext':'context').textContent=count?'引用 '+count:'引用'
   const select=$(t.id?'workerEngine':'engine')
-  options(select,engineOptions(!!t.id),t.engine)
-  select.disabled=!!t.busy
+  options(select,engineOptions(!!t.id,t.engine),t.engine)
+  select.disabled=!!t.busy||!!t.checking
   $(t.id?'workerInput':'input').placeholder=t.busy?'发送下一条消息，按顺序处理…':t.id?'继续这项任务…':'讨论需求，或交给子会话处理…'
 }
 function renderWorkers(switched){
@@ -545,7 +625,10 @@ function renderWorkers(switched){
     if(t.workspace){
       $('branch').textContent='分支 · '+t.workspace.branch.split('/').map(x=>x.length>12?x.slice(0,8):x).join('/')
       $('branch').title=t.workspace.path
+      $('changes').disabled=t.busy||t.checking==='committing'
+      $('changes').textContent=stages[t.checking]||verdicts[t.verification?.status]||'查看改动'
     }
+    $('workerInput').disabled=$('workerSend').disabled=!!t.checking
     renderControls(t)
     renderFeed(t,$('workerFeed'),switched)
     return
@@ -558,7 +641,7 @@ function renderWorkers(switched){
   nav.scrollTop=top
   $('noWorkers').hidden=!!workers.length
   $('sidebarInfo').hidden=!workers.length
-  const working=workers.filter(x=>x.busy).length, waiting=workers.reduce((n,x)=>n+pending(x).length,0)
+  const working=workers.filter(x=>x.busy||x.checking).length, waiting=workers.reduce((n,x)=>n+pending(x).length,0)
   $('sidebarInfo').textContent=working+' 运行中 · '+waiting+' 待回复'
 }
 function render(switched=false){
@@ -656,6 +739,7 @@ async function send(here,example){
 
 // A single modal for the infrequent actions. Never update its draft while polling.
 function panel(title,confirm,callback){
+  fields.classList.remove('delivery')
   fields.replaceChildren()
   $('caption').textContent=title
   $('go').textContent=confirm
@@ -913,6 +997,7 @@ $('addProject').onclick=addProject
 $('repository').onclick=repository
 $('development').onclick=development
 $('branch').onclick=workspaceDetails
+$('changes').onclick=()=>viewChanges(current).catch(warn)
 $('name').onclick=$('memory').onclick=()=>{drawer(false);settings()}
 $('toggle').onclick=()=>drawer(true)
 $('shade').onclick=$('hideSide').onclick=()=>drawer(false)

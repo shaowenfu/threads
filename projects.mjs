@@ -3,6 +3,7 @@ import {existsSync,mkdirSync,readdirSync,readFileSync,renameSync,writeFileSync} 
 import {join} from 'node:path'
 import {ensureWorktree,inspectWorktree} from './worktrees.mjs'
 import {repositoryRoot} from './repository.mjs'
+import {createDelivery} from './verification.mjs'
 import {createEngine} from './engine.mjs'
 
 // Selection belongs to each browser tab. Never use a request value as a path.
@@ -29,6 +30,7 @@ export function openProjects(dir,run,engines){
     const workspace=threadId=>({repo:state.repository,root:join(dir,'worktrees'),projectId:id,threadId})
     async function execute(engine,context,signal,{sourceId,depth}){
       const repo=state.repository
+      if(state.development&&engine!=='codex')throw Error('开发模式仅支持 Codex')
       if(engine!=='codex')return run(engine,context,signal,{repo})
       if(repo&&repositoryRoot(repo)!==repo)throw Error('仓库路径已变化，请检查项目设置')
       if(!context.id){
@@ -41,6 +43,7 @@ export function openProjects(dir,run,engines){
         throw Error('工作区记录与当前分支不一致，请人工检查')
       }
       t.workspace=work
+      delete t.verification
       // Linked messages carry peer text. Only direct user tasks and coordinator assignments can write.
       const writable=!!state.development&&!context.question&&!context.answerTo&&
         (depth===0||depth===1&&sourceId===0)
@@ -53,10 +56,15 @@ export function openProjects(dir,run,engines){
       state.threads[0].engine='codex'
       save()
     }
-    projects.set(id,{...app,act(data){
+    const delivery=createDelivery({state,save,workspace,run})
+    projects.set(id,{...app,delivery,act(data){
+      if(state.threads.some(t=>t.checking==='committing')&&['settings','memory','brief','note','checkpoint'].includes(data.op)){
+        throw Error('提交期间请勿变更项目资料')
+      }
+      if(state.threads.find(t=>t.id===(data.id??0))?.checking)throw Error('该子会话正在验收，请稍后再试')
       if(data.op==='development'){
         if(typeof data.enabled!=='boolean'||!state.repository||data.repository!==state.repository)throw Error('请确认绑定的仓库')
-        if(state.threads.some(t=>t.busy||t.queue.length))throw Error('请等待任务结束后再切换开发模式')
+        if(state.threads.some(t=>t.busy||t.queue.length||t.checking))throw Error('请等待任务结束后再切换开发模式')
         if(data.enabled){
           if(state.threads[0].engine!=='codex'||state.worker!=='codex')throw Error('请先将主会话和新子会话默认执行器设为 Codex')
           if(repositoryRoot(state.repository)!==state.repository)throw Error('请检查仓库路径')
@@ -70,7 +78,7 @@ export function openProjects(dir,run,engines){
       }
       if(data.op==='bindRepository'){
         if(state.repository)throw Error('项目已绑定仓库，请新建项目使用其他仓库')
-        if(state.threads.some(t=>t.busy||t.queue.length))throw Error('请等待任务结束后再绑定仓库')
+        if(state.threads.some(t=>t.busy||t.queue.length||t.checking))throw Error('请等待任务结束后再绑定仓库')
         state.repository=repositoryRoot(data.repository)
         save()
         return 0
@@ -93,7 +101,7 @@ export function openProjects(dir,run,engines){
     },
     etag:id=>id+'-'+revision,
     list:()=>Array.from(projects,([id,{state}])=>({id,title:state.title,
-      busy:state.threads.some(t=>t.busy)})),
+      busy:state.threads.some(t=>t.busy||t.checking)})),
     create(title,{repository,engine}={}){
       title=projectTitle(title)
       if(engine!==undefined&&engine!=='demo'&&!(engine==='codex'&&engines.includes(engine)))throw Error('执行器不可用')

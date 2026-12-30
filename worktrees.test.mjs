@@ -183,3 +183,36 @@ test('Codex assignments write only in their own checkout and peer messages remai
   assert.equal(calls.at(-1).options.writable,false)
   assert.equal(calls.at(-1).options.repo,app.state.threads[1].workspace.path)
 })
+
+test('development refuses previous providers and retains the source of a retried assignment',async t=>{
+  const {openProjects}=await import('./projects.mjs')
+  const {setTimeout:sleep}=await import('node:timers/promises')
+  const {repo,root}=await fixture(t)
+  const modes=[]
+  const store=openProjects(join(root,'..','data'),async(engine,c,signal,options)=>{
+    if(engine==='demo')return {reply:'existing'}
+    if(!c.id)return {reply:'sent',actions:[{to:1,text:'legacy'},{to:'new',text:'implement'}]}
+    modes.push(options.writable)
+    if(modes.length===1)throw Error('temporary failure')
+    return {reply:'done'}
+  },['demo','codex'])
+  const app=store.get(store.create('Dev',{repository:repo,engine:'codex'}))
+  app.act({op:'worker',engine:'demo'})
+  app.act({op:'new',text:'old thread'})
+  await sleep(0)
+  app.act({op:'worker',engine:'codex'})
+  app.act({op:'development',enabled:true,repository:repo})
+  app.act({op:'send',text:'assign'})
+  await sleep(0)
+  const target=app.state.threads[2]
+  const wait=async()=>{
+    for(let i=0;i<500&&target.busy;i++)await sleep(10)
+    assert.equal(target.busy,false)
+  }
+  await wait()
+  assert.ok(app.state.receipts.some(r=>r.targetId===1&&r.status==='rejected'))
+  const input=target.messages.find(m=>m.status==='failed'&&m.kind==='input')
+  app.act({op:'retry',id:2,messageId:input.id})
+  await wait()
+  assert.deepEqual(modes,[true,true])
+})

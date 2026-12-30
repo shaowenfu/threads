@@ -35,6 +35,9 @@ const server=createServer(async(req,res)=>{
     for await(const chunk of req){body+=chunk;if(body.length>50000)throw Error('请求太长')}
     const data=JSON.parse(body)
     if(data.op==='createProject')return res.end(JSON.stringify({project:projects.create(data.title,data)}))
+    if(['changes','verify','commit','cancelCheck'].includes(data.op)){
+      return res.end(JSON.stringify(await app.delivery(data)))
+    }
     const id=app.act(data)
     if(data.op==='preview')return res.end(JSON.stringify({id:data.id??0,preview:id}))
     res.end(JSON.stringify({id,receipt:app.receipt(data.requestId)}))

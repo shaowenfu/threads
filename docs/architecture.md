@@ -77,3 +77,11 @@ Run `node --test test.mjs *.test.mjs` with Node.js 24. The tests use synthetic d
 ## Codex execution roles
 
 The caller passes the checkout and permissions separately from the prompt. Ordinary turns and the Coordinator use read-only CLI processes. An implementation turn requires a positive worker ID, an explicit checkout and a server-side write grant. It uses `workspace-write`, with ten minutes for edits and local tests. A separate review call stays read-only and returns only a verdict and explanation. A reply cannot turn on a permission or grant itself a commit. Cancellation signals the CLI process group on Unix or uses taskkill on Windows. Local commands, temporary files and account access still depend on the installed CLI and OS.
+
+## Development and acceptance
+
+[repository.mjs](../repository.mjs) validates a local Git root. [worktrees.mjs](../worktrees.mjs) creates a linked checkout at the source HEAD and validates its registration, owner record, branch and ancestry on reuse. A server-side project setting authorizes writes. The engine passes the source ID and routing depth separately from the prompt. Direct tasks and coordinator assignments can write. Relays from peers, questions and linked continuations stay read-only.
+
+[verification.mjs](../verification.mjs) receives explicit UI actions outside the model routing protocol. The user first previews a patch, then requests local tests and a separate read-only Codex review. Test files run directly under the server account. Only run trusted code. A worker under review declines new work while the Coordinator and other workers remain available. A restart interrupts pending verification. A changed task, rules, history cutoff or Git snapshot invalidates approval.
+
+[changes.mjs](../changes.mjs) uses a temporary index to preview new files without staging them in the working index. The approval token covers the checkout, branch, HEAD, status and patch. On confirmation the server checks the snapshot and repository hooks before updating only the worker ref conditional on its expected HEAD. No remote push or integration runs from the web UI.

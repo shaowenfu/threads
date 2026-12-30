@@ -52,6 +52,17 @@ Bind a trusted repository with a commit. Keep the Threads data directory outside
 
 The Coordinator stays read-only. Direct user tasks and Coordinator assignments run in separate Codex worker checkouts under `THREADS_HOME/worktrees`, on branches named `threads/<project>/<thread>`. They start at committed HEAD and never import unstaged changes from the source checkout. Click the branch to see its directory and base. Peer questions and linked replies are read-only. Switching off development preserves files and branches. Git worktrees share repository metadata and do not isolate credentials or the OS.
 
+### Review and commit a worker branch
+
+1. Ask the Coordinator to create a worker for a fix and regression test. Continue the same task on that worker. Start a new thread for unrelated work. Existing branches do not sync to the source automatically.
+2. Open the worker on the right and choose **查看改动** beside the branch. Inspect the patch before choosing **测试并复核**. **Tests run directly under the local server account with access to files and the network. Only run trusted code.** Node.js 24 runs root-level `test.mjs` and `*.test.mjs` files, with a separate focused run for changed tests.
+3. On success a fresh read-only Codex call receives the task, patch and test evidence. Closing the dialog leaves verification running. Follow up in the worker to address requested changes, then verify again.
+4. After approval, enter a message and confirm the commit. Git 2.36+ and a configured Git identity are required. The UI commits only to the worker branch without pushing or merging. Changes to the patch, staging, branch or task context require a fresh review.
+
+The preview limit is 48 KiB. Partial staging, sensitive files, binary data, links and submodules may require manual handling in Git. Check for secrets yourself.
+
+![Test evidence and independent review using a synthetic fixture](docs/review.png)
+
 ## Local data and limits
 
 The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. The default project keeps `~/.threads-local/project.json`. Additional projects use separate plaintext files under `projects/` in the same directory. Set `THREADS_HOME` to change the root and run only one server per directory. Projects have separate messages, rules, notes and queues. Set a trusted absolute Git root in **新建项目** or **绑定仓库**. Each project keeps its binding. Create another project to use a different checkout. Existing projects without a binding retain the legacy `THREADS_REPO` fallback. New projects without a binding use a temporary folder. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.

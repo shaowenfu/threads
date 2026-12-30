@@ -199,8 +199,10 @@ export function createEngine(state, persist, run, engines) {
       else if(text.length>limit)reason='消息超过 '+limit+' 字符，请缩短后重发'
       else if(creating&&!engines.includes(worker))reason='默认执行器不可用'
       else if(!creating&&!dest)reason='目标会话不存在'
+      else if(state.development&&(creating?worker:dest.engine)!=='codex')reason='开发模式仅支持 Codex，请先切换目标会话'
       else if(op!=='send'&&op!=='retry'&&dest===source)reason='不能转发给自己'
       else if(op==='ask'&&(!source.id||!dest.id))reason='仅支持子会话之间提问'
+      else if(dest?.checking)reason='目标正在验收，请稍后再试'
       else if(dest?.queue.length>=12)reason='目标排队已满，稍后重试'
     }
     const draft={}
@@ -329,7 +331,10 @@ export function createEngine(state, persist, run, engines) {
         check(t.messages.indexOf(m)>=(t.historyStart??0),'旧答复已排除，请重新提问')
         deliver(find(m.sourceId),{op,to:id,text:m.text,replyTo:m.replyTo,requestId,retryOf:m.id,depth:2})
       }else if(m.ask)deliver(find(m.sourceId),{op:'ask',to:id,text:m.text,requestId,retryOf:m.id,depth:2})
-      else deliver(t,{op,to:id,text:m.text,requestId,retryOf:m.id,depth:m.depth??2})
+      else {
+        const source=m.depth===1&&m.sourceId===0?threads[0]:t
+        deliver(source,{op,to:id,text:m.text,requestId,retryOf:m.id,depth:m.depth??2})
+      }
       return id
     }
     if(['new','send','relay','ask'].includes(op)){
