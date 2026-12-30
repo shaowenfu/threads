@@ -75,3 +75,35 @@ for(const changed of [false,true])test('settings and live work, rules changed = 
   assert.equal(JSON.stringify(inputs.at(-1)).includes('OLD_REPORT'),!changed)
   assert.match(JSON.stringify(state.threads[id]),/SENSITIVE_RESULT/)
 })
+
+test('only pinned notes enter each executor, including after edits and reload',async()=>{
+  const state={threads:[],worker:'demo',version:1,memory:'统一规则'}
+  const inputs=[]
+  const setup=s=>createEngine(s,()=>{},async (engine,c)=>{
+    inputs.push({engine,...c})
+    return {reply:'ok',actions:!c.id?[{to:'new',text:'test',refs:[refs[1]]}]:[]}
+  },['demo','api'])
+  const app=setup(state)
+  for(const text of ['A_ONLY','B_ONLY'])app.act({op:'note',title:'同名',text})
+  const refs=state.notes.map(({id,version})=>({id,version}))
+  const a=app.act({op:'new',text:'A',goal:'分析',acceptance:'明确字段',refs:[refs[0]]})
+  app.act({op:'worker',engine:'api'})
+  app.act({op:'new',text:'B',refs:[refs[1]]})
+  app.act({op:'send',text:'unauthorized'})
+  app.act({op:'note',noteId:refs[0].id,version:1,title:'同名',text:'新版'})
+  await flush()
+  assert.equal(state.threads.length,3)
+  assert.equal(state.receipts.at(-1).status,'rejected')
+  assert.equal(inputs[0].task.acceptance,'明确字段')
+  assert.deepEqual(inputs.slice(0,2).map(c=>[c.engine,c.memory,c.task.notes[0].text]),
+    [['demo','统一规则','A_ONLY'],['api','统一规则','B_ONLY']])
+  assert.doesNotMatch(JSON.stringify(inputs[0]),/B_ONLY/)
+  assert.doesNotMatch(JSON.stringify(inputs[1]),/A_ONLY/)
+  assert.equal(state.threads[a].messages.at(-2).stale,true)
+  assert.equal(state.threads[2].messages.at(-1).stale,false)
+  const restored=setup(structuredClone(state))
+  restored.act({op:'send',id:a,text:'复核'})
+  await flush()
+  assert.equal(inputs.at(-1).task.notes.length,0)
+  assert.match(inputs.at(-1).task.warnings[0],/版本冲突/)
+})

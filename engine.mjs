@@ -1,3 +1,4 @@
+import {editNote,setBrief,taskContext} from './notes.mjs'
 import { randomUUID, createHash } from 'node:crypto'
 
 const check = (ok, why) => { if (!ok) throw Error(why) }
@@ -10,6 +11,7 @@ export function createEngine(state, save, run, engines) {
   const threads = state.threads
   const find = id => threads.find(t => t.id === id)
   const active = new Map()
+  state.notes ??= []
   state.receipts ??= []
   const byId = new Map(state.receipts.map(r=>[r.requestId,r]))
   const messages = new Map()
@@ -76,6 +78,7 @@ export function createEngine(state, save, run, engines) {
     }
     return {role:t.id===0?'主会话':'子会话',id:t.id,project:state.title,
       memory:state.memory,version:state.version,
+      task:taskContext(state,t),briefVersion:t.briefVersion??0,
       threads:threads.slice(-40).map(x=>({id:x.id,title:threadName(x),busy:!!x.busy})),
       original:t.id?t.messages.find(m=>m.kind==='input'&&
         (m.status==='completed'||m===input))?.text.slice(0,3000):undefined,
@@ -119,6 +122,7 @@ export function createEngine(state, save, run, engines) {
     check(typeof requestId==='string' && /^[a-zA-Z0-9_-]{1,120}$/.test(requestId),'请求 ID 无效')
     const identity=[source.id,op,to,text,title,depth,origin,retryOf]
     if(replyTo)identity.push(replyTo)
+    if(request.brief)identity.push(request.brief)
     const signature=digest(identity)
     const previous=byId.get(requestId)
     if(previous){
@@ -141,6 +145,10 @@ export function createEngine(state, save, run, engines) {
       else if(op==='ask'&&(!source.id||!dest.id))reason='仅支持子会话之间提问'
       else if(dest?.queue.length>=12)reason='目标排队已满，稍后重试'
     }
+    const draft={}
+    if(creating&&!reason&&request.brief){
+      try{setBrief(state,draft,request.brief)}catch(error){reason=error.message}
+    }
     state.receipts.push(r)
     byId.set(requestId,r)
     if(reason){
@@ -153,7 +161,7 @@ export function createEngine(state, save, run, engines) {
       r.replyTo=replyTo
       markQuestion(messages.get(replyTo),'已答复')
     }
-    if(creating)dest=newThread(validText(title)?title:text,worker)
+    if(creating)dest=Object.assign(newThread(validText(title)?title:text,worker),draft)
     r.targetId=dest.id
     const from=op==='send'||op==='retry'||(creating&&!origin)?'你':threadName(source)
     const m=record(dest,from,text,{kind:'input',requestId,retryOf,replyTo,ask:op==='ask',origin:r.origin,sourceId:source.id,
@@ -171,7 +179,7 @@ export function createEngine(state, save, run, engines) {
     return r
   }
 
-  function dispatch(t,job,out,stale) {
+  function dispatch(t,job,out,stale,ctx) {
     if(!Array.isArray(out.actions))return
     for(const [i,a] of out.actions.entries()){
       const creating=a?.to==='new'
@@ -180,7 +188,10 @@ export function createEngine(state, save, run, engines) {
       else if(i>=(t.id?1:3)||job.depth>=2||(!t.id&&job.depth))blocked='达到路由上限'
       else if(creating?t.id!==0:!Number.isInteger(a?.to)||a.to<=0)blocked='无效的委派目标'
       else if(typeof a.text==='string'&&a.text.length>6000)blocked='委派超过 6000 字符'
-      deliver(t,{op:creating?'new':a?.type==='ask'?'ask':'relay',to:a?.to,title:a?.title,text:a?.text,depth:a?.type==='ask'?2:job.depth+1,
+      const brief=creating?{goal:a.goal,acceptance:a.acceptance,refs:a.refs}:undefined
+      if(!blocked&&brief?.refs&&(!Array.isArray(brief.refs)||brief.refs.some(ref=>
+        !ctx.task.notes.some(n=>n.id===ref?.id&&n.version===ref.version))))blocked='不可转交未授权的引用'
+      deliver(t,{brief,op:creating?'new':a?.type==='ask'?'ask':'relay',to:a?.to,title:a?.title,text:a?.text,depth:a?.type==='ask'?2:job.depth+1,
         origin:job.messageId,requestId:'auto_'+job.messageId+'_'+i,blocked})
     }
   }
@@ -195,14 +206,18 @@ export function createEngine(state, save, run, engines) {
     const input=messages.get(job.messageId)
     if(input.ask&&byId.get(input.requestId).questionStatus!=='已取消')markQuestion(input,'处理中')
     const ctx=context(t,job), engine=t.engine
+    input.version=ctx.version
+    input.briefVersion=ctx.briefVersion
+    input.usedNotes=ctx.task.notes.map(({id,title,version})=>({id,title,version}))
+    input.warnings=ctx.task.warnings
     save()
     try{
       const out=await run(engine,ctx,ctl.signal)
       ctl.signal.throwIfAborted()
       check(validText(out?.reply),'模型未返回正文')
-      const stale=ctx.version!==state.version
+      const stale=ctx.version!==state.version||ctx.briefVersion!==(t.briefVersion??0)
       transition(job,'completed')
-      const result=record(t,engine,out.reply.slice(0,32000),{kind:'reply',replyTo:job.messageId,version:ctx.version,stale})
+      const result=record(t,engine,out.reply.slice(0,32000),{kind:'reply',replyTo:job.messageId,version:ctx.version,briefVersion:ctx.briefVersion,stale})
       if(input.ask){
         const q=byId.get(input.requestId)
         if(stale||q.questionStatus==='已取消')markQuestion(input,stale?'已过期，请重新提问':'已取消')
@@ -220,8 +235,8 @@ export function createEngine(state, save, run, engines) {
         record(threads[0],threadName(t),(stale?'〔旧版记忆〕':'')+summary,
           {kind:'report',stale,version:ctx.version,link:t.id,targetMessageId:result.id,shareable:true})
       }
-      if(stale)record(t,'系统','执行期间项目记忆发生变化，请核对这条结果。')
-      dispatch(t,job,out,stale)
+      if(stale)record(t,'系统','执行期间规则或任务资料发生变化，请核对这条结果。')
+      dispatch(t,job,out,stale,ctx)
     }catch(e){
       const note=ctl.signal.aborted?'已停止当前轮次':String(e.message).slice(0,420)
       transition(job,ctl.signal.aborted?'cancelled':'failed',note)
@@ -254,11 +269,17 @@ export function createEngine(state, save, run, engines) {
     }
     if(['new','send','relay','ask'].includes(op)){
       const source=op==='new'?threads[0]:t
-      const r=deliver(source,{op,text,to:op==='send'?id:to,requestId,depth:['ask','relay'].includes(op)?2:0})
+      const brief=op==='new'&&(data.goal||data.acceptance||data.refs?.length)
+        ?{goal:data.goal,acceptance:data.acceptance,refs:data.refs}:undefined
+      const r=deliver(source,{op,brief,text,to:op==='send'?id:to,requestId,depth:['ask','relay'].includes(op)?2:0})
       return op==='new'&&r.targetId!=null?r.targetId:id
     }
     check(typeof text==='string' && text.length<=10000,'单次最多 10000 字符')
-    if(op==='memory'||op==='settings'){
+    if(op==='note')editNote(state,data)
+    else if(op==='brief'){
+      check(data.briefVersion==null||data.briefVersion===(t.briefVersion??0),'资料已有更新，请重新打开')
+      setBrief(state,t,data)
+    }else if(op==='memory'||op==='settings'){
       const changed=text!==state.memory
       check(!changed||version===state.version,'记忆已有更新，请重新打开后编辑')
       if(op==='settings'){
