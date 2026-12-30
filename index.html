@@ -1,0 +1,110 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Threads · 项目会话</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fbfaf7;color:#282e2c;font:15px/1.65 system-ui,sans-serif;display:grid;grid-template-columns:244px 1fr;height:100dvh}
+aside{background:#efeee8;padding:23px 14px;overflow:auto}button,select,input,textarea{font:inherit;color:inherit;border:none;background:transparent;border-radius:9px;padding:7px 11px}button,select{cursor:pointer}button:hover,select:hover{background:#0000000a}button:disabled{opacity:.5}small,label{color:#717771;font-size:12px}aside button{display:block;width:100%;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:3px 0}aside small{display:block;margin:26px 11px 7px}.on{background:#fff;box-shadow:0 1px 4px #18271e0a}#name{font-weight:650;font-size:17px}b{color:#17765e}main{display:flex;flex-direction:column;min-width:0;min-height:0}header,footer,.row{display:flex;align-items:center;gap:8px}header{border-bottom:1px solid #e9e8e1;padding:12px 20px}#heading{font-weight:600;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#feed{flex:1;overflow:auto;padding:20px max(16px,calc((100% - 740px)/2))}.msg{margin:10px 0 22px;white-space:pre-wrap;overflow-wrap:anywhere}.mine{background:#e8eee7;border-radius:17px;padding:10px 16px;width:fit-content;max-width:88%;margin-left:auto}.msg button{color:#18775c;font-size:13px;padding:2px 7px}.note{padding:10px 13px;border-left:3px solid #9db8ab;background:#f0f4ee}.empty{padding-top:13%;text-align:center}.empty h1{font:500 30px/1.4 Georgia,serif}.empty button{display:block;border:1px solid #cccfc6;margin:12px auto}
+section{width:min(760px,96%);margin:0 auto;padding:10px 10px 15px}
+#box,dialog{background:white;border:1px solid #dedfd6;box-shadow:0 4px 18px #25382908;border-radius:17px;padding:9px}textarea,input{width:100%;resize:vertical;outline-color:#70a68d}footer{justify-content:space-between}select{max-width:170px;font-size:13px}#send,.green{color:white;background:#22604f}#hint{display:block;margin:6px 4px 0}dialog{width:min(510px,95vw);padding:18px}dialog::backdrop{background:#142d2544}dialog textarea,dialog input{background:#f3f4ef;margin:6px 0}#toggle{display:none}#err{color:#b44429;font-size:13px}.row{justify-content:space-between;flex-wrap:wrap}
+@media(max-width:720px){body{grid-template-columns:1fr}aside{display:none;position:absolute;top:54px;bottom:0;width:78%;z-index:2;box-shadow:10px 8px 18px #1111}aside.open{display:block}#toggle{display:block}header{padding:9px 6px}header button,footer button{font-size:13px;padding:8px}select{max-width:125px}.empty h1{font-size:24px}}
+</style>
+<aside id="side"><button id="name"></button><div id="nav"></div></aside>
+<main><header><button id="toggle">☰</button><span id="heading"></span><button id="memory"></button><button id="new">＋ 子会话</button></header>
+<div id="feed"></div>
+<section><div id="err"></div><div id="box"><textarea id="input" rows="2" maxlength="10000" placeholder="输入消息，Shift + Enter 换行"></textarea>
+<footer><select id="engine" aria-label="当前会话执行器"></select><button id="stop">停止</button><button id="send">发送 ↑</button></footer></div><small id="hint"></small></section></main>
+<dialog id="settings"><div class="row"><b>项目记忆</b><button onclick="this.closest('dialog').close()">关闭</button></div>
+<input id="title" maxlength="50" aria-label="项目名称"><textarea rows="9" id="memo" maxlength="10000" placeholder="写下长期有效的目标、约束和决策。所有会话下一轮都能看到。"></textarea>
+<div class="row"><label>新子会话默认使用 <select id="worker"></select></label><button class="green" id="save">保存</button></div><small>切换到真实服务后，项目记忆、会话标题和相关消息会发送给所选服务。每轮最多派发 3 项，各子任务可再转发一次，可能产生费用。</small></dialog>
+<dialog id="route"><div class="row"><b id="rtype"></b><button onclick="this.closest('dialog').close()">关闭</button></div><select id="target"></select><textarea id="brief" rows="7" maxlength="10000" placeholder="目标、必要背景和验收条件"></textarea><button class="green" id="go">发送</button></dialog>
+<script>
+const $=id=>document.getElementById(id)
+let s,engines,model,id=0,rev='',version,seq=0,applied=0
+const drafts={}
+function label(x){return ({demo:'离线演示',codex:'Codex · 只读',api:model||'API'})[x]||x}
+function el(tag,text,parent,cl=''){const n=document.createElement(tag);n.className=cl;n.textContent=text;parent.append(n);return n}
+function btn(text,parent,fn,cl){const b=el('button',text,parent,cl);b.onclick=fn;return b}
+function opts(n,pairs,v){n.replaceChildren();for(const [a,b] of pairs)n.add(new Option(b,a));n.value=v}
+function error(e){$('err').textContent=e.message}
+async function refresh(){
+ const ticket=++seq
+ const r=await fetch('/state',{headers:rev?{'If-None-Match':rev}:{}})
+ if(r.status===304)return
+ if(!r.ok)throw Error('连接失败')
+ const data=await r.json()
+ if(ticket<applied)return
+ applied=ticket;rev=r.headers.get('etag');s=data.state;engines=data.engines;model=data.model;render()
+}
+async function act(op,args={}){
+ const r=await fetch('/act',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,id,...args})})
+ const data=await r.json()
+ if(!r.ok)throw Error(data.error)
+ $('err').textContent=''
+ await refresh()
+ return data.id
+}
+function openThread(next){drafts[id]=$('input').value;id=next;$('input').value=drafts[id]||'';$('side').classList.remove('open');render(true)}
+function render(force=false){
+ const t=s.threads[id],nav=$('nav'),f=$('feed')
+ $('name').textContent='◒  '+s.title;nav.replaceChildren()
+ for(const x of s.threads){
+  if(x.id===1)el('small','子会话',nav)
+  btn((x.busy?'●  ':'')+x.title,nav,()=>openThread(x.id),id===x.id?'on':'')
+ }
+ $('heading').textContent=t.title
+ $('memory').textContent='记忆 · '+s.version
+ $('stop').hidden=!t.busy
+ opts($('engine'),engines.map(x=>[x,label(x)]),t.engine)
+ $('engine').disabled=!!t.busy
+ $('hint').textContent=(t.busy?'运行中 · 排队 '+t.queue.length+'　':'')+(t.engine==='demo'?'模拟回复，无模型调用。':'将使用所选服务。')+'新子会话使用 '+label(s.worker)
+ const bottom=force||f.scrollHeight-f.clientHeight-f.scrollTop<70,prev=f.scrollTop
+ f.replaceChildren()
+ if(!t.messages.length){
+  const a=el('div','',f,'empty');el('small','THREADS　/　01',a);el('h1','今天一起推进什么？',a)
+  el('p','在这里讨论，或把独立任务交给子会话。',a)
+  if(t.engine==='demo')btn('试试并行派发两项任务',a,()=>{$('input').value='并行：分析练习页交互；列出评分测试场景';send()})
+ }
+ for(const m of t.messages){
+  const a=el('div','',f,'msg '+(m.from==='你'?'mine':m.link!=null?'note':''))
+  el('small',label(m.from)+(m.waiting?' · 排队中':'')+(m.stale?' · 旧版记忆':'')+'  '+new Date(m.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),a)
+  el('div',m.text,a)
+  if(m.link!=null)btn('打开会话 ↗',a,()=>openThread(m.link))
+  if(s.threads.length>1)btn('转发',a,()=>route(m.text))
+  if(m.from!=='系统')btn('记入项目',a,()=>settings(m.text))
+ }
+ f.scrollTop=bottom?f.scrollHeight:prev
+}
+async function send(){
+ const text=$('input').value,here=id
+ if(!text.trim())return
+ $('input').value=''
+ try{await act('send',{text})}catch(e){error(e);if(id===here&&!$('input').value)$('input').value=text}
+}
+function settings(add=''){
+ version=s.version;$('title').value=s.title;$('memo').value=s.memory+(add?'\n'+add:'')
+ opts($('worker'),engines.map(x=>[x,label(x)]),s.worker);$('settings').showModal()
+}
+function route(text){
+ $('rtype').textContent=text?'转发到其他会话':'新建子会话 · '+label(s.worker)
+ $('target').hidden=!text
+ const pairs=s.threads.filter(x=>x.id!==id).map(x=>[x.id,x.title])
+ opts($('target'),pairs,pairs[0]?.[0]);$('brief').value=text||'';$('route').showModal()
+}
+$('save').onclick=async()=>{try{
+ if(!$('title').value.trim())throw Error('请填写项目名')
+ await act('memory',{text:$('memo').value,version})
+ await act('worker',{engine:$('worker').value})
+ await act('title',{text:$('title').value});$('settings').close()
+}catch(e){alert(e.message)}}
+$('go').onclick=async()=>{try{
+ const next=await act($('target').hidden?'new':'relay',{text:$('brief').value,to:Number($('target').value)})
+ $('route').close();openThread(next)
+}catch(e){alert(e.message)}}
+$('name').onclick=$('memory').onclick=()=>settings()
+$('toggle').onclick=()=>$('side').classList.toggle('open')
+$('new').onclick=()=>route()
+$('send').onclick=send
+$('stop').onclick=()=>act('stop').catch(error)
+$('engine').onchange=e=>act('engine',{engine:e.target.value}).catch(error)
+$('input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}}
+refresh().catch(error);setInterval(()=>refresh().catch(error),900)
+</script></html>
