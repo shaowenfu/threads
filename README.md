@@ -1,36 +1,48 @@
-# Threads 0.1 · 单人本地原型
+# Threads
 
-安装 Node.js 24，解压整个文件夹。Windows 双击 Start.cmd 并保持窗口打开。其他系统在解压目录运行 `node server.mjs`，浏览器打开 http://127.0.0.1:4317 。无需安装 npm 依赖。Ctrl+C 停止服务。
+[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Contribute](CONTRIBUTING.md) · [MITNC-1.0](LICENSE)
 
-## 先用三分钟试一下
+One project, one conversation for coordination, and a separate thread for each task. Threads is a local-first implementation of the **Coordinator + Threads** workflow from Claude Code Projects, designed to work across coding agents and model providers. It is an independent project.
 
-1. 点击右上角「记忆」，写入“练习答题后锁定三秒”，保存。默认执行器都是离线演示。
-2. 点击并行示例，或在主会话输入“并行：分析练习页交互；列出评分测试场景”。两条子会话会各模拟执行约四秒，此时可继续与主会话聊天。
-3. 打开任一子会话继续发消息。点击消息下的「转发」，将内容送进另一个会话。点「记入项目」会打开编辑框，保存后才会成为共享记忆。
-4. 主会话通过点击左侧第一行返回。每条会话底部单独切换执行器。新建会话的默认执行器在「记忆」内设置。更改默认值不影响已有线程。
-5. 演示只模拟队列、记忆和回报，没有模型推理。实际使用前建议用新目录启动，避免混入演示记录。
+Ask the coordinator to review a change and design tests in parallel. Keep talking in the main conversation while both workers run. Open either thread to steer it, forward a message between threads, or save a decision to project memory. The coordinator receives a short report with a link back to each result.
 
-## 使用真实服务
+## Try v0.1 locally
 
-仅在信任这台电脑及其本地进程时运行。服务只监听 IPv4 回环地址，未设账户或密码，不要开放外网或端口转发。普通消息会进入本地明文历史。不要输入密钥或敏感资料。
+Use [Node.js 24](https://nodejs.org/). No package install or API key is needed for the demo.
 
-**Codex** 需要可在终端运行的新版 Codex CLI，事先完成登录。每轮发起独立的 codex exec，使用只读模式、临时会话并忽略用户 config.toml。项目依赖的自定义登录提供商或 MCP 因此可能不可用。默认在空临时目录运行。要读取自己的代码，在启动前设置 THREADS_REPO 为可信的本地仓库绝对路径。只读限制文件写入，无法保证仓库内容不被发送至模型。Windows 上推荐直接安装原生 CLI。停止按钮尝试终止正在运行的命令，无法撤回已发出的请求。
-
-**可选兼容接口** 支持一个提供 Chat Completions 的服务，不具备独立文件工具。先关闭旧服务，在 PowerShell 进入本目录，按自己的实际地址和模型名设置环境变量。例如本机兼容服务可以这样启动。
-
-```powershell
-$env:CHAT_URL = "http://127.0.0.1:11434/v1/chat/completions"
-$env:CHAT_MODEL = "替换为已安装模型名"
-$env:THREADS_HOME = "$HOME\.threads-work"
+```sh
+git clone https://github.com/shaowenfu/threads.git
+cd threads
 node server.mjs
 ```
 
-需要认证时在进程环境中提供 CHAT_KEY。远程服务使用完整 HTTPS 地址。API 配好后重新打开网页，可将主会话设为 Codex，子会话默认设为兼容模型。服务端不把密钥传给页面。主会话和子会话会共享项目记忆、会话标题、任务及其摘要，请确保所选供应商均允许接收这些数据。自动派发每轮最多三项，每个被派任务可再向已有子会话传一条消息。主面板接收摘要不会自动追加模型调用。模型可能不遵守 JSON 协议，普通文本只作回复。没有总消费上限，请在供应商侧限制额度。
+Open [127.0.0.1:4317](http://127.0.0.1:4317). On Windows you can also run `Start.cmd`. The current interface and agent prompts are in Chinese.
 
-## 如何维护
+1. With both the coordinator and new workers set to **离线演示** (offline demo), click **试试并行派发两项任务**.
+2. Send a follow-up in the main conversation while the two workers are busy. Each thread has its own queue.
+3. Click **打开会话** to inspect a result. Use **转发** to send text to another conversation, or **记入项目** to edit and save shared memory.
+4. Stop the server with Ctrl+C. Start it again to reopen the saved conversations.
 
-- server.mjs 负责 HTTP 与本地 JSON 保存，默认在用户主目录 .threads-local/project.json。每个数据目录只启动一个实例。切换项目请停止服务后改变 THREADS_HOME。备份时先关闭程序再复制目录。上次中断的任务保留文字，重启后不自动重试。
-- engine.mjs 管理单会话串行、多会话并行、记忆版本、委派和回报。各轮载入整份项目记忆、最近 40 个会话标题、子任务开头最多 3000 字符、自己最近 24 条消息合计不超过 12000 字符。其他子会话正文默认不进入上下文。要永久保留的决策请手动记入项目。旧版记忆生成的回复会被标记且不能触发自动派发。
-- adapters.mjs 内有演示、Codex CLI、兼容 API 三个适配器。当前是文本交接，切换不会继承供应商私有状态，不能自动迁移工具运行现场。单次超时三分钟。
-- index.html 是原生网页。只包含一个主对话、会话列表和编辑弹窗。当前项目较大时整份 JSON 重写和浏览器刷新可能变慢。
-- 在本目录执行 `node --test test.mjs`。测试使用模拟执行器与回环接口，不产生模型费用。
+## Choose an executor
+
+| Executor | What it does in v0.1 |
+| --- | --- |
+| Offline demo | Simulates dispatch and replies locally. No inference. |
+| Codex CLI | Starts a fresh, read-only `codex exec` for each turn. Requires a recent authenticated CLI. Set `THREADS_REPO` to the absolute path of a trusted checkout for code inspection. |
+| Chat Completions | Connects to one compatible text endpoint. Set `CHAT_URL` to its full URL and `CHAT_MODEL` to the model ID before starting. Supply `CHAT_KEY` in the environment if required. No file tools. |
+
+Choose the current executor below the composer. Set the default for **new** workers under **记忆**. You can switch an idle thread to another executor. The new executor receives selected text from the same local conversation. Native tool state and provider sessions do not transfer.
+
+**Privacy and cost.** Run only on a trusted machine. The server listens on IPv4 loopback without authentication. It saves plaintext in `~/.threads-local/project.json`. Set `THREADS_HOME` to a separate directory per project and run only one process per directory. Do not expose this server to the network. A real executor can receive shared memory, thread titles, selected history and task content. Child titles may contain the start of a prompt. Automatic delegation can trigger multiple paid calls. Check the worker default before dispatching.
+
+## Help build the next version
+
+We welcome issues and pull requests in English or Chinese. [Pick a starter task](CONTRIBUTING.md#starter-tasks) or [report a reproducible problem](https://github.com/shaowenfu/threads/issues/new/choose). We especially want examples where a worker lost an important decision or received too much history.
+
+Run `node --test test.mjs` to check the engine and mock API adapter. Tests use no paid services.
+
+## License
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE) is a **source-available** license with specific exclusions in Section 2. It is not standard MIT or OSI-approved open source. Section 2(c) addresses independent users' choice of tools. Read the full terms before contributing or redistributing.
+
+[Upstream license text](https://github.com/the-shop/mitnc/blob/v1.1/versions/MITNC-1.0/LICENSE)

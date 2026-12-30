@@ -1,0 +1,15 @@
+# Local credentials and project state
+.env
+.env.*
+!.env.example
+.threads-local/
+.threads-work/
+project.json
+project.json.tmp
+*.log
+
+# Local tooling
+node_modules/
+coverage/
+.DS_Store
+Thumbs.db
