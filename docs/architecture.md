@@ -72,6 +72,8 @@ These checks limit automatic context assembly. The local UI can read the entire 
 
 A handoff carries reviewed text and references. Provider processes, caches and tool state stay outside the project. The v0.2 scope excludes [long-result excerpt references](https://github.com/shaowenfu/threads/issues/11) and [a second native coding executor](https://github.com/shaowenfu/threads/issues/12).
 
+The [cross-app Coordinator study](coordinator-apps.md) explores how Codex and Antigravity App could exchange selected task updates. Its [offline probe](coordinator-probe.mjs) exercises the existing engine with simulated roles. Desktop delivery and wake-up remain unverified.
+
 Run `node --test test.mjs *.test.mjs` with Node.js 24. The tests use synthetic data, simulated adapters and local HTTP fixtures. They do not verify live model behavior.
 
 ## Codex execution roles
