@@ -35,9 +35,10 @@ async function refresh(){
  applied=ticket;rev=r.headers.get('etag');s=data.state;engines=data.engines;model=data.model;render()
 }
 async function act(op,args={}){
- const r=await fetch('/act',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,id,...args})})
+ const r=await fetch('/act',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,id,requestId:crypto.randomUUID(),...args})})
  const data=await r.json()
  if(!r.ok)throw Error(data.error)
+ if(data.receipt?.status==="rejected")throw Error(data.receipt.reason)
  $('err').textContent=''
  await refresh()
  return data.id
@@ -67,6 +68,7 @@ function render(force=false){
   const a=el('div','',f,'msg '+(m.from==='你'?'mine':m.link!=null?'note':''))
   el('small',label(m.from)+(m.waiting?' · 排队中':'')+(m.stale?' · 旧版记忆':'')+'  '+new Date(m.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),a)
   el('div',m.text,a)
+  if(m.kind==='delivery')el('small',m.status+' · '+m.requestId,a)
   if(m.link!=null)btn('打开会话 ↗',a,()=>openThread(m.link))
   if(s.threads.length>1)btn('转发',a,()=>route(m.text))
   if(m.from!=='系统')btn('记入项目',a,()=>settings(m.text))

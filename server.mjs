@@ -36,7 +36,9 @@ const server=createServer(async(req,res)=>{
     let body=''
     req.setEncoding('utf8')
     for await(const chunk of req){body+=chunk;if(body.length>50000)throw Error('请求太长')}
-    res.end(JSON.stringify({id:app.act(JSON.parse(body))}))
+    const data=JSON.parse(body)
+    const id=app.act(data)
+    res.end(JSON.stringify({id,receipt:app.receipt(data.requestId)}))
   }catch(e){res.writeHead(400);res.end(JSON.stringify({error:e.message}))}
 })
 server.on('error',e=>{console.error('启动失败',e.message);process.exitCode=1})
