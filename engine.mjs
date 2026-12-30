@@ -1,3 +1,4 @@
+import {setCheckpoint,checkpointContext} from './handoff.mjs'
 import {editNote,setBrief,taskContext} from './notes.mjs'
 import { randomUUID, createHash } from 'node:crypto'
 
@@ -48,6 +49,7 @@ export function createEngine(state, save, run, engines) {
         Object.assign(m,{status:'interrupted',waiting:false})
         transition(m,'interrupted','服务中断，未重放')
       }
+      rollback(t)
       record(t,'系统','上次执行中断。已保留记录，请按需重试。')
       t.busy=false
       delete t.running
@@ -63,10 +65,16 @@ export function createEngine(state, save, run, engines) {
     return m.from==='你'?'你':Number.isInteger(m.sourceId)?'会话 #'+m.sourceId:'其他会话'
   }
 
-  function context(t,job) {
-    const input=messages.get(job.messageId)
+  // Previews and turns share one builder. Excluding history sets a persistent
+  // lower bound, so a later turn cannot silently reintroduce the old window.
+  function sharedContext(t,start=t.historyStart??0) {
+    const checkpoint=checkpointContext(state,t)
+    const task=taskContext(state,t)
+    if(t.checkpoint&&!checkpoint)task.warnings.push('检查点已过期或来源失效，请复核')
+    const visible=t.messages.slice(start)
+    const original=t.id?visible.find(m=>m.kind==='input'&&m.status==='completed'&&!m.stale):null
     // Legacy reports may include truncated worker replies and raw exception text.
-    const history=t.messages.filter(m=>m!==input&&!m.waiting&&!m.stale&&m.status==='completed'&&
+    const history=visible.filter(m=>m!==original&&!checkpoint?.sources.includes(m.id)&&!m.waiting&&!m.stale&&m.status==='completed'&&
       (m.kind==='input'||m.kind==='reply'||m.kind==='report'&&m.shareable===true))
     let budget=12000
     const recent=[]
@@ -78,13 +86,35 @@ export function createEngine(state, save, run, engines) {
     }
     return {role:t.id===0?'主会话':'子会话',id:t.id,project:state.title,
       memory:state.memory,version:state.version,
-      task:taskContext(state,t),briefVersion:t.briefVersion??0,
+      task,checkpoint,briefVersion:t.briefVersion??0,
       threads:threads.slice(-40).map(x=>({id:x.id,title:threadName(x),busy:!!x.busy})),
-      original:t.id?t.messages.find(m=>m.kind==='input'&&
-        (m.status==='completed'||m===input))?.text.slice(0,3000):undefined,
-      question:input.ask?{id:input.id,fromId:input.sourceId}:undefined,
+      original:original&&!checkpoint?.sources.includes(original.id)?original.text.slice(0,3000):undefined,
+      recent}
+  }
+
+  function context(t,job) {
+    const input=messages.get(job.messageId)
+    return {...sharedContext(t),question:input.ask?{id:input.id,fromId:input.sourceId}:undefined,
       answerTo:input.replyTo,asked:input.replyTo?messages.get(input.replyTo)?.text:undefined,
-      recent,from:actor(input),canRoute:job.depth<2,request:input.text}
+      from:actor(input),canRoute:job.depth<2,request:input.text}
+  }
+
+  function preview(t,engine,omitHistory=false){
+    check(!t.busy&&!t.queue.length,'请先停止当前轮次')
+    check(engines.includes(engine),'执行器不可用')
+    const start=omitHistory?t.messages.length:t.historyStart??0
+    const context=sharedContext(t,start)
+    return {context,token:digest([t.id,t.engine,engine,omitHistory,start,context])}
+  }
+
+  function rollback(t){
+    if(!t.pendingSwitch)return
+    // Never forward work queued for a different provider after a failed handoff.
+    Object.assign(t,t.pendingSwitch)
+    delete t.pendingSwitch
+    for(const job of t.queue)transition(job,'cancelled','交接中断，请选择执行器后重试')
+    t.queue=[]
+    record(t,'系统','交接未完成，已切回 '+t.engine+'，未自动重试。')
   }
 
   function transition(job,status,reason) {
@@ -215,6 +245,7 @@ export function createEngine(state, save, run, engines) {
       const out=await run(engine,ctx,ctl.signal)
       ctl.signal.throwIfAborted()
       check(validText(out?.reply),'模型未返回正文')
+      delete t.pendingSwitch
       const stale=ctx.version!==state.version||ctx.briefVersion!==(t.briefVersion??0)
       transition(job,'completed')
       const result=record(t,engine,out.reply.slice(0,32000),{kind:'reply',replyTo:job.messageId,version:ctx.version,briefVersion:ctx.briefVersion,stale})
@@ -240,6 +271,7 @@ export function createEngine(state, save, run, engines) {
     }catch(e){
       const note=ctl.signal.aborted?'已停止当前轮次':String(e.message).slice(0,420)
       transition(job,ctl.signal.aborted?'cancelled':'failed',note)
+      rollback(t)
       record(t,'系统',note)
       if(t.id)record(threads[0],threadName(t),ctl.signal.aborted?'已停止':'执行失败，请在原会话查看',
         {kind:'report',link:t.id,targetMessageId:job.messageId,shareable:true})
@@ -275,7 +307,11 @@ export function createEngine(state, save, run, engines) {
       return op==='new'&&r.targetId!=null?r.targetId:id
     }
     check(typeof text==='string' && text.length<=10000,'单次最多 10000 字符')
-    if(op==='note')editNote(state,data)
+    if(op==='preview')return preview(t,engine,data.omitHistory)
+    if(op==='checkpoint'){
+      check(version===state.version&&data.briefVersion===(t.briefVersion??0),'任务资料已更新，请重新打开')
+      setCheckpoint(state,t,data)
+    }else if(op==='note')editNote(state,data)
     else if(op==='brief'){
       check(data.briefVersion==null||data.briefVersion===(t.briefVersion??0),'资料已有更新，请重新打开')
       setBrief(state,t,data)
@@ -299,7 +335,11 @@ export function createEngine(state, save, run, engines) {
       check(engines.includes(engine),'执行器不可用')
       if(op==='worker')state.worker=engine
       else {
-        check(!t.busy,'请先停止当前轮次')
+        const expected=preview(t,engine,data.omitHistory)
+        check(data.token===expected.token,'交接内容尚未确认或已变化，请重新预览')
+        if(t.engine===engine)return id
+        t.pendingSwitch={engine:t.engine,historyStart:t.historyStart??0}
+        if(data.omitHistory)t.historyStart=t.messages.length
         t.engine=engine
       }
     }else if(op==='stop'){

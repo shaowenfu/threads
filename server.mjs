@@ -38,6 +38,7 @@ const server=createServer(async(req,res)=>{
     for await(const chunk of req){body+=chunk;if(body.length>50000)throw Error('请求太长')}
     const data=JSON.parse(body)
     const id=app.act(data)
+    if(data.op==='preview')return res.end(JSON.stringify({id:data.id??0,preview:id}))
     res.end(JSON.stringify({id,receipt:app.receipt(data.requestId)}))
   }catch(e){res.writeHead(400);res.end(JSON.stringify({error:e.message}))}
 })

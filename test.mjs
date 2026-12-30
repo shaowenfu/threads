@@ -40,7 +40,8 @@ test('Fresh memory on dequeue, stale results marked and follow-up sees only vali
 test('Switch engine without changing thread, relay has no infinite loops',async()=>{
  const {act,t,calls}=setup(async c=>({reply:'response',actions:c.request==='peer'||c.request==='loop'?[{to:c.id===1?2:1,text:'loop'}]:[]}))
  act({op:'new',text:'A'});act({op:'new',text:'B'});await wait(3)
- act({op:'engine',id:1,engine:'api'});act({op:'send',id:1,text:'peer'});await wait(5)
+ const {token}=act({op:'preview',id:1,engine:'api'})
+ act({op:'engine',id:1,engine:'api',token});act({op:'send',id:1,text:'peer'});await wait(5)
  assert.equal(calls[2].name,'api');assert.equal(calls[2].original,'A')
  assert.equal(calls[3].id,2);assert.equal(calls.length,5)
  act({op:'relay',id:2,to:1,text:'loop'});await wait(4)

@@ -146,6 +146,7 @@ details[open] summary{margin-bottom:7px}
     <button id="toggle" aria-label="会话列表" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h12"/></svg></button>
     <div class="grow ellipsis" id="heading">主会话</div>
     <span id="threadState"></span>
+    <button id="handoff" title="编辑任务检查点">交接</button>
     <button id="memory" title="项目设置与共享记忆">记忆</button>
     <button id="new" class="outline">＋ 子会话</button>
   </header>
@@ -571,13 +572,68 @@ function briefEditor(t,draft=t.brief){
   if(refs.some(r=>!notes().some(n=>n.id===r.id)))el(fields,'small','有笔记已删除。保存后将移除失效引用。','warn')
   el(fields,'small','只选本任务需要的笔记。最多 20 条，合计 6,000 字符。更新笔记后需重新勾选。')
 }
-$('engine').onchange=async e=>{
-  try{await act('engine',{engine:e.target.value})}catch(e){e.target.value=thread(current).engine;warn(e)}
+function checkpoint(t,after){
+  const c=t.checkpoint||{},version=state.version,briefVersion=t.briefVersion||0
+  const controls={},sources=[]
+  panel('任务检查点',after?'保存并重新预览':'保存检查点',async()=>{
+    const values=Object.fromEntries(Object.entries(controls).map(([key,input])=>[key,input.value]))
+    await act('checkpoint',{id:t.id,version,briefVersion,...values,sources:sources.filter(x=>x.checked).map(x=>x.value)})
+    if(after)await after()
+  })
+  for(const [key,label] of Object.entries({goal:'目标',decisions:'已确认的决策',progress:'当前进度',open:'未解决的问题',next:'下一步'})){
+    controls[key]=field('cp-'+key,label,c[key]??(key==='goal'?t.brief?.goal:''),2)
+    controls[key].maxLength=2000
+  }
+  const details=el(fields,'details')
+  el(details,'summary','选择来源消息')
+  if(c.version!=null&&(c.version!==version||c.briefVersion!==briefVersion)){
+    el(fields,'small','检查点基于旧版资料，请复核后重新保存。','warn')
+  }
+  const eligible=t.messages.filter(m=>m.status==='completed'&&!m.stale&&
+    (m.version==null||m.version===version)&&(m.briefVersion==null||m.briefVersion===briefVersion))
+  for(const m of eligible.reverse()){
+    const box=check(details,engineName(m.from)+' · '+m.text.slice(0,100),c.sources?.includes(m.id))
+    box.value=m.id
+    sources.push(box)
+  }
+  if(!sources.length)el(details,'small','暂无已完成且有效的消息。')
+  el(fields,'small','每项最多 2,000 字符，共 6,000 字符。可选 16 条来源。请勿写入密钥或个人资料。')
 }
+async function switchEngine(id,engine,omitHistory=false){
+  const {preview}=await act('preview',{id,engine,omitHistory})
+  if(id!==current||!preview)return
+  panel('交接给 '+engineName(engine),'确认切换',()=>act('engine',{id,engine,omitHistory,token:preview.token}))
+  el(fields,'small','下方是交接上下文。请确认目标执行器可以读取这些内容。切换不会启动新任务。')
+  const box=check(fields,'排除近期历史',omitHistory)
+  box.onchange=async()=>{
+    $('go').disabled=box.disabled=true
+    try{await switchEngine(id,engine,box.checked)}
+    catch(e){box.checked=omitHistory;$('alert').textContent=e.message}
+    finally{$('go').disabled=box.disabled=false}
+  }
+  const ctx=preview.context
+  if(ctx&&typeof ctx==='object'){
+    const summary=[]
+    if(ctx.memory)summary.push('项目规则 v'+ctx.version)
+    if(ctx.recent?.length)summary.push('近期消息 '+ctx.recent.length+' 条')
+    if(ctx.checkpoint)summary.push('当前检查点')
+    if(summary.length)el(fields,'small',summary.join(' · '))
+  }
+  el(fields,'div',JSON.stringify(ctx,null,2),'preview')
+  action(fields,'编辑检查点',()=>checkpoint(thread(id),()=>switchEngine(id,engine,omitHistory)),'outline')
+  el(fields,'small','首次请求失败时将回退。交接不包含原生进程和工具现场。')
+}
+$('engine').onchange=async e=>{
+  const next=e.target.value
+  e.target.value=thread(current).engine
+  try{await switchEngine(current,next)}catch(e){warn(e)}
+}
+
 $('name').onclick=$('memory').onclick=()=>settings()
 $('toggle').onclick=()=>drawer(true)
 $('shade').onclick=$('hideSide').onclick=()=>drawer(false)
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!modal.open)drawer(false)})
+$('handoff').onclick=()=>checkpoint(thread(current))
 $('context').onclick=()=>briefEditor(thread(current))
 $('new').onclick=$('quick').onclick=()=>{drawer(false);composeTo()}
 $('direct').onclick=()=>composeTo('send')

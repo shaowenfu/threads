@@ -12,7 +12,8 @@ async function setup(respond) {
   },['demo','cli','api'])
   for(let i=0;i<3;i++)app.act({op:'new',text:'same'})
   await flush()
-  app.act({op:'engine',id:2,engine:'api'})
+  const {token}=app.act({op:'preview',id:2,engine:'api'})
+  app.act({op:'engine',id:2,engine:'api',token})
   calls.length=0
   return {...app,calls}
 }
