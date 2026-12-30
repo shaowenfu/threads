@@ -18,7 +18,7 @@ node server.mjs
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317). On Windows you can also run `Start.cmd`. The current interface and agent prompts are in Chinese.
 
-1. With both the coordinator and new workers set to **离线演示** (offline demo), click **试试并行派发两项任务**.
+1. With the coordinator on **离线演示** (offline demo), try the parallel sample or type `并行：A；B`. The sample always creates demo workers. Manually creating a worker uses the displayed default executor and may send data to a real service.
 2. Send a follow-up in the main conversation while the two workers are busy. Each thread has its own queue.
 3. Click **打开会话** to inspect a result. Use **转发** to send text to another conversation, or **记入项目** to edit and save shared memory.
 4. Stop the server with Ctrl+C. Start it again to reopen the saved conversations.

@@ -14,7 +14,7 @@ section{width:min(760px,96%);margin:0 auto;padding:10px 10px 15px}
 <footer><select id="engine" aria-label="当前会话执行器"></select><button id="stop">停止</button><button id="send">发送 ↑</button></footer></div><small id="hint"></small></section></main>
 <dialog id="settings"><div class="row"><b>项目记忆</b><button onclick="this.closest('dialog').close()">关闭</button></div>
 <input id="title" maxlength="50" aria-label="项目名称"><textarea rows="9" id="memo" maxlength="10000" placeholder="写下长期有效的目标、约束和决策。所有会话下一轮都能看到。"></textarea>
-<div class="row"><label>新子会话默认使用 <select id="worker"></select></label><button class="green" id="save">保存</button></div><small>切换到真实服务后，项目记忆、会话标题和相关消息会发送给所选服务。每轮最多派发 3 项，各子任务可再转发一次，可能产生费用。</small></dialog>
+<div class="row"><label>新子会话默认使用 <select id="worker"></select></label><button class="green" id="save">保存</button></div><small>切换到真实服务后，项目记忆、项目名和相关消息会发送给所选服务。每轮最多派发 3 项，各子任务可再转发一次，可能产生费用。</small></dialog>
 <dialog id="route"><div class="row"><b id="rtype"></b><button onclick="this.closest('dialog').close()">关闭</button></div><select id="target"></select><textarea id="brief" rows="7" maxlength="10000" placeholder="目标、必要背景和验收条件"></textarea><button class="green" id="go">发送</button></dialog>
 <script>
 const $=id=>document.getElementById(id)
@@ -62,7 +62,7 @@ function render(force=false){
  if(!t.messages.length){
   const a=el('div','',f,'empty');el('small','THREADS　/　01',a);el('h1','今天一起推进什么？',a)
   el('p','在这里讨论，或把独立任务交给子会话。',a)
-  if(t.engine==='demo')btn('试试并行派发两项任务',a,()=>{$('input').value='并行：分析练习页交互；列出评分测试场景';send()})
+  if(t.engine==='demo')btn('离线示例 · 仅用 demo 并行派发两项任务',a,()=>{$('input').value='并行：分析练习页交互；列出评分测试场景';send()})
  }
  for(const m of t.messages){
   const a=el('div','',f,'msg '+(m.from==='你'?'mine':m.link!=null?'note':''))

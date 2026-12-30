@@ -100,6 +100,7 @@ export function createEngine(state, save, run, engines) {
       return previous
     }
     const creating=op==='new'
+    const worker=creating&&origin&&source.engine==='demo'?'demo':state.worker
     let dest=creating?null:find(to)
     const r={requestId,signature,sourceId:source.id,origin:origin||requestId,
       targetId:creating?null:to,op,status:'queued',at:Date.now()}
@@ -108,7 +109,7 @@ export function createEngine(state, save, run, engines) {
     if(!reason){
       if(!validText(text))reason='消息为空或格式错误'
       else if(text.length>limit)reason='消息超过 '+limit+' 字符，请缩短后重发'
-      else if(creating&&!engines.includes(state.worker))reason='默认执行器不可用'
+      else if(creating&&!engines.includes(worker))reason='默认执行器不可用'
       else if(!creating&&!dest)reason='目标会话不存在'
       else if(op!=='send'&&op!=='retry'&&dest===source)reason='不能转发给自己'
       else if(dest?.queue.length>=12)reason='目标排队已满，稍后重试'
@@ -121,7 +122,7 @@ export function createEngine(state, save, run, engines) {
       save()
       return r
     }
-    if(creating)dest=newThread(validText(title)?title:text,state.worker)
+    if(creating)dest=newThread(validText(title)?title:text,worker)
     r.targetId=dest.id
     const from=op==='send'||op==='retry'||(creating&&!origin)?'你':threadName(source)
     const m=record(dest,from,text,{kind:'input',requestId,retryOf,origin:r.origin,sourceId:source.id,
