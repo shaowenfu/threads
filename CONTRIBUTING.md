@@ -6,14 +6,16 @@ English and Chinese are both welcome. A small, reproducible example of lost cont
 
 ## Starter tasks
 
-These are proposals. Check [existing issues](https://github.com/shaowenfu/threads/issues) and the current code before starting. Each row can stand alone.
+[v0.2 tracker](https://github.com/shaowenfu/threads/issues/1) · [Research](docs/claude-projects.md) · [Acceptance scenarios](docs/v0.2.md)
 
-| Task | Start here | How to tell it works |
+Pick an open issue and leave a short note about the change you intend to make. These four tasks have no prerequisites. Search for [available starter issues](https://github.com/shaowenfu/threads/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) if one has already been completed.
+
+| Task | Start here | What to check |
 | --- | --- | --- |
-| Test the context boundary · 上下文边界测试 | `engine.mjs`, `test.mjs` | Put a unique marker in a worker reply with a separate safe summary. Confirm the marker stays out of the coordinator and sibling contexts until explicitly forwarded. |
-| Explain where a turn goes · 执行器提示 | `index.html` | With demo selected for the coordinator and a real executor selected for workers, show a clear warning before dispatch. Verify both-demo use stays quiet. |
-| Add a memory conflict test · 过期结果测试 | `test.mjs` | Change memory while a delayed fake coordinator is running. Return a proposed child action and assert that no child starts. |
-| Improve keyboard navigation · 键盘切换会话 | `index.html` | Switch between two threads using the keyboard. Preserve each draft and leave IME composition intact. |
+| [#6 · Offline demo / 离线演示](https://github.com/shaowenfu/threads/issues/6) | `index.html`, `adapters.mjs` | Simulate real worker defaults. The offline sample must not call a real executor. |
+| [#2 · Context boundary / 上下文边界](https://github.com/shaowenfu/threads/issues/2) | `engine.mjs`, `test.mjs` | Try a task with a private marker and no summary. Inspect the inputs of the coordinator and another worker. |
+| [#5 · Memory conflicts / 记忆冲突](https://github.com/shaowenfu/threads/issues/5) | `engine.mjs`, `index.html` | Separate harmless settings changes from real memory updates while a task is running. |
+| [#3 · Delivery receipts / 投递回执](https://github.com/shaowenfu/threads/issues/3) | `engine.mjs`, `server.mjs` | Propose an ID and receipt example first. Check duplicates, restarts and a full queue. |
 
 ## Working locally
 

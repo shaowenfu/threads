@@ -37,6 +37,8 @@ Workers do not automatically inherit the coordinator transcript. A task brief mu
 
 Saving shared memory increments its version. A reply to an older snapshot stays visible with a warning, but its routing actions are ignored. This check does not undo a request already sent or remove old messages from future history.
 
+**Known gaps in v0.1.** When a worker omits its summary, the report falls back to the beginning of its full answer. Cancelled inputs can reappear in recent history. Automatic sends to full queues can be skipped without a receipt. See the [baseline reproduction](claude-projects.md) and [v0.2 plan](v0.2.md) for proposed changes.
+
 ## Adapter contract
 
 `run(engine, context, signal)` resolves to a response like this one.

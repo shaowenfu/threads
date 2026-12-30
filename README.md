@@ -35,7 +35,11 @@ Choose the current executor below the composer. Set the default for **new** work
 
 **Privacy and cost.** Run only on a trusted machine. The server listens on IPv4 loopback without authentication. It saves plaintext in `~/.threads-local/project.json`. Set `THREADS_HOME` to a separate directory per project and run only one process per directory. Do not expose this server to the network. A real executor can receive shared memory, thread titles, selected history and task content. Child titles may contain the start of a prompt. Automatic delegation can trigger multiple paid calls. Check the worker default before dispatching.
 
-## Help build the next version
+## Help build v0.2
+
+[Coordination tracker](https://github.com/shaowenfu/threads/issues/1) · [Claude Projects research](docs/claude-projects.md) · [Gaps, priorities and acceptance tests](docs/v0.2.md)
+
+The first priority is predictable message delivery and control over what each executor receives. The next step is for workers to exchange an answer, retain a shared decision and continue a task on a different executor. These are planned improvements. The current prototype is v0.1.
 
 We welcome issues and pull requests in English or Chinese. [Pick a starter task](CONTRIBUTING.md#starter-tasks) or [report a reproducible problem](https://github.com/shaowenfu/threads/issues/new/choose). We especially want examples where a worker lost an important decision or received too much history.
 

@@ -43,7 +43,11 @@ node server.mjs
 - index.html 是原生网页。只包含一个主对话、会话列表和编辑弹窗。当前项目较大时整份 JSON 重写和浏览器刷新可能变慢。
 - 在本目录执行 `node --test test.mjs`。测试使用模拟执行器与回环接口，不产生模型费用。
 
-## 参与项目
+## v0.2 规划与社区协作
+
+[版本总览](https://github.com/shaowenfu/threads/issues/1) · [Claude Projects 研究与参考资料](docs/claude-projects.md) · [体验差距、优先级与验收步骤](docs/v0.2.md)
+
+当前版本为 v0.1。下一版先解决跨会话误传、派发失败与取消恢复，再让不同执行器能够定向问答、共享同一条有效决策，并在长任务中按检查点接手。
 
 欢迎用中文或英文[反馈问题](https://github.com/shaowenfu/threads/issues/new/choose)和提交 PR。可以从[贡献指南](CONTRIBUTING.md)里的小任务入手，尤其欢迎能复现上下文丢失、跨会话误传或切换执行器失败的脱敏例子。
 
