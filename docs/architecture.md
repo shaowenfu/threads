@@ -21,7 +21,8 @@ flowchart TD
 | File | Responsibility |
 | --- | --- |
 | [index.html](../index.html) | Shows status, draft text per thread, direct controls, links to turns and the handoff preview. |
-| [server.mjs](../server.mjs) | Serves the local UI, reads commands at `/act`, exposes `/state` to the UI and replaces the JSON file through a temporary file. |
+| [server.mjs](../server.mjs) | Serves the local UI and routes `/act` and `/state` by the tab’s explicit project ID. Omitting the ID selects the original project. |
+| [projects.mjs](../projects.mjs) | Opens one engine per project. Keeps the original `project.json`, generates IDs for new files under `projects/` and replaces each file through a temporary file. Unknown IDs fail. |
 | [engine.mjs](../engine.mjs) | Admits and queues requests, builds context, handles replies, checks versions and coordinates executor switches. |
 | [notes.mjs](../notes.mjs) | Stores project notes and resolves the exact versions selected for a task. |
 | [handoff.mjs](../handoff.mjs) | Validates checkpoint text, source IDs and versions before use. |

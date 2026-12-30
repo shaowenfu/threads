@@ -4,7 +4,7 @@
 
 **v0.2 · Development build.** Threads is an independent, local-first implementation of the **Coordinator + Threads** workflow from Claude Code Projects. Keep one conversation for coordination and a separate thread for each task. Choose an executor per thread.
 
-Ask one worker to check an export format and another to design tests. While they run, you can keep talking to the coordinator, send a correction directly to either worker, or stop one task. The sidebar shows which threads need attention. A report links to the exact turn that produced it.
+Ask one worker to check an export format and another to design tests. While they run, you can keep talking to the coordinator, send a correction directly to either worker, or stop one task. The right column shows which threads need attention. A report links to the exact turn that produced it.
 
 ## Try v0.2 locally
 
@@ -17,6 +17,18 @@ node server.mjs
 ```
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317) or [localhost:4317](http://localhost:4317). On Windows you can also run `Start.cmd`. Press Ctrl+C to stop the server.
+
+### Three-column workspace
+
+- **Projects and environments** on the left. Use ＋ to create a project. Switching projects leaves running tasks active. Select an environment to preview and confirm a Coordinator switch. Project settings control the default for new workers.
+- **Coordinator** in the center. Follow a report to its source on the right while keeping the main conversation open.
+- **Worker threads** on the right. Open a task to reply, ask a peer or stop it. Use the arrow beside the title to return to the list. Drafts stay in the current page until reload.
+
+On smaller screens, open projects from the menu. On phones, use 子会话 to show workers and the top-left arrow to return to the Coordinator.
+
+![Three-column workspace with synthetic demo data](docs/workspace.png)
+
+### Try the demo
 
 1. With the coordinator on **离线演示** (offline demo), type `并行：检查导出字段；设计回归测试`. The command always creates demo workers. The demo simulates replies locally without model inference.
 2. From the main panel, use **定向** to address an existing thread by number. Use **定位原文** on a report to open that turn, or **直接跟进** to follow up there. **停止** also cancels that thread's queued requests. A busy target processes follow-ups in order.
@@ -36,7 +48,7 @@ Open [127.0.0.1:4317](http://127.0.0.1:4317) or [localhost:4317](http://localhos
 
 ## Local data and limits
 
-The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. Plaintext state lives in `~/.threads-local/project.json`. Use a separate `THREADS_HOME` per project, with one server per directory. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.
+The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. The default project keeps `~/.threads-local/project.json`. Additional projects use separate plaintext files under `projects/` in the same directory. Set `THREADS_HOME` to change the root and run only one server per directory. Projects have separate messages, rules, notes and queues. They share executor configuration and `THREADS_REPO`. Switching projects does not change the code checkout. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.
 
 Real services can receive project rules, selected notes, task content, shared messages and history. Read-only repository access still allows code to reach a model. Keep secrets out of prompts. A [live Codex CLI trial](https://github.com/shaowenfu/threads/issues/13) exercised delegation, a linked reply, cancellation and checkpoint recovery on WSL2. Other environments and models remain unverified. Long-result excerpts and a second native coding executor are outside v0.2.
 
