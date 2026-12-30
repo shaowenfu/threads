@@ -155,3 +155,69 @@ test('a manual retry of a failed continuation retains sender, question and summa
   assert.equal(calls.at(-1).canRoute,false)
   assert.doesNotMatch(JSON.stringify(state.threads[0]),/PRIVATE_ANSWER/)
 })
+
+// Same display name and same executor. Only the question and thread IDs distinguish peers.
+async function codexPeers(gate) {
+  const calls=[]
+  const open=state=>createEngine(state,()=>{},async (engine,c)=>{
+    calls.push({engine,...c})
+    if(c.answerTo&&gate)await gate.promise
+    return {reply:'review'}
+  },['demo','codex'])
+  const app=open({threads:[],worker:'codex',memory:'',version:0})
+  for(let i=0;i<2;i++)app.act({op:'new',text:'same'})
+  await flush()
+  assert.equal(app.state.threads[1].title,app.state.threads[2].title)
+  app.act(ask)
+  await flush()
+  const replyTo=app.receipt('q').messageId
+  assert.equal(app.state.threads[1].status,'waiting')
+  assert.equal(calls.at(-1).question.id,replyTo)
+  calls.length=0
+  const answer={op:'answer',id:2,replyTo,text:'count continuations',requestId:'answer'}
+  const once=()=>assert.deepEqual(calls.map(c=>[c.engine,c.id,c.answerTo,c.canRoute]),
+    [['codex',1,replyTo,false]])
+  return {app,answer,once,reload:state=>open(JSON.parse(JSON.stringify(state)))}
+}
+
+test('same Codex peers retain an open question and deduplicate its answer across restarts',async()=>{
+  const {app,answer,once,reload}=await codexPeers()
+  const pending=reload(app.state)
+  assert.equal(pending.receipt('q').messageId,answer.replyTo)
+  assert.equal(pending.receipt('q').questionStatus,'待回复')
+  assert.equal(pending.state.threads[1].status,'waiting')
+  assert.deepEqual(pending.state.threads[2].questions.map(q=>q.id),[answer.replyTo])
+  pending.act(ask)
+  pending.act(answer)
+  await flush()
+  once()
+  const id=pending.receipt('answer').messageId
+  assert.equal(pending.receipt('answer').status,'completed')
+  const restored=reload(pending.state)
+  assert.equal(restored.receipt('q').questionStatus,'已答复')
+  assert.equal(restored.state.threads[2].questions.length,0)
+  restored.act(ask)
+  restored.act(answer)
+  restored.act({...answer,requestId:'duplicate'})
+  await flush()
+  assert.equal(restored.receipt('answer').messageId,id)
+  assert.equal(restored.receipt('duplicate').status,'rejected')
+  once()
+})
+
+test('same Codex peers cannot queue a second continuation while the first is running',async()=>{
+  const gate=Promise.withResolvers()
+  const {app:{act,receipt,state},answer,once}=await codexPeers(gate)
+  act(answer)
+  assert.equal(state.threads[1].busy,true)
+  act(answer)
+  act({...answer,requestId:'duplicate'})
+  assert.equal(receipt('duplicate').status,'rejected')
+  assert.equal(state.threads[1].queue.length,0)
+  once()
+  gate.resolve()
+  await flush()
+  once()
+  assert.equal(receipt('answer').status,'completed')
+  assert.equal(state.threads[1].busy,false)
+})

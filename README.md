@@ -38,7 +38,7 @@ Open [127.0.0.1:4317](http://127.0.0.1:4317). On Windows you can also run `Start
 
 The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. Plaintext state lives in `~/.threads-local/project.json`. Use a separate `THREADS_HOME` per project, with one server per directory. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.
 
-Real services can receive project rules, selected notes, task content, shared messages and history. Read-only repository access still allows code to reach a model. Keep secrets out of prompts. **Live model behavior remains unverified.** Long-result excerpts and a second native coding executor are outside v0.2.
+Real services can receive project rules, selected notes, task content, shared messages and history. Read-only repository access still allows code to reach a model. Keep secrets out of prompts. A [live Codex CLI trial](https://github.com/shaowenfu/threads/issues/13) exercised delegation, a linked reply, cancellation and checkpoint recovery on WSL2. Other environments and models remain unverified. Long-result excerpts and a second native coding executor are outside v0.2.
 
 ## Contribute
 
