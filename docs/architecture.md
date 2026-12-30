@@ -1,62 +1,74 @@
-# How a turn runs · v0.1
+# How a turn runs · v0.2 development
 
-[English overview](../README.md) · [中文使用说明](../README.zh-CN.md)
+[English overview](../README.md) · [中文使用说明](../README.zh-CN.md) · [Research](claude-projects.md) · [Acceptance scenarios](v0.2.md) · [Tracker](https://github.com/shaowenfu/threads/issues/1)
 
-The project owns the conversation history. An executor receives a bounded view of it for one turn. A coordinator and each worker have separate queues, so a slow worker does not hold up a new coordinator turn. Two turns in the same conversation still run in order.
+A project owns its conversations, notes and delivery receipts. The coordinator is thread 0. Each thread has its own queue and at most one active turn. A user can address a worker directly while the coordinator is busy.
 
 ```mermaid
 flowchart TD
-    U["User"] --> C["Coordinator · thread 0"]
-    U -->|Direct follow-up| A["Thread A"]
-    C -->|Task brief| A
-    C -->|Task brief| B["Thread B"]
-    A -->|Targeted message| B
+    U["User"] --> C["Coordinator"]
+    U -->|Direct follow-up| A["Worker A"]
+    C -->|Delegate| A
+    C -->|Delegate| B["Worker B"]
+    A -->|Question ID| B
+    B -->|Linked answer| A
     A -->|Report and link| C
     B -->|Report and link| C
-    M["Project memory"] --> C
-    M --> A
-    M --> B
-    U -->|Save decision| M
 ```
 
 ## Code map
 
 | File | Responsibility |
 | --- | --- |
-| [index.html](../index.html) | Renders one conversation at a time. Sends commands to `/act` and polls `/state` for changes. |
-| [server.mjs](../server.mjs) | Serves the local interface, checks the request origin for writes, and replaces the project JSON via a temporary file. |
-| [engine.mjs](../engine.mjs) | Owns the queues, cancellation, memory versions, routing limits and reports. |
-| [adapters.mjs](../adapters.mjs) | Converts a single turn to a demo, CLI or HTTP request. Returns text and optional routing suggestions. |
-| [test.mjs](../test.mjs) | Exercises the engine with simulated workers and the HTTP adapter with a local mock. |
+| [index.html](../index.html) | Shows status, draft text per thread, direct controls, links to turns and the handoff preview. |
+| [server.mjs](../server.mjs) | Serves the local UI, reads commands at `/act`, exposes `/state` to the UI and replaces the JSON file through a temporary file. |
+| [engine.mjs](../engine.mjs) | Admits and queues requests, builds context, handles replies, checks versions and coordinates executor switches. |
+| [notes.mjs](../notes.mjs) | Stores project notes and resolves the exact versions selected for a task. |
+| [handoff.mjs](../handoff.mjs) | Validates checkpoint text, source IDs and versions before use. |
+| [adapters.mjs](../adapters.mjs) | Runs one turn through the demo, read-only Codex CLI or a Chat Completions endpoint. |
 
-## Context boundary
+## Delivery and replies
 
-When a queued turn starts, the engine builds its context from the **current** project memory and version, project title, up to 40 recent thread headers, the current request and selected local history. The worker also gets the first 3,000 characters of its opening message. History is limited to the latest 24 eligible messages with at most 4,000 characters each and 12,000 total. These are JavaScript string lengths, not model token counts.
+A request ID identifies one delivery. A message ID identifies a specific entry in a thread. Repeating a request ID with the same payload returns the existing receipt. Reusing that ID with different content fails. The engine saves accepted work before calling the adapter. A full queue (12 waiting requests) or invalid destination produces a rejection. A manual retry is a new request.
 
-Workers do not automatically inherit the coordinator transcript. A task brief must carry the relevant background. Other threads can see titles and receive explicitly forwarded text. Titles can reveal part of a task. The coordinator also sees child reports, up to 360 characters each, with a local link to the full thread. This is a context boundary, not access control. The UI can read the whole local project.
+Direct follow-ups enter the target queue without a coordinator model call. The sidebar shows progress and outstanding questions. Reports link to their original turn. Selecting Stop cancels that thread's pending work and signals its active executor. Work interrupted by a server restart stays in the log for manual retry.
 
-Saving shared memory increments its version. A reply to an older snapshot stays visible with a warning, but its routing actions are ignored. This check does not undo a request already sent or remove old messages from future history.
-
-**Known gaps in v0.1.** When a worker omits its summary, the report falls back to the beginning of its full answer. Cancelled inputs can reappear in recent history. Automatic sends to full queues can be skipped without a receipt. See the [baseline reproduction](claude-projects.md) and [v0.2 plan](v0.2.md) for proposed changes.
-
-## Adapter contract
-
-`run(engine, context, signal)` resolves to a response like this one.
+`run(engine, context, signal)` returns a required `reply` and optional routing fields. For example, worker A can ask B for a detail.
 
 ```json
 {
-  "reply": "I will check the migration separately.",
-  "actions": [
-    {"to": "new", "title": "Migration", "text": "Check that the existing settings file still loads. Report any incompatible fields."}
-  ]
+  "reply": "I need to verify how the export handles zero.",
+  "summary": "Checking the export format.",
+  "actions": [{"type": "ask", "to": 2, "text": "Does the CSV preserve zero?"}]
 }
 ```
 
-Only the coordinator can create workers automatically. It can suggest up to three actions in a reply. A worker can address one other existing worker by numeric ID. The engine stops routing at depth two. Manually relayed messages cannot trigger further routing. A report is appended to the coordinator history without starting another paid turn.
+When B receives the question, a separate `answer` field can release an answer to A. Without one, the UI offers a manual reply. Only the addressed thread can answer the open question. Stopping the asker or changing its executor withdraws its outstanding questions, including those still queued elsewhere. An accepted answer queues one continuation on A with the original question and linked answer. Further automatic routing stops there.
 
-## Recovery and limits
+The coordinator can suggest up to three actions. Only it can create workers automatically. A worker can suggest one action, subject to the two-hop limit. Reports enter the main conversation without invoking its model. A regular worker report uses an explicit summary capped at 360 characters or a generic status if none was provided. Raw worker replies and exception details stay in the original thread by default.
 
-- Switching an idle conversation changes the next executor. It does not resume a native provider process or copy tool state.
-- Stop clears queued work for one thread and requests cancellation of the active adapter. Other threads continue. A restart records interrupted work and requires manual resubmission.
-- There is no background reconciliation, automatic failover, writable coding sandbox or semantic memory retrieval in v0.1.
-- For an adapter change, verify that an unavailable provider leaves history readable, cancellation does not affect siblings, and an old memory version cannot dispatch follow-up work.
+## Context boundary
+
+The engine builds the outgoing context **when a turn starts**. Lengths below are JavaScript string units, not model tokens.
+
+| Scope | Included material |
+| --- | --- |
+| Project | Project name, shared rules and version, up to 40 recent thread IDs with generic labels and busy flags. Display titles stay local. |
+| Task | Goal, acceptance criteria and up to 20 pinned note IDs and versions. Selected titles and bodies share a 6,000-character budget. The engine skips whole notes that are missing, deleted, changed or too large and records warnings on the input. |
+| History | A worker's first eligible input, up to 3,000 characters, and up to 24 recent eligible messages. Recent history has a 4,000-character cap per message and 12,000 overall. Cancelled, failed, interrupted, pending and explicitly stale messages are excluded. |
+| Current turn | Request, sender, routing permission and any linked question or answer. |
+| Checkpoint | Reviewed text and source IDs from this thread, subject to version checks. |
+
+The coordinator can delegate only note references loaded in its own turn. Saving unchanged rules leaves their version intact. A rule change advances the project version. A brief change or an edit to a referenced note advances the affected thread's brief version. A result that arrives after either version changed stays locally visible as stale and cannot dispatch new work.
+
+These checks limit automatic context assembly. The local UI can read the entire project. Shared summaries, task briefs, forwarded text and answers can contain sensitive material. Changing a note cannot retract text already shared.
+
+## Handoff and recovery
+
+1. The user saves the goal, decisions, progress, open questions and next step. Each field holds up to 2,000 characters, with 6,000 total. Up to 16 source message IDs link to eligible completed messages in this thread. Source bodies are omitted from the handoff history. A stale or invalid checkpoint stays available locally for review.
+2. An idle thread previews the context for a target executor. The user can edit the checkpoint or exclude pre-switch history. That history cutoff persists on later turns. The confirmation token binds the preview to its thread, executor and context. A changed preview requires confirmation again.
+3. Confirming a switch preserves the logical thread and starts no model request. Only the first turn on the confirmed switch has rollback protection. If it fails, the prior executor and history cutoff are restored, and queued follow-ups are cancelled without replay. A successful first reply ends that protection.
+
+A handoff carries reviewed text and references. Provider processes, caches and tool state stay outside the project. The v0.2 scope excludes [long-result excerpt references](https://github.com/shaowenfu/threads/issues/11) and [a second native coding executor](https://github.com/shaowenfu/threads/issues/12).
+
+Run `node --test test.mjs *.test.mjs` with Node.js 24. The tests use synthetic data, simulated adapters and local HTTP fixtures. They do not verify live model behavior.

@@ -8,7 +8,7 @@ const threadName = t => t.id ? '子会话 #'+t.id : '主会话'
 const validText = text => typeof text === 'string' && text.trim().length > 0
 
 // Each thread has one active turn. Persist admission before starting any adapter.
-export function createEngine(state, save, run, engines) {
+export function createEngine(state, persist, run, engines) {
   const threads = state.threads
   const find = id => threads.find(t => t.id === id)
   const active = new Map()
@@ -16,6 +16,23 @@ export function createEngine(state, save, run, engines) {
   state.receipts ??= []
   const byId = new Map(state.receipts.map(r=>[r.requestId,r]))
   const messages = new Map()
+
+  // Project the local inbox from accepted work, never infer success from an
+  // empty queue. Reports and delivery notices are not work for the recipient.
+  function save() {
+    const waiting=new Set(state.receipts.filter(r=>r.op==='ask'&&
+      ['已排队','处理中','待回复'].includes(r.questionStatus)).map(r=>r.sourceId))
+    for(const t of threads){
+      t.outgoing=waiting.has(t.id)
+      const last=t.messages.findLast(m=>m.kind==='input')
+      if(t.busy||t.queue.length)t.status='working'
+      else if(['failed','interrupted','cancelled'].includes(last?.status))t.status=last.status
+      else if(waiting.has(t.id)||t.questions?.length)t.status='waiting'
+      else if(last?.stale)t.status='review'
+      else t.status=t.id&&last?.status==='completed'?'completed':'idle'
+    }
+    persist()
+  }
 
   function record(t,from,text,extra={}) {
     const m={id:randomUUID(),kind:'system',status:'completed',from,text,at:Date.now(),...extra}
@@ -122,7 +139,7 @@ export function createEngine(state, save, run, engines) {
     if(!r)return
     Object.assign(r,{status,reason})
     if(r.op==='ask'&&['failed','cancelled','interrupted'].includes(status)){
-      markQuestion(messages.get(r.messageId),'未完成，请重新提问')
+      if(r.questionStatus!=='已取消')markQuestion(messages.get(r.messageId),'未完成，请重新提问')
     }
     for(const id of [r.messageId,r.noticeId]){
       const m=messages.get(id)
@@ -138,6 +155,17 @@ export function createEngine(state, save, run, engines) {
     if(notice)notice.text='提问给 '+threadName(peer)+' · '+status
     peer.questions=(peer.questions||[]).filter(x=>x.id!==q.id)
     if(status==='待回复')peer.questions.push({id:q.id,fromId:r.sourceId,text:q.text})
+  }
+
+  function withdrawQuestions(t) {
+    for(const r of state.receipts){
+      if(r.op!=='ask'||r.sourceId!==t.id||!['已排队','处理中','待回复'].includes(r.questionStatus))continue
+      const peer=find(r.targetId), q=messages.get(r.messageId)
+      peer.queue=peer.queue.filter(j=>j.messageId!==q.id)
+      if(peer.running?.messageId===q.id)active.get(peer.id)?.abort()
+      transition(r,'cancelled','提问方已撤回')
+      markQuestion(q,'已取消')
+    }
   }
 
   function answer(t,replyTo,text,requestId) {
@@ -193,7 +221,7 @@ export function createEngine(state, save, run, engines) {
     }
     if(creating)dest=Object.assign(newThread(validText(title)?title:text,worker),draft)
     r.targetId=dest.id
-    const from=op==='send'||op==='retry'||(creating&&!origin)?'你':threadName(source)
+    const from=op==='send'||(op==='retry'&&!replyTo)||(creating&&!origin)?'你':threadName(source)
     const m=record(dest,from,text,{kind:'input',requestId,retryOf,replyTo,ask:op==='ask',origin:r.origin,sourceId:source.id,
       status:'queued',waiting:true,depth})
     r.messageId=m.id
@@ -247,6 +275,7 @@ export function createEngine(state, save, run, engines) {
       check(validText(out?.reply),'模型未返回正文')
       delete t.pendingSwitch
       const stale=ctx.version!==state.version||ctx.briefVersion!==(t.briefVersion??0)
+      input.stale=stale
       transition(job,'completed')
       const result=record(t,engine,out.reply.slice(0,32000),{kind:'reply',replyTo:job.messageId,version:ctx.version,briefVersion:ctx.briefVersion,stale})
       if(input.ask){
@@ -295,7 +324,10 @@ export function createEngine(state, save, run, engines) {
     if(op==='retry'){
       const m=t.messages.find(x=>x.id===data.messageId)
       check(m?.kind==='input'&&['failed','cancelled','interrupted'].includes(m.status),'无法重试该消息')
-      if(m.ask)deliver(find(m.sourceId),{op:'ask',to:id,text:m.text,requestId,retryOf:m.id,depth:2})
+      if(m.replyTo){
+        check(t.messages.indexOf(m)>=(t.historyStart??0),'旧答复已排除，请重新提问')
+        deliver(find(m.sourceId),{op,to:id,text:m.text,replyTo:m.replyTo,requestId,retryOf:m.id,depth:2})
+      }else if(m.ask)deliver(find(m.sourceId),{op:'ask',to:id,text:m.text,requestId,retryOf:m.id,depth:2})
       else deliver(t,{op,to:id,text:m.text,requestId,retryOf:m.id,depth:m.depth??2})
       return id
     }
@@ -338,16 +370,13 @@ export function createEngine(state, save, run, engines) {
         const expected=preview(t,engine,data.omitHistory)
         check(data.token===expected.token,'交接内容尚未确认或已变化，请重新预览')
         if(t.engine===engine)return id
+        withdrawQuestions(t)
         t.pendingSwitch={engine:t.engine,historyStart:t.historyStart??0}
         if(data.omitHistory)t.historyStart=t.messages.length
         t.engine=engine
       }
     }else if(op==='stop'){
-      for(const r of state.receipts){
-        if(r.op==='ask'&&r.sourceId===id&&['已排队','处理中','待回复'].includes(r.questionStatus)){
-          markQuestion(messages.get(r.messageId),'已取消')
-        }
-      }
+      withdrawQuestions(t)
       if(t.running)transition(t.running,'cancelled','用户已停止')
       for(const j of t.queue)transition(j,'cancelled','用户已取消')
       t.queue=[]

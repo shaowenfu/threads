@@ -8,20 +8,15 @@ English and Chinese are both welcome. A small, reproducible example of lost cont
 
 [v0.2 tracker](https://github.com/shaowenfu/threads/issues/1) · [Research](docs/claude-projects.md) · [Acceptance scenarios](docs/v0.2.md)
 
-Pick an open issue and leave a short note about the change you intend to make. These four tasks have no prerequisites. Search for [available starter issues](https://github.com/shaowenfu/threads/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) if one has already been completed.
+[Browse open issues](https://github.com/shaowenfu/threads/issues?q=is%3Aissue+is%3Aopen) and leave a short note about the change you intend to make. The next experiments are [sharing selected excerpts with a source link](https://github.com/shaowenfu/threads/issues/11) and [testing a second native coding executor](https://github.com/shaowenfu/threads/issues/12). To start small, try a synthetic two-worker scenario and add a regression test for a failure you can reproduce.
 
-| Task | Start here | What to check |
-| --- | --- | --- |
-| [#6 · Offline demo / 离线演示](https://github.com/shaowenfu/threads/issues/6) | `index.html`, `adapters.mjs` | Simulate real worker defaults. The offline sample must not call a real executor. |
-| [#2 · Context boundary / 上下文边界](https://github.com/shaowenfu/threads/issues/2) | `engine.mjs`, `test.mjs` | Try a task with a private marker and no summary. Inspect the inputs of the coordinator and another worker. |
-| [#5 · Memory conflicts / 记忆冲突](https://github.com/shaowenfu/threads/issues/5) | `engine.mjs`, `index.html` | Separate harmless settings changes from real memory updates while a task is running. |
-| [#3 · Delivery receipts / 投递回执](https://github.com/shaowenfu/threads/issues/3) | `engine.mjs`, `server.mjs` | Propose an ID and receipt example first. Check duplicates, restarts and a full queue. |
+可以先用模拟数据复现一次跨会话协作，再补一条失败场景的回归测试。参与后续候选功能前，请在对应 Issue 说明打算验证的场景。
 
 ## Working locally
 
 1. Fork and clone the repository. Use Node.js 24. No dependencies to install.
-2. Create a branch and run `node --test test.mjs` before changing code.
-3. Start `node server.mjs` with a fresh `THREADS_HOME` outside the checkout. Select demo for both coordinator and workers. Try the [parallel example](README.md#try-v01-locally).
+2. Create a branch and run `node --test test.mjs *.test.mjs` before changing code.
+3. Start `node server.mjs` with a fresh `THREADS_HOME` outside the checkout. Select demo for both coordinator and workers. Try the [parallel example](README.md#try-v02-locally).
 4. Make one focused change. For new adapters, use a fake executable or a loopback HTTP server in tests. Keep live accounts and paid model calls out of the test suite.
 5. Run the tests again. In the pull request describe what changed, how you checked it and what you could not test. Include a screenshot for visible changes using synthetic data.
 

@@ -107,6 +107,8 @@ dialog::backdrop{background:#17241f50;backdrop-filter:blur(3px)}
 #fields input[type=checkbox]{accent-color:var(--green);margin:4px 9px 4px 0}
 #fields .check{display:flex;align-items:baseline;overflow-wrap:anywhere}
 .preview{white-space:pre-wrap;overflow-wrap:anywhere;padding:9px 11px;max-height:30vh;overflow:auto}
+.review{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px 14px;background:var(--side);border-radius:12px;padding:14px;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:36vh;overflow:auto}
+.review strong{color:var(--green);font-size:13px;font-weight:550}
 details{font-size:13px;overflow-wrap:anywhere}
 details[open] summary{margin-bottom:7px}
 #toggle,#hideSide,#shade{display:none}
@@ -124,7 +126,7 @@ details[open] summary{margin-bottom:7px}
   #fields input:not([type=checkbox]),#fields select,#fields textarea{font-size:16px}
   #threadState{display:none}
 }
-@media(max-width:410px){.wide{display:none}#engine{max-width:38%}#hint{font-size:11px}}
+@media(max-width:410px){.wide{display:none}#engine{max-width:31%;min-width:0}footer.row{gap:2px;flex-wrap:wrap}footer button{padding-inline:5px}#hint{font-size:11px}}
 </style>
 <body>
 <aside id="side" aria-label="项目会话">
@@ -159,6 +161,7 @@ details[open] summary{margin-bottom:7px}
       <footer class="row">
         <select id="engine" aria-label="切换当前执行器"></select>
         <button id="direct" title="直接给已有会话发送消息">定向</button>
+        <button id="ask" title="向其他子会话提问" hidden>提问</button>
         <button id="context" title="任务目标、验收与笔记引用">引用</button>
         <span class="grow"></span>
         <button id="stop" hidden>停止</button>
@@ -182,15 +185,15 @@ const modal=$('modal'), fields=$('fields'), input=$('input'), feed=$('feed')
 let state, engines, model, current=0, revision='', sequence=0, applied=0, submit
 const drafts=new Map(), retryKeys=new Map(), scrolls=new Map()
 const statusText={
-  idle:'空闲',working:'进行中',waiting:'等待答复',failed:'失败',completed:'已完成',
+  review:'待复核',idle:'空闲',working:'进行中',waiting:'等待答复',failed:'失败',completed:'已完成',
   interrupted:'已中断',cancelled:'已取消',queued:'排队中',running:'进行中',rejected:'未投递'
 }
-const tone=x=>({working:'good',running:'good',waiting:'warn',interrupted:'warn',failed:'bad',rejected:'bad'})[x]||''
+const tone=x=>({review:'warn',working:'good',running:'good',waiting:'warn',interrupted:'warn',failed:'bad',rejected:'bad'})[x]||''
 const thread=id=>state.threads.find(t=>t.id===id)
 const engineName=key=>({demo:'离线演示',codex:'Codex · 只读',api:model||'API'})[key]||key
 const workerName=t=>t.id?'#'+t.id+' '+t.title:'主会话'
-const statusOf=t=>t.status||(t.busy?'working':t.id&&t.messages.at(-1)?.status||'idle')
-const pending=t=>t.questions?.length?t.questions:t.pendingQuestion?[t.pendingQuestion]:[]
+const statusOf=t=>t.status||'idle'
+const pending=t=>t.questions||[]
 const notes=()=>state.notes?.filter(n=>!n.deleted)||[]
 function el(parent,tag,text='',cls=''){
   const node=document.createElement(tag)
@@ -278,7 +281,7 @@ function openThread(id,target){
 function navItem(t){
   const bar=el($('nav'),'div','','navRow'+(t.id===current?' active':''))
   const button=action(bar,'',()=>openThread(t.id),'item'+(t.id===current?' active':''))
-  if(t.busy||t.queue.length){
+  if(t.busy||t.queue.length||t.outgoing){
     const halt=action(bar,'停止',()=>stop(t),'quickStop')
     halt.setAttribute('aria-label','停止 '+workerName(t))
   }
@@ -303,22 +306,23 @@ function render(switched=false){
   for(const x of state.threads.slice(1))navItem(x)
   if(selected!=null)nav.querySelector('[data-thread="'+selected+'"]')?.focus({preventScroll:true})
   nav.scrollTop=top
-  const working=state.threads.filter(x=>x.busy).length, waiting=state.threads.filter(x=>pending(x).length||x.status==='waiting').length
+  const working=state.threads.filter(x=>x.busy).length, waiting=state.threads.reduce((n,x)=>n+pending(x).length,0)
   $('sidebarInfo').textContent=working+' 运行中 · '+waiting+' 等待答复'
   $('heading').textContent=workerName(t)
   $('heading').title=workerName(t)
   $('threadState').className=tone(statusOf(t))
   $('threadState').textContent=statusText[statusOf(t)]
   $('memory').textContent='记忆 · '+state.version
-  $('stop').hidden=!t.busy&&!t.queue.length
+  $('stop').hidden=!t.busy&&!t.queue.length&&!t.outgoing
   const refCount=t.brief?.refs?.length
   $('context').textContent=refCount?'引用 '+refCount:'引用'
   $('direct').hidden=state.threads.length===1
+  $('ask').hidden=!t.id||state.threads.length<3
   options($('engine'),engineOptions(),t.engine)
   $('engine').disabled=!!t.busy
   const mixed=t.engine==='demo'&&state.worker!=='demo'
   const activity=t.busy?(t.queue.length?'运行中 · 排队 '+t.queue.length:'运行中')+'　':''
-  $('hint').textContent=activity+(mixed?'新子会话将使用真实服务 '+engineName(state.worker)+'，可能产生费用。':t.engine==='demo'?'离线演示 · 新子会话默认使用演示模式':'新子会话默认使用 '+engineName(state.worker))
+  $('hint').textContent=activity+(mixed?'手动新建使用 '+engineName(state.worker)+'，可能产生费用。并行示例仅用演示模式。':t.engine==='demo'?'离线演示 · 新子会话默认使用演示模式':'新子会话默认使用 '+engineName(state.worker))
   $('hint').className=mixed?'warn':''
   input.placeholder=t.busy?'发送下一条消息，按顺序处理…':t.id?'继续这项任务…':'讨论需求，或交给子会话处理…'
   renderFeed(t,switched)
@@ -332,8 +336,8 @@ function renderFeed(t,switched){
     box.append(document.querySelector('.brand .mark').cloneNode(true))
     el(box,'h1','今天一起推进什么？')
     el(box,'p','在主会话讨论，把独立任务交给子会话。')
-    if(t.id===0&&t.engine==='demo'&&state.worker==='demo'){
-      action(box,'试试并行派发两项任务  ↗',()=>send('并行：检查导出字段；设计回归测试'),'outline')
+    if(t.id===0&&t.engine==='demo'){
+      action(box,'离线示例 · 并行派发两项任务  ↗',()=>send('并行：检查导出字段；设计回归测试'),'outline')
     }
   }
   for(const m of t.messages)renderMessage(t,m)
@@ -361,8 +365,10 @@ function renderMessage(t,m){
   if(m.status&&(!['completed'].includes(m.status)||m.kind==='delivery')){
     el(line,'span',statusText[m.status]||m.status,tone(m.status))
   }
-  if(m.version!=null)el(line,'span','记忆 v'+m.version)
+  if(m.version!=null&&m.kind==='reply')el(line,'span','记忆 v'+m.version)
   if(m.stale)el(line,'span','已过期','warn')
+  if(m.ask)el(line,'span','定向提问','warn')
+  if(m.replyTo&&m.kind==='input')el(line,'span','定向答复','good')
   el(article,'div',m.text,'body')
   if(m.reason&&m.reason!==m.text)el(article,'div',m.reason,'bad')
   if(m.usedNotes?.length||m.warnings?.length){
@@ -379,6 +385,9 @@ function renderMessage(t,m){
     action(tools,m.targetMessageId?'定位原文 ↗':'打开会话 ↗',()=>openThread(m.link,m.targetMessageId),'action')
     if(m.link!==current)action(tools,'直接跟进',()=>composeTo('send',m.link),'action')
     if(m.link!==current&&thread(m.link).busy)action(tools,'停止任务',()=>stop(thread(m.link)))
+  }
+  if(m.replyTo&&m.kind==='input'){
+    action(tools,'查看原问题',()=>openThread(m.sourceId,m.replyTo),'action')
   }
   if(!system){
     if(state.threads.length>1)action(tools,'转发',()=>composeTo('relay',null,m.text))
@@ -487,11 +496,9 @@ function composeTo(op='new',preferred,text=''){
   }
   if(op==='send'){
     el(fields,'small','直接进入目标会话的队列，无需等待当前会话。')
-    if(current&&state.threads.length>2)action(fields,'改为提问并等待回信',()=>{
-      composeTo('ask',Number(target.value)||undefined,brief.value)
-    },'outline')
+
   }
-  if(op==='ask')el(fields,'small','答复将关联到当前问题。发送前请确认接收会话和共享内容。')
+  if(op==='ask')el(fields,'small','指定会话将看到问题。明确答复会让当前会话继续一次，忙碌时排队。')
   if(op==='relay')el(fields,'small','请检查要分享的文本。转发会启动接收方的一轮执行。')
   brief.focus()
 }
@@ -509,7 +516,7 @@ function retry(t,m){
 }
 function stop(t){
   panel('停止 '+workerName(t),'停止此会话',()=>act('stop',{id:t.id}))
-  el(fields,'p','中断当前轮次并取消 '+t.queue.length+' 条排队请求。其他会话继续执行。')
+  el(fields,'p','中断当前轮次并取消 '+t.queue.length+' 条排队请求。撤回尚未答复的提问，其他任务继续执行。')
 }
 function settings(add=''){
   const version=state.version
@@ -604,7 +611,8 @@ async function switchEngine(id,engine,omitHistory=false){
   if(id!==current||!preview)return
   panel('交接给 '+engineName(engine),'确认切换',()=>act('engine',{id,engine,omitHistory,token:preview.token}))
   el(fields,'small','下方是交接上下文。请确认目标执行器可以读取这些内容。切换不会启动新任务。')
-  const box=check(fields,'排除近期历史',omitHistory)
+  if(thread(id).outgoing)el(fields,'small','切换会撤回尚未答复的提问，避免旧答复自动发送给新执行器。','warn')
+  const box=check(fields,'排除切换前的历史',omitHistory)
   box.onchange=async()=>{
     $('go').disabled=box.disabled=true
     try{await switchEngine(id,engine,box.checked)}
@@ -612,14 +620,29 @@ async function switchEngine(id,engine,omitHistory=false){
     finally{$('go').disabled=box.disabled=false}
   }
   const ctx=preview.context
-  if(ctx&&typeof ctx==='object'){
-    const summary=[]
-    if(ctx.memory)summary.push('项目规则 v'+ctx.version)
-    if(ctx.recent?.length)summary.push('近期消息 '+ctx.recent.length+' 条')
-    if(ctx.checkpoint)summary.push('当前检查点')
-    if(summary.length)el(fields,'small',summary.join(' · '))
+  const review=el(fields,'div','','review'), cp=ctx.checkpoint
+  function row(label,value){
+    if(!value)return
+    el(review,'strong',label)
+    el(review,'div',value)
   }
-  el(fields,'div',JSON.stringify(ctx,null,2),'preview')
+  row('项目',ctx.project)
+  row('规则 v'+ctx.version,ctx.memory)
+  row('任务目标',ctx.task.goal)
+  row('验收条件',ctx.task.acceptance)
+  for(const n of ctx.task.notes)row('笔记 v'+n.version,n.title+'\n'+n.text)
+  for(const warning of ctx.task.warnings)row('提醒',warning)
+  if(cp){
+    if(cp.goal!==ctx.task.goal)row('交接目标',cp.goal)
+    row('已确认',cp.decisions)
+    row('进度',cp.progress)
+    row('待解决',cp.open)
+    row('下一步',cp.next)
+  }
+  row('历史',omitHistory?'已排除':(ctx.original?'初始任务和 ':'')+ctx.recent.length+' 条近期消息')
+  const full=el(fields,'details')
+  el(full,'summary','查看完整上下文和来源 ID')
+  el(full,'div',JSON.stringify(ctx,null,2),'preview')
   action(fields,'编辑检查点',()=>checkpoint(thread(id),()=>switchEngine(id,engine,omitHistory)),'outline')
   el(fields,'small','首次请求失败时将回退。交接不包含原生进程和工具现场。')
 }
@@ -637,6 +660,7 @@ $('handoff').onclick=()=>checkpoint(thread(current))
 $('context').onclick=()=>briefEditor(thread(current))
 $('new').onclick=$('quick').onclick=()=>{drawer(false);composeTo()}
 $('direct').onclick=()=>composeTo('send')
+$('ask').onclick=()=>composeTo('ask')
 $('send').onclick=()=>send()
 $('stop').onclick=()=>stop(thread(current))
 input.oninput=autosize

@@ -2,13 +2,13 @@
 
 [简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Contribute](CONTRIBUTING.md) · [MITNC-1.0](LICENSE)
 
-One project, one conversation for coordination, and a separate thread for each task. Threads is a local-first implementation of the **Coordinator + Threads** workflow from Claude Code Projects, designed to work across coding agents and model providers. It is an independent project.
+**v0.2 · Development build.** Threads is an independent, local-first implementation of the **Coordinator + Threads** workflow from Claude Code Projects. Keep one conversation for coordination and a separate thread for each task. Choose an executor per thread.
 
-Ask the coordinator to review a change and design tests in parallel. Keep talking in the main conversation while both workers run. Open either thread to steer it, forward a message between threads, or save a decision to project memory. The coordinator receives a short report with a link back to each result.
+Ask one worker to check an export format and another to design tests. While they run, you can keep talking to the coordinator, send a correction directly to either worker, or stop one task. The sidebar shows which threads need attention. A report links to the exact turn that produced it.
 
-## Try v0.1 locally
+## Try v0.2 locally
 
-Use [Node.js 24](https://nodejs.org/). No package install or API key is needed for the demo.
+Use [Node.js 24](https://nodejs.org/). The offline demo needs no package install or API key. The interface and agent prompts are in Chinese.
 
 ```sh
 git clone https://github.com/shaowenfu/threads.git
@@ -16,37 +16,38 @@ cd threads
 node server.mjs
 ```
 
-Open [127.0.0.1:4317](http://127.0.0.1:4317). On Windows you can also run `Start.cmd`. The current interface and agent prompts are in Chinese.
+Open [127.0.0.1:4317](http://127.0.0.1:4317). On Windows you can also run `Start.cmd`. Press Ctrl+C to stop the server.
 
-1. With the coordinator on **离线演示** (offline demo), try the parallel sample or type `并行：A；B`. The sample always creates demo workers. Manually creating a worker uses the displayed default executor and may send data to a real service.
-2. Send a follow-up in the main conversation while the two workers are busy. Each thread has its own queue.
-3. Click **打开会话** to inspect a result. Use **转发** to send text to another conversation, or **记入项目** to edit and save shared memory.
-4. Stop the server with Ctrl+C. Start it again to reopen the saved conversations.
+1. With the coordinator on **离线演示** (offline demo), type `并行：检查导出字段；设计回归测试`. The command always creates demo workers. The demo simulates replies locally without model inference.
+2. From the main panel, use **定向** to address an existing thread by number. Use **定位原文** on a report to open that turn, or **直接跟进** to follow up there. **停止** also cancels that thread's queued requests. A busy target processes follow-ups in order.
+3. In worker A, select **提问**, choose worker B and ask a question. In B use **回复原问题** to send a linked answer. A can continue once. Use **转发** to edit and forward a message without requesting an answer.
+4. Write common rules under **记忆**. Under **引用**, set a task goal, acceptance criteria and selected project notes. Expand **本轮引用** on an input to check which note versions were used or skipped.
 
-## Choose an executor
+## Connect a real executor
 
-| Executor | What it does in v0.1 |
+| Executor | Configuration |
 | --- | --- |
-| Offline demo | Simulates dispatch and replies locally. No inference. |
-| Codex CLI | Starts a fresh, read-only `codex exec` for each turn. Requires a recent authenticated CLI. Set `THREADS_REPO` to the absolute path of a trusted checkout for code inspection. |
-| Chat Completions | Connects to one compatible text endpoint. Set `CHAT_URL` to its full URL and `CHAT_MODEL` to the model ID before starting. Supply `CHAT_KEY` in the environment if required. No file tools. |
+| Codex CLI | Install and authenticate a recent CLI. Each turn starts a temporary, read-only `codex exec` with `--ignore-user-config`. Set `THREADS_REPO` to an absolute path for trusted code inspection. |
+| Chat Completions | Before startup, set `CHAT_URL` to the full endpoint and `CHAT_MODEL` to its model ID. Set `CHAT_KEY` in the environment if required. Use HTTPS for remote endpoints. This adapter supports one text endpoint with no file tools. |
 
-Choose the current executor below the composer. Set the default for **new** workers under **记忆**. You can switch an idle thread to another executor. The new executor receives selected text from the same local conversation. Native tool state and provider sessions do not transfer.
+**记忆** controls the default for new workers. Manual creation can call a real service even with a demo coordinator. Check the recipient before sending. Delegation, forwarding and a linked answer can trigger paid requests.
 
-**Privacy and cost.** Run only on a trusted machine. The server listens on IPv4 loopback without authentication. It saves plaintext in `~/.threads-local/project.json`. Set `THREADS_HOME` to a separate directory per project and run only one process per directory. Do not expose this server to the network. A real executor can receive shared memory, thread titles, selected history and task content. Child titles may contain the start of a prompt. Automatic delegation can trigger multiple paid calls. Check the worker default before dispatching.
+**Switch without losing the thread.** Use **交接** to save your goal, decisions, progress, open questions and next step with up to 16 source message IDs. When the thread is idle, select another executor below the composer. Review the preview, optionally exclude earlier history, then confirm. Confirming a switch withdraws outstanding questions sent by this thread and starts no new task. If the first request on that confirmed switch fails, Threads restores the previous executor, cancels queued follow-ups and does not replay them. Inspect the thread before retrying. Handoffs carry text and references, with no native process or tool state.
 
-## Help build v0.2
+## Local data and limits
 
-[Coordination tracker](https://github.com/shaowenfu/threads/issues/1) · [Claude Projects research](docs/claude-projects.md) · [Gaps, priorities and acceptance tests](docs/v0.2.md)
+The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. Plaintext state lives in `~/.threads-local/project.json`. Use a separate `THREADS_HOME` per project, with one server per directory. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.
 
-The first priority is predictable message delivery and control over what each executor receives. The next step is for workers to exchange an answer, retain a shared decision and continue a task on a different executor. These are planned improvements. The current prototype is v0.1.
+Real services can receive project rules, selected notes, task content, shared messages and history. Read-only repository access still allows code to reach a model. Keep secrets out of prompts. **Live model behavior remains unverified.** Long-result excerpts and a second native coding executor are outside v0.2.
 
-We welcome issues and pull requests in English or Chinese. [Pick a starter task](CONTRIBUTING.md#starter-tasks) or [report a reproducible problem](https://github.com/shaowenfu/threads/issues/new/choose). We especially want examples where a worker lost an important decision or received too much history.
+## Contribute
 
-Run `node --test test.mjs` to check the engine and mock API adapter. Tests use no paid services.
+[Tracker](https://github.com/shaowenfu/threads/issues/1) · [Claude Projects research](docs/claude-projects.md) · [Scope and acceptance scenarios](docs/v0.2.md)
+
+Run `node --test test.mjs *.test.mjs` for the offline suite. [Contributions](CONTRIBUTING.md#starter-tasks) and [issue reports](https://github.com/shaowenfu/threads/issues/new/choose) are welcome in English or Chinese. Please use synthetic examples.
 
 ## License
 
-[MIT + NO CLAUDE (MITNC-1.0)](LICENSE) is a **source-available** license with specific exclusions in Section 2. It is not standard MIT or OSI-approved open source. Section 2(c) addresses independent users' choice of tools. Read the full terms before contributing or redistributing.
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE) is a **source-available** license with exclusions in Section 2. Those restrictions rule out OSI open-source classification. Section 2(c) addresses independent users' choice of tools. Read the [full terms](LICENSE) before contributing or redistributing.
 
 [Upstream license text](https://github.com/the-shop/mitnc/blob/v1.1/versions/MITNC-1.0/LICENSE)

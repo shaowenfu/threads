@@ -108,7 +108,7 @@ test('handoff after 26 turns and restart, first failure rolls back without forwa
   first.act({op:'send',id,text:'decision'})
   await flush()
   const source=first.state.threads[id].messages.at(-1)
-  first.act({op:'checkpoint',id,version:1,briefVersion:0,decisions:source.text,sources:[source.id,source.id]})
+  first.act({op:'checkpoint',id,version:1,briefVersion:0,decisions:source.text,next:'test zero',sources:[source.id,source.id]})
   for(let i=0;i<26;i++){
     first.act({op:'send',id,text:'next '+i})
     await flush()
@@ -140,6 +140,14 @@ test('handoff after 26 turns and restart, first failure rolls back without forwa
   assert.equal(calls.at(-1).engine,'demo')
   assert.doesNotMatch(JSON.stringify(calls.at(-1)),/B_ONLY|offline/)
   assert.equal(t.messages.find(m=>m.id===source.id).text,source.text)
+  const again=act({op:'preview',...target})
+  act({op:'engine',...target,token:again.token})
+  act({op:'send',id,text:'accept'})
+  await flush()
+  assert.equal(t.engine,'api')
+  assert.equal(calls.at(-1).id,id)
+  assert.equal(calls.at(-1).checkpoint.decisions,source.text)
+  assert.equal(calls.at(-1).checkpoint.next,'test zero')
 })
 
 test('review token binds current material and history exclusions persist on subsequent turns',async()=>{

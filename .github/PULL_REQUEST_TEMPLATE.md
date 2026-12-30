@@ -4,7 +4,7 @@
 
 ## Verification / 验证
 
-- [ ] I ran `node --test test.mjs` or explained why it was skipped.
+- [ ] I ran `node --test test.mjs *.test.mjs` or explained why it was skipped.
 - [ ] I removed credentials, local state and private transcripts.
 - [ ] I can contribute this work under the [project license](https://github.com/shaowenfu/threads/blob/main/LICENSE).
 

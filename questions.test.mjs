@@ -107,3 +107,51 @@ test('out-of-order answers follow the original IDs and wake a busy sender once e
   await flush()
   assert.deepEqual(calls.slice(3).map(c=>[c.answerTo,c.request,c.canRoute]),[[b,'second',false],[a,'first',false]])
 })
+
+test('stop retracts queued questions without aborting other work',async()=>{
+  const gate=Promise.withResolvers()
+  const {act,calls,receipt}=await setup(c=>c.request==='busy'?gate.promise:undefined)
+  act({op:'send',id:2,text:'busy'})
+  act(ask)
+  act({op:'stop',id:1})
+  gate.resolve({reply:'done'})
+  await flush()
+  act({op:'send',id:2,text:'next'})
+  await flush()
+  assert.equal(receipt('q').status,'cancelled')
+  assert.equal(calls.length,2)
+  assert.doesNotMatch(JSON.stringify(calls),/PRIVATE_Q/)
+})
+
+test('switching withdraws unanswered questions and prevents a late wake on a new executor',async()=>{
+  const {act,calls,receipt,state}=await setup(()=>{})
+  act(ask)
+  await flush()
+  assert.equal(state.threads[1].status,'waiting')
+  const target={id:1,engine:'api',omitHistory:true}
+  const {token}=act({op:'preview',...target})
+  act({op:'engine',...target,token})
+  act({op:'answer',id:2,replyTo:receipt('q').messageId,text:'late',requestId:'late'})
+  await flush()
+  assert.equal(receipt('late').status,'rejected')
+  assert.equal(calls.length,1)
+})
+
+test('a manual retry of a failed continuation retains sender, question and summary boundary',async()=>{
+  let first=true
+  const {act,calls,state,receipt}=await setup(c=>{
+    if(c.answerTo&&first){first=false;throw Error('offline')}
+    if(c.answerTo)return {reply:'ok',summary:'PRIVATE_ANSWER'}
+  })
+  act(ask)
+  await flush()
+  const replyTo=receipt('q').messageId
+  act({op:'answer',id:2,replyTo,text:'answer',requestId:'a'})
+  await flush()
+  act({op:'retry',id:1,messageId:receipt('a').messageId})
+  await flush()
+  assert.equal(calls.at(-1).answerTo,replyTo)
+  assert.equal(calls.at(-1).from,calls.at(-2).from)
+  assert.equal(calls.at(-1).canRoute,false)
+  assert.doesNotMatch(JSON.stringify(state.threads[0]),/PRIVATE_ANSWER/)
+})
