@@ -2,6 +2,8 @@
 
 [执行器能力验证 #12](https://github.com/shaowenfu/threads/issues/12) · [现有架构](architecture.md) · [离线复现实验](coordinator-probe.mjs)
 
+**当前通信方向**　以[本机全双工长连接](realtime.md)为准。下文的文件收发只记录早期验证过程。实时中继和 MCP 适配器已完成独立进程间验证，原生会话唤醒仍待验证。
+
 **研究提案。** 计划让用户从 Codex 或 Antigravity App 提出任务。Threads 维护一个项目级 Coordinator，统一记录目标、选定的决策、任务归属和验收。两端都能当发起方、实现方或复核方。同一次交付的实现和复核分开。已在同一 WSL 项目验证人工启动的文件收发。当前产品仍只允许 Codex 开发，未接入桌面端原生消息接口。
 
 ## 用户只交代一次

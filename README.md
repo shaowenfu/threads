@@ -46,6 +46,12 @@ On smaller screens, open projects from the menu. On phones, use 子会话 to sho
 
 **Switch without losing the thread.** Use **交接** to save your goal, decisions, progress, open questions and next step with up to 16 source message IDs. When the thread is idle, select another executor below the composer. Review the preview, optionally exclude earlier history, then confirm. Confirming a switch withdraws outstanding questions sent by this thread and starts no new task. If the first request on that confirmed switch fails, Threads restores the previous executor, cancels queued follow-ups and does not replay them. Inspect the thread before retrying. Handoffs carry text and references, with no native process or tool state.
 
+## Real-time duplex messaging (WSL / Linux experiment)
+
+Run `node realtime.mjs serve` from the project root. In two other terminals in the same directory, run `node realtime.mjs chat codex` and `node realtime.mjs chat antigravity`. Both ends can send while receiving. The local relay uses persistent Unix domain sockets and keeps messages in memory. Only use it with trusted processes under the same account.
+
+The [duplex guide](docs/realtime.md) covers concurrent probes, delivery receipts and optional MCP stdio tools. Desktop clients need their own configuration. Delivery to a client does not wake its model. This relay is independent of the web UI and cannot trigger coding tasks.
+
 ## Develop in a Git worktree
 
 Bind a trusted repository with a commit. Keep the Threads data directory outside that repository. Choose Codex for the Coordinator and new workers. Confirm **启用开发模式** on the left. This setting persists until disabled. Codex may run commands and modify files. Use only trusted code and tasks.
