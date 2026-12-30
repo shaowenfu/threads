@@ -16,7 +16,7 @@ cd threads
 node server.mjs
 ```
 
-Open [127.0.0.1:4317](http://127.0.0.1:4317). On Windows you can also run `Start.cmd`. Press Ctrl+C to stop the server.
+Open [127.0.0.1:4317](http://127.0.0.1:4317) or [localhost:4317](http://localhost:4317). On Windows you can also run `Start.cmd`. Press Ctrl+C to stop the server.
 
 1. With the coordinator on **离线演示** (offline demo), type `并行：检查导出字段；设计回归测试`. The command always creates demo workers. The demo simulates replies locally without model inference.
 2. From the main panel, use **定向** to address an existing thread by number. Use **定位原文** on a report to open that turn, or **直接跟进** to follow up there. **停止** also cancels that thread's queued requests. A busy target processes follow-ups in order.

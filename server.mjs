@@ -9,7 +9,8 @@ mkdirSync(dir,{recursive:true,mode:0o700})
 const file=join(dir,'project.json')
 const state=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):{title:'我的项目',memory:'',version:0,worker:'demo',threads:[]}
 const html=readFileSync(new URL('index.html',import.meta.url))
-const host='127.0.0.1:'+Number(process.env.PORT||4317)
+const loopback='127.0.0.1'
+const hosts=new Set()
 let revision=Date.now()
 function save(){
   writeFileSync(file+'.tmp',JSON.stringify(state),{mode:0o600})
@@ -22,7 +23,8 @@ const server=createServer(async(req,res)=>{
   res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
   res.setHeader('Content-Type','application/json; charset=utf-8')
   try{
-    if(req.headers.host!==host||req.headers['sec-fetch-site']==='cross-site')throw Error('仅限本机')
+    const host=req.headers.host
+    if(!hosts.has(host)||req.headers['sec-fetch-site']==='cross-site')throw Error('仅限本机')
     if(req.method==='GET'&&req.url==='/'){
       res.setHeader('Content-Type','text/html; charset=utf-8')
       return res.end(html)
@@ -43,7 +45,11 @@ const server=createServer(async(req,res)=>{
   }catch(e){res.writeHead(400);res.end(JSON.stringify({error:e.message}))}
 })
 server.on('error',e=>{console.error('启动失败',e.message);process.exitCode=1})
-server.listen(Number(host.split(':')[1]),'127.0.0.1',()=>{
+server.listen(Number(process.env.PORT||4317),loopback,()=>{
+  const {port}=server.address()
+  const suffix=port===80?'':':'+port
+  hosts.add(loopback+suffix)
+  hosts.add('localhost'+suffix)
   app=createEngine(state,save,run,engines)
-  console.log('打开 http://'+host+'  ·  本地数据 '+file)
+  console.log('打开 http://'+loopback+suffix+'  ·  本地数据 '+file)
 })

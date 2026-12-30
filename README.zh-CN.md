@@ -16,7 +16,7 @@ cd threads
 node server.mjs
 ```
 
-打开 [127.0.0.1:4317](http://127.0.0.1:4317)。Windows 也可以双击 `Start.cmd` 并保持窗口打开。按 Ctrl+C 停止服务。
+打开 [127.0.0.1:4317](http://127.0.0.1:4317) 或 [localhost:4317](http://localhost:4317)。Windows 也可以双击 `Start.cmd` 并保持窗口打开。按 Ctrl+C 停止服务。
 
 ### 三分钟试用
 
