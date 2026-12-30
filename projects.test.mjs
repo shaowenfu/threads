@@ -65,3 +65,30 @@ test('unknown projects never fall back to the default, including malformed IDs',
   assert.throws(()=>store.get('default').act({op:'settings',title:'Second',text:'',engine:'demo'}))
   assert.equal(store.get(id).state.title,'Second')
 })
+
+test('a project pins its Git root across restart without granting it to another project',async t=>{
+  const {execFileSync}=await import('node:child_process')
+  const {mkdir,realpath}=await import('node:fs/promises')
+  const dir=await workspace(t)
+  const repo=join(dir,'sample')
+  execFileSync('git',['init','-q',repo])
+  await mkdir(join(repo,'src'))
+  const calls=[]
+  const open=()=>openProjects(join(dir,'data'),async(engine,c,signal,options)=>{
+    calls.push({engine,repo:options.repo,context:JSON.stringify(c)})
+    return {reply:'ok'}
+  },['demo','codex'])
+  const store=open()
+  assert.throws(()=>store.create('bad',{repository:join(repo,'src')}),/根目录/)
+  assert.throws(()=>store.create('bad',{repository:'relative'}),/绝对路径/)
+  const id=store.create('A',{engine:'codex',repository:repo})
+  const other=store.create('B',{engine:'codex'})
+  const restored=open()
+  assert.equal(restored.get(id).state.worker,'codex')
+  for(const key of [id,other])restored.get(key).act({op:'send',text:'hello'})
+  await flush()
+  assert.deepEqual(calls.map(x=>[x.engine,x.repo]),[['codex',await realpath(repo)],['codex',null]])
+  assert.ok(calls.every(x=>!x.context.includes('sample')))
+  restored.get(other).act({op:'bindRepository',repository:repo})
+  assert.throws(()=>restored.get(other).act({op:'bindRepository',repository:repo}),/已绑定/)
+})

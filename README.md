@@ -39,7 +39,7 @@ On smaller screens, open projects from the menu. On phones, use 子会话 to sho
 
 | Executor | Configuration |
 | --- | --- |
-| Codex CLI | Install and authenticate a recent CLI. Each turn starts a temporary, read-only `codex exec` with `--ignore-user-config`. Set `THREADS_REPO` to an absolute path for trusted code inspection. |
+| Codex CLI | Install and authenticate a recent CLI. Each turn starts a temporary, read-only `codex exec` with `--ignore-user-config`. Select Codex at project creation to use it for the coordinator and new workers. |
 | Chat Completions | Before startup, set `CHAT_URL` to the full endpoint and `CHAT_MODEL` to its model ID. Set `CHAT_KEY` in the environment if required. Use HTTPS for remote endpoints. This adapter supports one text endpoint with no file tools. |
 
 **记忆** controls the default for new workers. Manual creation can call a real service even with a demo coordinator. Check the recipient before sending. Delegation, forwarding and a linked answer can trigger paid requests.
@@ -48,7 +48,7 @@ On smaller screens, open projects from the menu. On phones, use 子会话 to sho
 
 ## Local data and limits
 
-The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. The default project keeps `~/.threads-local/project.json`. Additional projects use separate plaintext files under `projects/` in the same directory. Set `THREADS_HOME` to change the root and run only one server per directory. Projects have separate messages, rules, notes and queues. They share executor configuration and `THREADS_REPO`. Switching projects does not change the code checkout. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.
+The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. The default project keeps `~/.threads-local/project.json`. Additional projects use separate plaintext files under `projects/` in the same directory. Set `THREADS_HOME` to change the root and run only one server per directory. Projects have separate messages, rules, notes and queues. Set a trusted absolute Git root in **新建项目** or **绑定仓库**. Each project keeps its binding. Create another project to use a different checkout. Existing projects without a binding retain the legacy `THREADS_REPO` fallback. New projects without a binding use a temporary folder. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.
 
 Real services can receive project rules, selected notes, task content, shared messages and history. Read-only repository access still allows code to reach a model. Keep secrets out of prompts. A [live Codex CLI trial](https://github.com/shaowenfu/threads/issues/13) exercised delegation, a linked reply, cancellation and checkpoint recovery on WSL2. Other environments and models remain unverified. Long-result excerpts and a second native coding executor are outside v0.2.
 

@@ -38,7 +38,7 @@ svg{height:18px;width:18px;flex:none;fill:none;stroke:currentColor;stroke-width:
 #side{background:var(--side);padding:0 13px 14px;border-right:1px solid var(--line);overflow:auto}
 .brand{padding:0 10px;gap:10px;font:600 24px Georgia,serif;letter-spacing:-.6px;height:66px;flex:none}
 .mark{width:29px;height:29px;color:var(--accent)}
-#side nav button,#name{width:100%;justify-content:start;text-align:left;padding:9px 11px;gap:10px;font-size:14px}
+#side nav button,#name,#repository{width:100%;justify-content:start;text-align:left;padding:9px 11px;gap:10px;font-size:14px}
 #side nav button[aria-current]{background:#e6e4de;font-weight:550}
 #side nav button svg,#name svg{color:#746e66}
 #side nav button[aria-current] svg{color:var(--accent)}
@@ -178,6 +178,7 @@ footer button{padding-inline:7px}
   <div class="sectionTitle" title="切换主会话执行器">执行环境</div>
   <nav id="environments" aria-label="Coordinator 执行环境"></nav>
   <div class="grow"></div>
+  <button id="repository" title="本地代码仓库"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="19" r="2.5"/><path d="M6 8v8m12-7q0 5-6 5t-6 3"/></svg><span class="ellipsis">绑定仓库</span></button>
   <button id="name"><svg viewBox="0 0 24 24"><path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>项目设置</button>
   <small id="serverStatus" class="row"><i></i>本地服务已连接</small>
 </aside>
@@ -350,13 +351,16 @@ async function switchProject(id){
 function addProject(){
   drawer(false)
   panel('新建项目','创建项目',async()=>{
-    const result=await act('createProject',{title:title.value})
+    const result=await act('createProject',{title:title.value,repository:repo.value.trim(),engine:executor.value})
     await switchProject(result.project)
   })
   const title=field('projectName','项目名称')
   title.required=true
   title.maxLength=50
-  el(fields,'small','新项目使用离线演示，单独保存会话、规则和笔记。所有项目共用本机服务的执行器配置。')
+  const repo=field('repo','本地 Git 仓库根目录（可选）')
+  repo.maxLength=4096
+  const executor=select('initialEngine','主会话与新子会话',engineOptions().filter(([k])=>k!=='api'),'demo')
+  el(fields,'small','仅绑定可信仓库，绑定后不能改指向其他仓库。Codex 可读取代码，发送消息会使用账号额度。')
   title.focus()
 }
 async function act(op,params={}){
@@ -435,7 +439,21 @@ function icon(parent,key){
   svg.append(path)
   parent.append(svg)
 }
+function repository(){
+  drawer(false)
+  const bound=state.repository
+  panel('本地 Git 仓库',bound?'关闭':'确认绑定',async()=>{
+    if(!bound)await act('bindRepository',{repository:path.value.trim()})
+  })
+  const path=field('repo','仓库根目录（绝对路径）',bound)
+  path.readOnly=!!bound
+  path.required=true
+  path.maxLength=4096
+  el(fields,'small',bound?'这个项目已绑定此目录。要使用其他仓库，请新建项目。':'只绑定可信仓库。Codex 能读取其中的代码。绑定后无法更换，已有会话将继续保留。')
+}
 function renderSide(){
+  $('repository').querySelector('span').textContent=state.repository?.split(/[\\/]/).at(-1)||'绑定仓库'
+  $('repository').title=state.repository||'绑定本地 Git 仓库'
   const main=thread(0)
   $('project').textContent=state.title
   $('project').title=state.title
@@ -808,7 +826,7 @@ async function switchEngine(id,engine,omitHistory=false){
   if((id&&id!==current)||!preview)return
   panel('交接给 '+engineName(engine),'确认切换',()=>act('engine',{id,engine,omitHistory,token:preview.token}))
   el(fields,'small','下方是交接上下文。请确认目标执行器可以读取这些内容。切换不会启动新任务。')
-  if(engine==='codex')el(fields,'small','所有项目共用服务端配置的只读代码目录，切换项目不会切换仓库。')
+  if(engine==='codex')el(fields,'small',state.repository?'只读仓库 · '+state.repository:state.repository===null?'未绑定仓库，使用临时目录。':'旧版项目沿用服务端配置，未配置则使用临时目录。')
   if(thread(id).outgoing)el(fields,'small','切换会撤回尚未答复的提问，避免旧答复自动发送给新执行器。','warn')
   const box=check(fields,'排除切换前的历史',omitHistory)
   box.onchange=async()=>{
@@ -863,6 +881,7 @@ for(const worker of [false,true]){
 }
 $('err').onclick=()=>$('err').textContent=''
 $('addProject').onclick=addProject
+$('repository').onclick=repository
 $('name').onclick=$('memory').onclick=()=>{drawer(false);settings()}
 $('toggle').onclick=()=>drawer(true)
 $('shade').onclick=$('hideSide').onclick=()=>drawer(false)
