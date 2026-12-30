@@ -64,6 +64,15 @@ function render(force=false){
   el('p','在这里讨论，或把独立任务交给子会话。',a)
   if(t.engine==='demo')btn('离线示例 · 仅用 demo 并行派发两项任务',a,()=>{$('input').value='并行：分析练习页交互；列出评分测试场景';send()})
  }
+ for(const q of t.questions||[])btn('回复 #'+q.fromId+' · '+q.text.slice(0,50),f,()=>{
+  const text=prompt('仅分享这条答复')
+  if(text)act('answer',{replyTo:q.id,text}).catch(error)
+ })
+ if(t.id)for(const peer of s.threads.filter(x=>x.id&&x.id!==t.id))
+  btn('提问给 #'+peer.id+(peer.busy?'（排队）':''),f,()=>{
+   const text=prompt('仅分享问题，答复到达后将排队续办')
+   if(text)act('ask',{to:peer.id,text}).catch(error)
+  })
  for(const m of t.messages){
   const a=el('div','',f,'msg '+(m.from==='你'?'mine':m.link!=null?'note':''))
   el('small',label(m.from)+(m.waiting?' · 排队中':'')+(m.stale?' · 旧版记忆':'')+'  '+new Date(m.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),a)

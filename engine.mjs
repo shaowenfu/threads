@@ -35,6 +35,8 @@ export function createEngine(state, save, run, engines) {
       m.status??=m.waiting?'queued':'completed'
       messages.set(m.id,m)
     }
+  }
+  for(const t of threads){
     const interrupted=t.busy||t.queue.length||t.running||t.messages.some(m=>m.waiting&&m.kind==='input')
     if(interrupted){
       // v0.1 stored queue indices and a busy flag, without an active ID.
@@ -77,6 +79,8 @@ export function createEngine(state, save, run, engines) {
       threads:threads.slice(-40).map(x=>({id:x.id,title:threadName(x),busy:!!x.busy})),
       original:t.id?t.messages.find(m=>m.kind==='input'&&
         (m.status==='completed'||m===input))?.text.slice(0,3000):undefined,
+      question:input.ask?{id:input.id,fromId:input.sourceId}:undefined,
+      answerTo:input.replyTo,asked:input.replyTo?messages.get(input.replyTo)?.text:undefined,
       recent,from:actor(input),canRoute:job.depth<2,request:input.text}
   }
 
@@ -84,16 +88,38 @@ export function createEngine(state, save, run, engines) {
     const r=byId.get(job.requestId)
     if(!r)return
     Object.assign(r,{status,reason})
+    if(r.op==='ask'&&['failed','cancelled','interrupted'].includes(status)){
+      markQuestion(messages.get(r.messageId),'未完成，请重新提问')
+    }
     for(const id of [r.messageId,r.noticeId]){
       const m=messages.get(id)
       if(m)Object.assign(m,{status,reason,waiting:status==='queued'})
     }
   }
 
+  // The question is the recipient's input. Only its recipient can release a reply.
+  function markQuestion(q,status) {
+    const r=byId.get(q.requestId), peer=find(r.targetId)
+    r.questionStatus=status
+    const notice=messages.get(r.noticeId)
+    if(notice)notice.text='提问给 '+threadName(peer)+' · '+status
+    peer.questions=(peer.questions||[]).filter(x=>x.id!==q.id)
+    if(status==='待回复')peer.questions.push({id:q.id,fromId:r.sourceId,text:q.text})
+  }
+
+  function answer(t,replyTo,text,requestId) {
+    const q=messages.get(replyTo)
+    check(q?.ask&&byId.get(q.requestId).targetId===t.id,'问题不存在或答复者不匹配')
+    return deliver(t,{op:'answer',to:q.sourceId,text,replyTo,depth:2,origin:q.id,requestId,
+      blocked:!t.questions?.some(x=>x.id===replyTo)?'问题已处理或尚未开放答复':undefined})
+  }
+
   function deliver(source,request) {
-    const {op,text,to,title,depth=0,origin,requestId=randomUUID(),blocked,retryOf}=request
+    const {op,text,to,title,depth=0,origin,requestId=randomUUID(),blocked,retryOf,replyTo}=request
     check(typeof requestId==='string' && /^[a-zA-Z0-9_-]{1,120}$/.test(requestId),'请求 ID 无效')
-    const signature=digest([source.id,op,to,text,title,depth,origin,retryOf])
+    const identity=[source.id,op,to,text,title,depth,origin,retryOf]
+    if(replyTo)identity.push(replyTo)
+    const signature=digest(identity)
     const previous=byId.get(requestId)
     if(previous){
       check(previous.signature===signature,'同一请求 ID 不能用于不同内容')
@@ -112,6 +138,7 @@ export function createEngine(state, save, run, engines) {
       else if(creating&&!engines.includes(worker))reason='默认执行器不可用'
       else if(!creating&&!dest)reason='目标会话不存在'
       else if(op!=='send'&&op!=='retry'&&dest===source)reason='不能转发给自己'
+      else if(op==='ask'&&(!source.id||!dest.id))reason='仅支持子会话之间提问'
       else if(dest?.queue.length>=12)reason='目标排队已满，稍后重试'
     }
     state.receipts.push(r)
@@ -122,14 +149,22 @@ export function createEngine(state, save, run, engines) {
       save()
       return r
     }
+    if(replyTo){
+      r.replyTo=replyTo
+      markQuestion(messages.get(replyTo),'已答复')
+    }
     if(creating)dest=newThread(validText(title)?title:text,worker)
     r.targetId=dest.id
     const from=op==='send'||op==='retry'||(creating&&!origin)?'你':threadName(source)
-    const m=record(dest,from,text,{kind:'input',requestId,retryOf,origin:r.origin,sourceId:source.id,
+    const m=record(dest,from,text,{kind:'input',requestId,retryOf,replyTo,ask:op==='ask',origin:r.origin,sourceId:source.id,
       status:'queued',waiting:true,depth})
     r.messageId=m.id
     if(dest!==source)r.noticeId=record(source,'系统','投递到 '+threadName(dest),{
       link:dest.id,targetMessageId:m.id,kind:'delivery',status:'queued',requestId}).id
+    if(m.ask){
+      r.taskId=origin||source.running?.messageId||source.messages.findLast(x=>x.kind==='input')?.id
+      markQuestion(m,'已排队')
+    }
     dest.queue.push({messageId:m.id,requestId,depth})
     save()
     void pump(dest)
@@ -145,7 +180,7 @@ export function createEngine(state, save, run, engines) {
       else if(i>=(t.id?1:3)||job.depth>=2||(!t.id&&job.depth))blocked='达到路由上限'
       else if(creating?t.id!==0:!Number.isInteger(a?.to)||a.to<=0)blocked='无效的委派目标'
       else if(typeof a.text==='string'&&a.text.length>6000)blocked='委派超过 6000 字符'
-      deliver(t,{op:creating?'new':'relay',to:a?.to,title:a?.title,text:a?.text,depth:job.depth+1,
+      deliver(t,{op:creating?'new':a?.type==='ask'?'ask':'relay',to:a?.to,title:a?.title,text:a?.text,depth:a?.type==='ask'?2:job.depth+1,
         origin:job.messageId,requestId:'auto_'+job.messageId+'_'+i,blocked})
     }
   }
@@ -157,6 +192,8 @@ export function createEngine(state, save, run, engines) {
     t.running=job
     active.set(t.id,ctl)
     transition(job,'running')
+    const input=messages.get(job.messageId)
+    if(input.ask&&byId.get(input.requestId).questionStatus!=='已取消')markQuestion(input,'处理中')
     const ctx=context(t,job), engine=t.engine
     save()
     try{
@@ -166,8 +203,20 @@ export function createEngine(state, save, run, engines) {
       const stale=ctx.version!==state.version
       transition(job,'completed')
       const result=record(t,engine,out.reply.slice(0,32000),{kind:'reply',replyTo:job.messageId,version:ctx.version,stale})
+      if(input.ask){
+        const q=byId.get(input.requestId)
+        if(stale||q.questionStatus==='已取消')markQuestion(input,stale?'已过期，请重新提问':'已取消')
+        else {
+          markQuestion(input,'待回复')
+          if(validText(out.answer)){
+            const r=answer(t,input.id,out.answer,'answer_'+input.id)
+            if(r.status==='rejected')record(find(input.sourceId),'系统','答复未送达 · '+r.reason+'，请在对方会话手动回复',{link:t.id,targetMessageId:input.id})
+          }
+        }
+      }
       if(t.id){
-        const summary=validText(out.summary)?out.summary.trim().slice(0,360):'已完成，打开原会话查看结果'
+        const summary=input.ask?'收到定向问题 · '+byId.get(input.requestId).questionStatus:
+          input.replyTo?'已收到答复并续办':validText(out.summary)?out.summary.trim().slice(0,360):'已完成，打开原会话查看结果'
         record(threads[0],threadName(t),(stale?'〔旧版记忆〕':'')+summary,
           {kind:'report',stale,version:ctx.version,link:t.id,targetMessageId:result.id,shareable:true})
       }
@@ -192,15 +241,20 @@ export function createEngine(state, save, run, engines) {
     const {op,id=0,text='',engine,to,version,requestId}=data
     const t=find(id)
     check(t,'会话不存在')
+    if(op==='answer'){
+      answer(t,data.replyTo,text,requestId)
+      return id
+    }
     if(op==='retry'){
       const m=t.messages.find(x=>x.id===data.messageId)
       check(m?.kind==='input'&&['failed','cancelled','interrupted'].includes(m.status),'无法重试该消息')
-      deliver(t,{op,to:id,text:m.text,requestId,retryOf:m.id,depth:m.depth??2})
+      if(m.ask)deliver(find(m.sourceId),{op:'ask',to:id,text:m.text,requestId,retryOf:m.id,depth:2})
+      else deliver(t,{op,to:id,text:m.text,requestId,retryOf:m.id,depth:m.depth??2})
       return id
     }
-    if(['new','send','relay'].includes(op)){
+    if(['new','send','relay','ask'].includes(op)){
       const source=op==='new'?threads[0]:t
-      const r=deliver(source,{op,text,to:op==='send'?id:to,requestId,depth:op==='relay'?2:0})
+      const r=deliver(source,{op,text,to:op==='send'?id:to,requestId,depth:['ask','relay'].includes(op)?2:0})
       return op==='new'&&r.targetId!=null?r.targetId:id
     }
     check(typeof text==='string' && text.length<=10000,'单次最多 10000 字符')
@@ -228,6 +282,11 @@ export function createEngine(state, save, run, engines) {
         t.engine=engine
       }
     }else if(op==='stop'){
+      for(const r of state.receipts){
+        if(r.op==='ask'&&r.sourceId===id&&['已排队','处理中','待回复'].includes(r.questionStatus)){
+          markQuestion(messages.get(r.messageId),'已取消')
+        }
+      }
       if(t.running)transition(t.running,'cancelled','用户已停止')
       for(const j of t.queue)transition(j,'cancelled','用户已取消')
       t.queue=[]
