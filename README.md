@@ -39,7 +39,7 @@ On smaller screens, open projects from the menu. On phones, use 子会话 to sho
 
 | Executor | Configuration |
 | --- | --- |
-| Codex CLI | Install and authenticate a recent CLI. Each turn starts a temporary, read-only `codex exec` with `--ignore-user-config`. Select Codex at project creation to use it for the coordinator and new workers. |
+| Codex CLI | Install and authenticate a recent CLI. By default each turn starts a temporary, read-only `codex exec` with `--ignore-user-config`. CLI login is required, since server API keys are excluded from the child environment. Select Codex at project creation to use it for the coordinator and new workers. |
 | Chat Completions | Before startup, set `CHAT_URL` to the full endpoint and `CHAT_MODEL` to its model ID. Set `CHAT_KEY` in the environment if required. Use HTTPS for remote endpoints. This adapter supports one text endpoint with no file tools. |
 
 **记忆** controls the default for new workers. Manual creation can call a real service even with a demo coordinator. Check the recipient before sending. Delegation, forwarding and a linked answer can trigger paid requests.

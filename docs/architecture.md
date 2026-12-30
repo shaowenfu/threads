@@ -26,7 +26,7 @@ flowchart TD
 | [engine.mjs](../engine.mjs) | Admits and queues requests, builds context, handles replies, checks versions and coordinates executor switches. |
 | [notes.mjs](../notes.mjs) | Stores project notes and resolves the exact versions selected for a task. |
 | [handoff.mjs](../handoff.mjs) | Validates checkpoint text, source IDs and versions before use. |
-| [adapters.mjs](../adapters.mjs) | Runs one turn through the demo, read-only Codex CLI or a Chat Completions endpoint. |
+| [adapters.mjs](../adapters.mjs) | Runs one turn through the demo, role-specific Codex CLI or a Chat Completions endpoint. |
 
 ## Delivery and replies
 
@@ -73,3 +73,7 @@ These checks limit automatic context assembly. The local UI can read the entire 
 A handoff carries reviewed text and references. Provider processes, caches and tool state stay outside the project. The v0.2 scope excludes [long-result excerpt references](https://github.com/shaowenfu/threads/issues/11) and [a second native coding executor](https://github.com/shaowenfu/threads/issues/12).
 
 Run `node --test test.mjs *.test.mjs` with Node.js 24. The tests use synthetic data, simulated adapters and local HTTP fixtures. They do not verify live model behavior.
+
+## Codex execution roles
+
+The caller passes the checkout and permissions separately from the prompt. Ordinary turns and the Coordinator use read-only CLI processes. An implementation turn requires a positive worker ID, an explicit checkout and a server-side write grant. It uses `workspace-write`, with ten minutes for edits and local tests. A separate review call stays read-only and returns only a verdict and explanation. A reply cannot turn on a permission or grant itself a commit. Cancellation signals the CLI process group on Unix or uses taskkill on Windows. Local commands, temporary files and account access still depend on the installed CLI and OS.

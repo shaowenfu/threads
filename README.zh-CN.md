@@ -39,7 +39,7 @@ node server.mjs
 
 | 执行器 | 配置 |
 | --- | --- |
-| Codex CLI | 安装新版 CLI 并登录。每轮启动新的只读临时 `codex exec`，忽略用户 `config.toml`。在项目中绑定可信仓库后可检查代码。 |
+| Codex CLI | 安装新版 CLI 并登录。默认每轮启动新的只读临时 `codex exec`，忽略用户 `config.toml`。子进程不继承服务端 API 密钥，请使用 CLI 登录。在项目中绑定可信仓库后可检查代码。 |
 | Chat Completions | 启动前设置完整的 `CHAT_URL` 和模型名 `CHAT_MODEL`。如需认证，在进程环境中提供 `CHAT_KEY`。远程服务使用 HTTPS。当前支持一个文本端点，没有文件工具。 |
 
 例如，使用本机已启动的兼容服务时，可在 PowerShell 中运行以下命令。
