@@ -35,9 +35,18 @@ export function createEngine(state, save, run, engines) {
       m.status??=m.waiting?'queued':'completed'
       messages.set(m.id,m)
     }
-    if(t.busy || t.queue.length){
-      record(t,'系统','上次执行中断。历史已保留，未完成的请求请重新发送。')
+    const interrupted=t.busy||t.queue.length||t.running||t.messages.some(m=>m.waiting&&m.kind==='input')
+    if(interrupted){
+      // v0.1 stored queue indices and a busy flag, without an active ID.
+      const legacy=t.busy&&!t.running?t.messages.findLast(m=>m.kind==='input'&&!m.waiting):null
+      for(const m of t.messages){
+        if(m.kind!=='input'||(!m.waiting&&m.status!=='running'&&m!==legacy))continue
+        Object.assign(m,{status:'interrupted',waiting:false})
+        transition(m,'interrupted','服务中断，未重放')
+      }
+      record(t,'系统','上次执行中断。已保留记录，请按需重试。')
       t.busy=false
+      delete t.running
       t.queue=[]
     }
   }
@@ -53,7 +62,7 @@ export function createEngine(state, save, run, engines) {
   function context(t,job) {
     const input=messages.get(job.messageId)
     // Legacy reports may include truncated worker replies and raw exception text.
-    const history=t.messages.filter(m=>m!==input&&!m.waiting&&
+    const history=t.messages.filter(m=>m!==input&&!m.waiting&&m.status==='completed'&&
       (m.kind==='input'||m.kind==='reply'||m.kind==='report'&&m.shareable===true))
     let budget=12000
     const recent=[]
@@ -66,7 +75,8 @@ export function createEngine(state, save, run, engines) {
     return {role:t.id===0?'主会话':'子会话',id:t.id,project:state.title,
       memory:state.memory,version:state.version,
       threads:threads.slice(-40).map(x=>({id:x.id,title:threadName(x),busy:!!x.busy})),
-      original:t.id?t.messages[0]?.text.slice(0,3000):undefined,
+      original:t.id?t.messages.find(m=>m.kind==='input'&&
+        (m.status==='completed'||m===input))?.text.slice(0,3000):undefined,
       recent,from:actor(input),canRoute:job.depth<2,request:input.text}
   }
 
@@ -81,9 +91,9 @@ export function createEngine(state, save, run, engines) {
   }
 
   function deliver(source,request) {
-    const {op,text,to,title,depth=0,origin,requestId=randomUUID(),blocked}=request
+    const {op,text,to,title,depth=0,origin,requestId=randomUUID(),blocked,retryOf}=request
     check(typeof requestId==='string' && /^[a-zA-Z0-9_-]{1,120}$/.test(requestId),'请求 ID 无效')
-    const signature=digest([source.id,op,to,text,title,depth,origin])
+    const signature=digest([source.id,op,to,text,title,depth,origin,retryOf])
     const previous=byId.get(requestId)
     if(previous){
       check(previous.signature===signature,'同一请求 ID 不能用于不同内容')
@@ -100,7 +110,7 @@ export function createEngine(state, save, run, engines) {
       else if(text.length>limit)reason='消息超过 '+limit+' 字符，请缩短后重发'
       else if(creating&&!engines.includes(state.worker))reason='默认执行器不可用'
       else if(!creating&&!dest)reason='目标会话不存在'
-      else if(op!=='send'&&dest===source)reason='不能转发给自己'
+      else if(op!=='send'&&op!=='retry'&&dest===source)reason='不能转发给自己'
       else if(dest?.queue.length>=12)reason='目标排队已满，稍后重试'
     }
     state.receipts.push(r)
@@ -113,8 +123,8 @@ export function createEngine(state, save, run, engines) {
     }
     if(creating)dest=newThread(validText(title)?title:text,state.worker)
     r.targetId=dest.id
-    const from=op==='send'||(creating&&!origin)?'你':threadName(source)
-    const m=record(dest,from,text,{kind:'input',requestId,origin:r.origin,sourceId:source.id,
+    const from=op==='send'||op==='retry'||(creating&&!origin)?'你':threadName(source)
+    const m=record(dest,from,text,{kind:'input',requestId,retryOf,origin:r.origin,sourceId:source.id,
       status:'queued',waiting:true,depth})
     r.messageId=m.id
     if(dest!==source)r.noticeId=record(source,'系统','投递到 '+threadName(dest),{
@@ -181,6 +191,12 @@ export function createEngine(state, save, run, engines) {
     const {op,id=0,text='',engine,to,version,requestId}=data
     const t=find(id)
     check(t,'会话不存在')
+    if(op==='retry'){
+      const m=t.messages.find(x=>x.id===data.messageId)
+      check(m?.kind==='input'&&['failed','cancelled','interrupted'].includes(m.status),'无法重试该消息')
+      deliver(t,{op,to:id,text:m.text,requestId,retryOf:m.id,depth:m.depth??2})
+      return id
+    }
     if(['new','send','relay'].includes(op)){
       const source=op==='new'?threads[0]:t
       const r=deliver(source,{op,text,to:op==='send'?id:to,requestId,depth:op==='relay'?2:0})
@@ -202,7 +218,8 @@ export function createEngine(state, save, run, engines) {
         t.engine=engine
       }
     }else if(op==='stop'){
-      for(const j of t.queue)transition(j,'cancelled')
+      if(t.running)transition(t.running,'cancelled','用户已停止')
+      for(const j of t.queue)transition(j,'cancelled','用户已取消')
       t.queue=[]
       active.get(id)?.abort()
     }else throw Error('未知操作')

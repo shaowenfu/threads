@@ -69,6 +69,8 @@ function render(force=false){
   el('small',label(m.from)+(m.waiting?' · 排队中':'')+(m.stale?' · 旧版记忆':'')+'  '+new Date(m.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}),a)
   el('div',m.text,a)
   if(m.kind==='delivery')el('small',m.status+' · '+m.requestId,a)
+  if(m.kind==='input'&&['cancelled','failed','interrupted'].includes(m.status))
+    btn(m.status+' · 重试',a,()=>act('retry',{messageId:m.id}).catch(error))
   if(m.link!=null)btn('打开会话 ↗',a,()=>openThread(m.link))
   if(s.threads.length>1)btn('转发',a,()=>route(m.text))
   if(m.from!=='系统')btn('记入项目',a,()=>settings(m.text))
