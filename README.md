@@ -46,6 +46,12 @@ On smaller screens, open projects from the menu. On phones, use 子会话 to sho
 
 **Switch without losing the thread.** Use **交接** to save your goal, decisions, progress, open questions and next step with up to 16 source message IDs. When the thread is idle, select another executor below the composer. Review the preview, optionally exclude earlier history, then confirm. Confirming a switch withdraws outstanding questions sent by this thread and starts no new task. If the first request on that confirmed switch fails, Threads restores the previous executor, cancels queued follow-ups and does not replay them. Inspect the thread before retrying. Handoffs carry text and references, with no native process or tool state.
 
+## Develop in a Git worktree
+
+Bind a trusted repository with a commit. Keep the Threads data directory outside that repository. Choose Codex for the Coordinator and new workers. Confirm **启用开发模式** on the left. This setting persists until disabled. Codex may run commands and modify files. Use only trusted code and tasks.
+
+The Coordinator stays read-only. Direct user tasks and Coordinator assignments run in separate Codex worker checkouts under `THREADS_HOME/worktrees`, on branches named `threads/<project>/<thread>`. They start at committed HEAD and never import unstaged changes from the source checkout. Click the branch to see its directory and base. Peer questions and linked replies are read-only. Switching off development preserves files and branches. Git worktrees share repository metadata and do not isolate credentials or the OS.
+
 ## Local data and limits
 
 The server listens on IPv4 loopback without authentication. Keep it on a trusted machine and never expose it to the network. The default project keeps `~/.threads-local/project.json`. Additional projects use separate plaintext files under `projects/` in the same directory. Set `THREADS_HOME` to change the root and run only one server per directory. Projects have separate messages, rules, notes and queues. Set a trusted absolute Git root in **新建项目** or **绑定仓库**. Each project keeps its binding. Create another project to use a different checkout. Existing projects without a binding retain the legacy `THREADS_REPO` fallback. New projects without a binding use a temporary folder. Stop the server and back up the directory before upgrading. A restart marks unfinished work interrupted. Retry manually if needed.

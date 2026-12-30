@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto'
 import {existsSync,mkdirSync,readdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
+import {ensureWorktree,inspectWorktree} from './worktrees.mjs'
 import {repositoryRoot} from './repository.mjs'
 import {createEngine} from './engine.mjs'
 
@@ -20,14 +21,32 @@ export function openProjects(dir,run,engines){
     const state=existsSync(file)?JSON.parse(readFileSync(file,'utf8')):
       {title,memory:'',version:0,worker:options.engine||'demo',threads:[],repository:options.repository||null}
     function save(){
+      if(state.development&&state.threads[0]?.engine!=='codex')state.development=false
       writeFileSync(file+'.tmp',JSON.stringify(state),{mode:0o600})
       renameSync(file+'.tmp',file)
       revision++
     }
-    function execute(engine,context,signal){
+    const workspace=threadId=>({repo:state.repository,root:join(dir,'worktrees'),projectId:id,threadId})
+    async function execute(engine,context,signal,{sourceId,depth}){
       const repo=state.repository
-      if(engine==='codex'&&repo&&repositoryRoot(repo)!==repo)throw Error('仓库路径已变化，请检查项目设置')
-      return run(engine,context,signal,{repo})
+      if(engine!=='codex')return run(engine,context,signal,{repo})
+      if(repo&&repositoryRoot(repo)!==repo)throw Error('仓库路径已变化，请检查项目设置')
+      if(!context.id){
+        return run(engine,{...context,development:{enabled:!!state.development}},signal,{repo})
+      }
+      const t=state.threads.find(t=>t.id===context.id)
+      if(!t.workspace&&!state.development)return run(engine,context,signal,{repo})
+      const work=t.workspace?await inspectWorktree(workspace(t.id)):await ensureWorktree(workspace(t.id))
+      if(!work||t.workspace&&(work.branch!==t.workspace.branch||work.base!==t.workspace.base)){
+        throw Error('工作区记录与当前分支不一致，请人工检查')
+      }
+      t.workspace=work
+      // Linked messages carry peer text. Only direct user tasks and coordinator assignments can write.
+      const writable=!!state.development&&!context.question&&!context.answerTo&&
+        (depth===0||depth===1&&sourceId===0)
+      save()
+      signal.throwIfAborted()
+      return run(engine,context,signal,{repo:work.path,writable})
     }
     const app=createEngine(state,save,execute,engines)
     if(options.engine==='codex'){
@@ -35,6 +54,20 @@ export function openProjects(dir,run,engines){
       save()
     }
     projects.set(id,{...app,act(data){
+      if(data.op==='development'){
+        if(typeof data.enabled!=='boolean'||!state.repository||data.repository!==state.repository)throw Error('请确认绑定的仓库')
+        if(state.threads.some(t=>t.busy||t.queue.length))throw Error('请等待任务结束后再切换开发模式')
+        if(data.enabled){
+          if(state.threads[0].engine!=='codex'||state.worker!=='codex')throw Error('请先将主会话和新子会话默认执行器设为 Codex')
+          if(repositoryRoot(state.repository)!==state.repository)throw Error('请检查仓库路径')
+        }
+        state.development=data.enabled
+        save()
+        return 0
+      }
+      if(state.development&&['worker','engine','settings'].includes(data.op)&&data.engine!=='codex'){
+        throw Error('请先关闭开发模式再切换执行器')
+      }
       if(data.op==='bindRepository'){
         if(state.repository)throw Error('项目已绑定仓库，请新建项目使用其他仓库')
         if(state.threads.some(t=>t.busy||t.queue.length))throw Error('请等待任务结束后再绑定仓库')

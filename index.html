@@ -38,7 +38,7 @@ svg{height:18px;width:18px;flex:none;fill:none;stroke:currentColor;stroke-width:
 #side{background:var(--side);padding:0 13px 14px;border-right:1px solid var(--line);overflow:auto}
 .brand{padding:0 10px;gap:10px;font:600 24px Georgia,serif;letter-spacing:-.6px;height:66px;flex:none}
 .mark{width:29px;height:29px;color:var(--accent)}
-#side nav button,#name,#repository{width:100%;justify-content:start;text-align:left;padding:9px 11px;gap:10px;font-size:14px}
+#side nav button,#name,#repository,#development{width:100%;justify-content:start;text-align:left;padding:9px 11px;gap:10px;font-size:14px}
 #side nav button[aria-current]{background:#e6e4de;font-weight:550}
 #side nav button svg,#name svg{color:#746e66}
 #side nav button[aria-current] svg{color:var(--accent)}
@@ -73,6 +73,9 @@ header strong{font-size:16px;font-weight:600}
 .workerBar{padding:10px 12px;border-bottom:1px solid var(--line)}
 #chooseWorker{font-weight:550;text-overflow:ellipsis}
 #back,#hideWorkers{font-size:19px;padding:0 7px}
+#workspace{padding:6px 12px;border-bottom:1px solid var(--line)}
+#branch{font:12px monospace;text-align:left;color:var(--accent)}
+#development.enabled{color:var(--accent);background:#b4523210}
 #workerFeed{padding:18px;font-size:14px}
 #noWorkers{min-height:0;flex:1;gap:5px;padding:0 28px 70px}
 #noWorkers svg{width:68px;height:60px;stroke-width:2;color:#948d82;fill:var(--paper);margin-bottom:9px}
@@ -179,6 +182,7 @@ footer button{padding-inline:7px}
   <nav id="environments" aria-label="Coordinator 执行环境"></nav>
   <div class="grow"></div>
   <button id="repository" title="本地代码仓库"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="19" r="2.5"/><path d="M6 8v8m12-7q0 5-6 5t-6 3"/></svg><span class="ellipsis">绑定仓库</span></button>
+  <button id="development" hidden><svg viewBox="0 0 24 24"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 4l-4 16"/></svg><span></span></button>
   <button id="name"><svg viewBox="0 0 24 24"><path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>项目设置</button>
   <small id="serverStatus" class="row"><i></i>本地服务已连接</small>
 </aside>
@@ -233,6 +237,7 @@ footer button{padding-inline:7px}
       <select id="chooseWorker" class="grow" aria-label="切换子会话"></select>
       <small id="workerState"></small>
     </div>
+    <div id="workspace" hidden class="row"><button id="branch" class="ellipsis grow"></button></div>
     <div id="workerFeed" class="feed" role="log" aria-label="子会话消息"></div>
     <section class="compose">
       <div class="box">
@@ -272,7 +277,7 @@ const statusText={
 }
 const tone=x=>({review:'warn',working:'good',running:'good',waiting:'warn',interrupted:'warn',failed:'bad',rejected:'bad'})[x]||''
 const thread=id=>state.threads.find(t=>t.id===id)
-const engineName=key=>({demo:'离线演示',codex:'Codex · 只读',api:model||'API'})[key]||key
+const engineName=(key,worker=false)=>({demo:'离线演示',codex:worker&&state.development?'Codex · 开发':'Codex · 只读',api:model||'API'})[key]||key
 const workerName=t=>t.id?'#'+t.id+' '+t.title:'主会话'
 const statusOf=t=>t.status||'idle'
 const pending=t=>t.questions||[]
@@ -295,7 +300,7 @@ function options(control,choices,value){
   for(const [key,text] of choices)control.add(new Option(text,key))
   control.value=value
 }
-const engineOptions=()=>engines.map(key=>[key,engineName(key)])
+const engineOptions=(worker=false)=>engines.filter(k=>!state?.development||k==='codex').map(key=>[key,engineName(key,worker)])
 let hideNotice
 function notify(text){
   clearTimeout(hideNotice)
@@ -359,7 +364,7 @@ function addProject(){
   title.maxLength=50
   const repo=field('repo','本地 Git 仓库根目录（可选）')
   repo.maxLength=4096
-  const executor=select('initialEngine','主会话与新子会话',engineOptions().filter(([k])=>k!=='api'),'demo')
+  const executor=select('initialEngine','主会话与新子会话',engines.filter(k=>k==='demo'||k==='codex').map(k=>[k,engineName(k)]),'demo')
   el(fields,'small','仅绑定可信仓库，绑定后不能改指向其他仓库。Codex 可读取代码，发送消息会使用账号额度。')
   title.focus()
 }
@@ -451,7 +456,26 @@ function repository(){
   path.maxLength=4096
   el(fields,'small',bound?'这个项目已绑定此目录。要使用其他仓库，请新建项目。':'只绑定可信仓库。Codex 能读取其中的代码。绑定后无法更换，已有会话将继续保留。')
 }
+function development(){
+  drawer(false)
+  const enabled=!state.development,repository=state.repository
+  panel(enabled?'启用 Codex 开发模式':'关闭开发模式',enabled?'确认启用':'确认关闭',()=>act('development',{enabled,repository}))
+  el(fields,'div',repository,'preview')
+  el(fields,'p',enabled?'主会话只读。你或 Coordinator 派给 Codex 子会话的任务可以在独立 Git 工作区修改文件、运行命令和测试，可能产生费用。':'后续调用恢复只读，保留已有分支和未提交改动。')
+  if(enabled)el(fields,'small','仅对可信仓库启用。工作区从当前 HEAD 创建，不含未提交改动。此设置持续生效直至手动关闭。主会话和新子会话默认执行器都需选择 Codex。')
+}
+function workspaceDetails(){
+  const w=thread(current).workspace
+  panel('Git 工作区','关闭',()=>{})
+  for(const [label,value] of [['分支',w.branch],['目录',w.path],['起始提交',w.base]]){
+    el(fields,'small',label)
+    el(fields,'div',value,'preview')
+  }
+}
 function renderSide(){
+  $('development').hidden=!state.repository
+  $('development').classList.toggle('enabled',!!state.development)
+  $('development').querySelector('span').textContent=state.development?'开发模式 · 已启用':'启用开发模式'
   $('repository').querySelector('span').textContent=state.repository?.split(/[\\/]/).at(-1)||'绑定仓库'
   $('repository').title=state.repository||'绑定本地 Git 仓库'
   const main=thread(0)
@@ -472,7 +496,7 @@ function renderSide(){
       if(main.engine!==key)switchEngine(0,key).catch(warn)
     })
     b.title='Coordinator · '+engineName(key)
-    b.disabled=!!main.busy
+    b.disabled=!!main.busy||!!state.development&&key!=='codex'
     icon(b,key)
     el(b,'span',engineName(key),'grow ellipsis')
     if(key===main.engine){
@@ -489,7 +513,7 @@ function navItem(t){
   el(box,'span',workerName(t),'title ellipsis').title=workerName(t)
   const line=el(box,'small','','ellipsis')
   el(line,'span',pending(t).length?'待回复 '+pending(t).length:statusText[status],pending(t).length?'warn':tone(status))
-  el(line,'span',' · '+engineName(t.engine)+(t.queue.length?' · 排队 '+t.queue.length:''))
+  el(line,'span',' · '+engineName(t.engine,!!t.id)+(t.queue.length?' · 排队 '+t.queue.length:''))
   if(t.busy||t.queue.length||t.outgoing){
     const halt=action(bar,'停止',()=>stop(t),'quickStop')
     halt.setAttribute('aria-label','停止 '+workerName(t))
@@ -503,7 +527,7 @@ function renderControls(t){
   const count=t.brief?.refs?.length
   $(t.id?'workerContext':'context').textContent=count?'引用 '+count:'引用'
   const select=$(t.id?'workerEngine':'engine')
-  options(select,engineOptions(),t.engine)
+  options(select,engineOptions(!!t.id),t.engine)
   select.disabled=!!t.busy
   $(t.id?'workerInput':'input').placeholder=t.busy?'发送下一条消息，按顺序处理…':t.id?'继续这项任务…':'讨论需求，或交给子会话处理…'
 }
@@ -517,6 +541,11 @@ function renderWorkers(switched){
     const t=thread(current)
     options($('chooseWorker'),workers.map(x=>[x.id,workerName(x)]),current)
     $('ask').hidden=workers.length<2
+    $('workspace').hidden=!t.workspace
+    if(t.workspace){
+      $('branch').textContent='分支 · '+t.workspace.branch.split('/').map(x=>x.length>12?x.slice(0,8):x).join('/')
+      $('branch').title=t.workspace.path
+    }
     renderControls(t)
     renderFeed(t,$('workerFeed'),switched)
     return
@@ -538,7 +567,7 @@ function render(switched=false){
   renderControls(t)
   $('direct').hidden=state.threads.length===1
   const mixed=t.engine==='demo'&&state.worker!=='demo'
-  $('hint').textContent=mixed?'手动新建使用 '+engineName(state.worker)+'，可能产生费用。并行示例仅用演示模式。':'新子会话默认使用 '+engineName(state.worker)
+  $('hint').textContent=mixed?'手动新建使用 '+engineName(state.worker,true)+'，可能产生费用。并行示例仅用演示模式。':'新子会话默认使用 '+engineName(state.worker,true)
   $('hint').className=mixed?'warn':''
   renderFeed(t,$('feed'),switched)
   renderWorkers(switched)
@@ -576,7 +605,7 @@ function renderMessage(t,m,feed){
   article.tabIndex=-1
   const line=el(article,'div','','byline')
   const source=m.kind==='report'&&thread(m.link)
-  el(line,'strong',source?workerName(source):engineName(m.from))
+  el(line,'strong',source?workerName(source):m.from==='codex'?'Codex':engineName(m.from))
   el(line,'span',new Date(m.at).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}))
   if(m.status&&(!['completed'].includes(m.status)||m.kind==='delivery')){
     el(line,'span',statusText[m.status]||m.status,tone(m.status))
@@ -691,7 +720,7 @@ function composeTo(op='new',preferred,text='',origin=0){
   const update=()=>{
     const dest=target?thread(Number(target.value)):null
     const executor=dest?.engine||state.worker
-    note.textContent=engineName(executor)+(dest?.busy?' · 处理中，消息将排队':'')+(executor==='demo'?'':' · 会发送给真实服务，可能产生费用')
+    note.textContent=engineName(executor,dest?!!dest.id:true)+(dest?.busy?' · 处理中，消息将排队':'')+(executor==='demo'?'':' · 会发送给真实服务，可能产生费用')
   }
   if(target)target.onchange=update
   update()
@@ -727,7 +756,7 @@ function answer(t,q){
 function retry(t,m){
   panel('重试这一条请求','重新发送',()=>act('retry',{id:t.id,messageId:m.id}))
   el(fields,'div',m.text,'preview')
-  el(fields,'small','这会用当前执行器 '+engineName(t.engine)+' 再运行一次。请先确认上一次没有产生重复效果。')
+  el(fields,'small','这会用当前执行器 '+engineName(t.engine,!!t.id)+' 再运行一次。请先确认上一次没有产生重复效果。')
 }
 function stop(t){
   panel('停止 '+workerName(t),'停止此会话',()=>act('stop',{id:t.id}))
@@ -741,7 +770,7 @@ function settings(add=''){
   title.required=true
   const memo=field('memo','共享规则 · v'+version,state.memory+(add?(state.memory?'\n':'')+add:''),6)
   el(fields,'small','所有执行器都能看到这些规则。任务材料请放在笔记里，只分享选中的内容。')
-  const worker=select('worker','新子会话默认执行器',engineOptions(),state.worker)
+  const worker=select('worker','新子会话默认执行器',engineOptions(true),state.worker)
   el(fields,'small','真实服务会收到任务和相关上下文。主会话每轮最多自动派发 3 项，子任务还可转发，可能产生费用。')
   if(add){
     action(fields,'改为保存笔记',()=>editNote(null,add),'outline')
@@ -882,6 +911,8 @@ for(const worker of [false,true]){
 $('err').onclick=()=>$('err').textContent=''
 $('addProject').onclick=addProject
 $('repository').onclick=repository
+$('development').onclick=development
+$('branch').onclick=workspaceDetails
 $('name').onclick=$('memory').onclick=()=>{drawer(false);settings()}
 $('toggle').onclick=()=>drawer(true)
 $('shade').onclick=$('hideSide').onclick=()=>drawer(false)

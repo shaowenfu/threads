@@ -270,7 +270,8 @@ export function createEngine(state, persist, run, engines) {
     input.warnings=ctx.task.warnings
     save()
     try{
-      const out=await run(engine,ctx,ctl.signal)
+      // Keep the trusted routing metadata outside the model context.
+      const out=await run(engine,ctx,ctl.signal,{sourceId:input.sourceId,depth:job.depth})
       ctl.signal.throwIfAborted()
       check(validText(out?.reply),'模型未返回正文')
       delete t.pendingSwitch
