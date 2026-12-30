@@ -43,22 +43,31 @@ export function createEngine(state, save, run, engines) {
   }
   save()
 
+  // Never use editable display names as wire identities.
+  function actor(m) {
+    if(m.kind==='report')return '子会话 #'+m.link
+    if(m.kind==='reply')return engines.includes(m.from)?m.from:'assistant'
+    return m.from==='你'?'你':Number.isInteger(m.sourceId)?'会话 #'+m.sourceId:'其他会话'
+  }
+
   function context(t,job) {
     const input=messages.get(job.messageId)
-    const history=t.messages.filter(m=>m!==input&&!m.waiting&&m.from!=='系统')
+    // Legacy reports may include truncated worker replies and raw exception text.
+    const history=t.messages.filter(m=>m!==input&&!m.waiting&&
+      (m.kind==='input'||m.kind==='reply'||m.kind==='report'&&m.shareable===true))
     let budget=12000
     const recent=[]
     for(const m of history.slice(-24).reverse()){
       const text=m.text.slice(-Math.min(4000,budget))
-      recent.unshift({from:m.from,text})
+      recent.unshift({from:actor(m),text})
       budget-=text.length
       if(!budget)break
     }
     return {role:t.id===0?'主会话':'子会话',id:t.id,project:state.title,
       memory:state.memory,version:state.version,
-      threads:threads.slice(-40).map(x=>({id:x.id,title:x.title,busy:!!x.busy})),
+      threads:threads.slice(-40).map(x=>({id:x.id,title:threadName(x),busy:!!x.busy})),
       original:t.id?t.messages[0]?.text.slice(0,3000):undefined,
-      recent,from:input.from,canRoute:job.depth<2,request:input.text}
+      recent,from:actor(input),canRoute:job.depth<2,request:input.text}
   }
 
   function transition(job,status,reason) {
@@ -146,15 +155,19 @@ export function createEngine(state, save, run, engines) {
       const stale=ctx.version!==state.version
       transition(job,'completed')
       const result=record(t,engine,out.reply.slice(0,32000),{kind:'reply',replyTo:job.messageId,version:ctx.version,stale})
-      if(t.id)record(threads[0],t.title,(stale?'〔旧版记忆〕':'')+
-        String(out.summary||out.reply).slice(0,360),{kind:'report',link:t.id,targetMessageId:result.id})
+      if(t.id){
+        const summary=validText(out.summary)?out.summary.trim().slice(0,360):'已完成，打开原会话查看结果'
+        record(threads[0],threadName(t),(stale?'〔旧版记忆〕':'')+summary,
+          {kind:'report',link:t.id,targetMessageId:result.id,shareable:true})
+      }
       if(stale)record(t,'系统','执行期间项目记忆发生变化，请核对这条结果。')
       dispatch(t,job,out,stale)
     }catch(e){
       const note=ctl.signal.aborted?'已停止当前轮次':String(e.message).slice(0,420)
       transition(job,ctl.signal.aborted?'cancelled':'failed',note)
       record(t,'系统',note)
-      if(t.id)record(threads[0],t.title,note,{kind:'report',link:t.id,targetMessageId:job.messageId})
+      if(t.id)record(threads[0],threadName(t),ctl.signal.aborted?'已停止':'执行失败，请在原会话查看',
+        {kind:'report',link:t.id,targetMessageId:job.messageId,shareable:true})
     }finally{
       t.busy=false
       delete t.running
