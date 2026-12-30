@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,rmSync,readFileSync,writeFileSync,existsSync,symlinkSync} from 'node:fs'
+import {mkdtempSync,rmSync,readFileSync,writeFileSync,existsSync,symlinkSync,renameSync,unlinkSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {execFile} from 'node:child_process'
@@ -34,11 +34,50 @@ test('timeout does not simulate a peer and a later watch reuses the original rep
   assert.equal(await watch(dir,0),'receipt-matched')
   assert.deepEqual(read(3),sent)
 })
+test('a late question starts a separate confirmation window',async t=>{
+  const {dir,write,read,question}=sample(t)
+  write(2,question)
+  const waiting=watch(dir,0,40)
+  write(4,{...read(3),received:true})
+  assert.equal(await waiting,'receipt-matched')
+})
+test('a watcher stops on a replaced directory, a new round or a missing reply',async t=>{
+  const first=sample(t)
+  const waiting=watch(first.dir,40)
+  renameSync(first.dir,first.dir+'-old')
+  const second=sample(t)
+  renameSync(second.dir,first.dir)
+  first.write(2,second.question)
+  await assert.rejects(waiting)
+  assert.equal(existsSync(first.path(3)),false)
+
+  const third=sample(t)
+  const listening=watch(third.dir,40)
+  writeFileSync(join(third.dir,'01.md'),readFileSync(join(first.dir,'01.md')))
+  third.write(2,second.question)
+  await assert.rejects(listening)
+  assert.equal(existsSync(third.path(3)),false)
+
+  const last=sample(t)
+  last.write(2,last.question)
+  const confirming=watch(last.dir,0,40)
+  unlinkSync(last.path(3))
+  await assert.rejects(confirming)
+  assert.equal(existsSync(last.path(3)),false)
+})
+test('long waits are bounded and only watch accepts a duration',async t=>{
+  const {dir,path}=sample(t)
+  const cli=fileURLToPath(new URL('./peer-check.mjs',import.meta.url))
+  for(const args of [['watch',dir,'86401'],['watch',dir,'0'],['reply',dir,'60']]){
+    await assert.rejects(promisify(execFile)(process.execPath,[cli,...args],{timeout:3000}),{code:1})
+  }
+  assert.equal(existsSync(path(3)),false)
+})
 test('a separate CLI watcher receives a synthetic question and confirms a return receipt',async t=>{
   const {dir,write,read,question,path}=sample(t)
   const cli=fileURLToPath(new URL('./peer-check.mjs',import.meta.url))
-  const watcher=promisify(execFile)(process.execPath,[cli,'watch',dir],{timeout:8000})
   write(2,question)
+  const watcher=promisify(execFile)(process.execPath,[cli,'watch',dir,'14400'],{timeout:8000})
   for(let i=0;i<100&&!existsSync(path(3));i++)await delay(50)
   if(existsSync(path(3))){
     const response=read(3)
