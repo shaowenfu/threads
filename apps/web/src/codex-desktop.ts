@@ -18,7 +18,9 @@ type Item = {type:string; clientId?:string; text?:string; phase?:string}
 type Turn = {id:string; status:string; startedAt?:number; completedAt?:number|null}
 type Submission = {id:string; clientUserMessageId:string}
 
-export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc:Call) => Promise<T>) {
+export type ServerFrame = {method:string; params:Record<string,unknown>;id?:number|string}
+export type Observer = {frame:(frame:ServerFrame,reply:(result:object)=>void)=>void; close:()=>void}
+export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc:Call) => Promise<T>, observer?:Observer) {
   const path = socketPath ?? defaultSocket
   try {
     const socket = statSync(path)
@@ -29,6 +31,7 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
   let serial = 0
   const waiting = new Map<number, (result:unknown, error?:WorkbenchError) => void>()
   const disconnected = () => {
+    observer?.close()
     for (const reject of waiting.values()) reject(null, unavailable())
   }
   ws.on('error', disconnected)
@@ -36,14 +39,20 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
   ws.on('message', raw => {
     try {
       const frame = JSON.parse(raw.toString())
-      if (frame.method || typeof frame.id !== 'number') return
+      if (frame.method) {
+        if (observer && frame.params) observer.frame(frame, result => {
+          if (frame.id !== undefined && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({id:frame.id,result}))
+        })
+        return
+      }
+      if (typeof frame.id !== 'number') return
       waiting.get(frame.id)?.(frame.result, frame.error ? unsupported() : undefined)
     } catch { ws.terminate() }
   })
   const rpc:Call = <R>(method:string, params:object) => new Promise<R>((accept, reject) => {
     if (ws.readyState !== WebSocket.OPEN) return reject(unavailable())
     const id = ++serial
-    const timeout = setTimeout(() => ws.terminate(), 8000)
+    const timeout = setTimeout(() => ws.terminate(), observer ? 30000 : 8000)
     waiting.set(id, (result, error) => {
       waiting.delete(id)
       clearTimeout(timeout)

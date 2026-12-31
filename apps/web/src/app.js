@@ -29,9 +29,16 @@ const taskAttention = new Set(['review', 'stale', 'blocked', 'returned'])
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
 const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
+const coordinatorInstructions = coordinator => coordinator?.managed ? '发送消息时使用本机 Codex 的模型和额度。' : coordinatorWake
+const coordinatorName = coordinator => (coordinator.managed ? 'Codex Coordinator · ' : 'Codex Desktop · ') + coordinator.name
 const childProviders = {antigravity: 'Antigravity Desktop', claude: 'Claude Desktop'}
-const cliProviders = {'claude-cli': 'Claude Code CLI', 'agy-cli': 'Antigravity CLI'}
-const cliChoice = t => [t.model==='default'?'默认模型':t.model, t.effort==='default'?'默认等级':t.effort].join(' · ')
+const cliProviders = {'claude-cli': 'Claude Code CLI', 'agy-cli': 'Antigravity CLI', 'codex-cli': 'Codex CLI'}
+const cliExecutionLabels = {workspace: '工作区交付', review: '只读评审'}
+const workspaceLabels = {passed: '检查通过', failed: '检查失败', unverified: '待核对', pending: '检查待完成'}
+const codexEfforts = ['default','minimal','low','medium','high','xhigh']
+const tokenCount = new Intl.NumberFormat('zh-CN')
+const cliChoice = t => [!t.model || t.model === 'default' ? '默认模型' : t.model,
+  !t.effort || t.effort === 'default' ? '默认等级' : t.effort].join(' · ')
 const isCli = thread => Object.hasOwn(cliProviders, thread?.provider)
 const externalProvider = thread => isCli(thread) || Object.hasOwn(childProviders, thread?.provider) ? thread.provider : ''
 const externalSession = thread => externalProvider(thread) ? thread.sessionId : ''
@@ -77,6 +84,8 @@ let threadId = sessionStorage.getItem('thread')
 const draftKey = (id = '') => 'draft:' + projectId + ':' + id
 const sendingDrafts = new Set()
 const switchingModes = new Set()
+const settingUpCoordinators = new Set()
+const notesKey = id => 'local-notes:' + id
 const draftImages = new Map()
 function showPictures(form) {
   const list = form.querySelector('.draft-images')
@@ -251,6 +260,8 @@ function render() {
     return stale || batchReport ? {...m, stale: m.stale || stale, batchReport} : m
   })
   $('#center').classList.toggle('empty', !entries.length)
+  renderCoordinatorSetup(!entries.length && !project.coordinator &&
+    !sessionStorage.getItem(notesKey(projectId)) && !sessionStorage.getItem(draftKey()))
   composer($('#write'))
   const timeline = $('#timeline')
   feed(timeline, entries, preserveScroll)
@@ -258,6 +269,38 @@ function render() {
   renderBrief()
   syncActivityClock(app)
   connection(connected)
+}
+function renderCoordinatorSetup(visible) {
+  const setup = $('#coordinator-setup')
+  setup.hidden = !visible
+  $('#write').hidden = visible
+  const title = visible ? '设置项目的 Coordinator' : '今天想推进什么？'
+  if ($('#welcome-title').textContent !== title) $('#welcome-title').textContent = title
+  if (!visible) return
+  if (setup.dataset.project !== projectId) {
+    setup.dataset.project = projectId
+    setup.innerHTML = `<form class="coordinator-setup-form" aria-label="Coordinator 设置">
+      <label for="setup-path">本机项目目录</label>
+      <input id="setup-path" name="path" maxlength="4096" autocapitalize="off" spellcheck="false"
+        placeholder="/home/用户名/项目目录" aria-describedby="setup-path-hint">
+      <p id="setup-path-hint">输入已有目录的绝对路径，空目录也可以。留空创建时会自动分配目录。</p>
+      <div class="coordinator-setup-actions">
+        <button class="primary" type="submit" value="create">${icon('plus')}创建 Codex Coordinator</button>
+        <button class="secondary" type="submit" value="connect">${icon('pc')}连接现有 Codex Desktop</button>
+        <button class="setup-notes" type="button" data-action="local-notes">仅记笔记</button>
+      </div>
+      <p class="setup-error" role="alert"></p>
+    </form>`
+    setup.querySelector('input').value = project.path
+    setup.dataset.path = project.path
+  }
+  const input = setup.querySelector('input')
+  if (input.value === setup.dataset.path) input.value = project.path
+  setup.dataset.path = project.path
+  const pending = settingUpCoordinators.has(projectId)
+  input.form.setAttribute('aria-busy', String(pending))
+  input.readOnly = pending
+  setup.querySelectorAll('button').forEach(button => {button.disabled = pending})
 }
 function renderProjectMode() {
   const bar = $('.project-mode-bar')
@@ -438,7 +481,7 @@ function feedEntry(m) {
     const desktop = m.source === 'desktop'
     const providerId = m.threadId || m.reportStatus ? externalProvider(m) : ''
     const provider = cliProviders[providerId] || childProviders[providerId] ||
-      (m.reportStatus ? cliProviders['claude-cli'] : 'Codex Desktop')
+      (m.reportStatus ? cliProviders['claude-cli'] : project.coordinator?.managed && !desktop ? 'Codex Coordinator' : 'Codex Desktop')
     const inbound = prompt && Object.hasOwn(childProviders, m.sender)
     const session = m.sessionName ? provider + ' · ' + m.sessionName : provider
     const author = m.reportStatus ? session +
@@ -568,7 +611,9 @@ function composer(el, id = '') {
     el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
   }
   const area = el.querySelector('textarea')
-  area.placeholder = main && coordinator ? '发给 Codex Desktop，输入 @ 指定本地子会话…'
+  area.placeholder = main && coordinator ? coordinator.managed
+    ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
+    : '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
     : sessionId ? `发给 ${providerName}，可粘贴图片…` : '写给这个子会话，可粘贴图片…'
   const form = area.form
@@ -590,11 +635,12 @@ function composer(el, id = '') {
     const action = automatic ? '发送' : '排队'
     if (send.firstElementChild.textContent !== action) send.firstElementChild.textContent = action
   }
-  send.setAttribute('aria-label', coordinator ? (automatic ? '发送给 Codex Desktop' : '排队发给 Codex Desktop')
+  const coordinatorLabel = coordinator?.managed ? 'Codex Coordinator' : 'Codex Desktop'
+  send.setAttribute('aria-label', coordinator ? (automatic ? '发送给 ' : '排队发给 ') + coordinatorLabel
     : sessionId ? '排队发给 ' + providerName : '保存消息')
   updateSendButton(area)
   const mode = form.querySelector('.mode')
-  const label = coordinator ? 'Codex Desktop · ' + coordinator.name
+  const label = coordinator ? coordinatorName(coordinator)
     : sessionId ? providerName + ' · ' + (thread.sessionName || sessionId.slice(-8)) : '本地记录'
   if (mode.title !== label) {
     mode.title = label
@@ -650,6 +696,28 @@ function rows(threads) {
   }).join('')
 }
 let workerListMarkup
+const managedDetails = new WeakMap()
+function renderManagedDetails(el, thread) {
+  const {usage, workspace} = thread
+  const key = JSON.stringify([usage, workspace])
+  if (managedDetails.get(el) === key) return
+  managedDetails.set(el, key)
+  const counts = usage && [['输入', usage.input], ['输出', usage.output], ['缓存输入', usage.cached], ['推理', usage.reasoning]]
+    .filter(([,count]) => Number.isSafeInteger(count) && count >= 0)
+    .map(([label,count]) => label + ' ' + tokenCount.format(count))
+  const usageText = counts?.length ? counts.join(' · ') + ' tokens' : ''
+  const check = workspace && (Object.hasOwn(workspaceLabels, workspace.status) ? workspaceLabels[workspace.status] : '')
+  const detailsOpen = el.querySelector('details')?.open
+  const usageLine = usage?.model || usageText ? `<p>最近一轮${usage?.model ? ' · ' + esc(usage.model) : ''}
+      ${usageText ? `<span>${usageText}</span>` : ''}</p>` : ''
+  const workspaceCheck = check ? `<details ${detailsOpen ? 'open' : ''}>
+      <summary>文件变更 <span data-check="${esc(workspace.status)}">${check}</span></summary>
+      ${workspace.paths?.length ? `<ul>${workspace.paths.map(path => `<li><code>${esc(path)}</code></li>`).join('')}</ul>` : ''}
+      ${workspace.messageId && workspace.paths?.length ? `<a href="/api/workspace.patch?message=${encodeURIComponent(workspace.messageId)}" download="threads.patch">下载变更补丁</a>` : ''}
+      ${workspace.reason ? `<p>${esc(workspace.reason)}</p>` : ''}
+    </details>` : ''
+  el.innerHTML = usageLine + workspaceCheck
+}
 function renderWorkers(preserveScroll = false) {
   const pane = $('#workers')
   const threads = [...project.threads].reverse()
@@ -677,8 +745,10 @@ function renderWorkers(preserveScroll = false) {
     if (scrollTop) pane.querySelector('.thread-list').scrollTop = scrollTop
     return
   }
-  const key = JSON.stringify([projectId, active.id, active.status, active.provider, active.model, active.effort, active.lastDelivery])
+  const key = JSON.stringify([projectId, active.id, active.status, active.provider, active.model, active.effort, active.lastDelivery, active.execution])
   const done = active.status === 'done'
+  const managed = isCli(active)
+  const execution = active.execution || (managed && active.provider !== 'codex-cli' ? 'review' : '')
   if (pane.dataset.view !== key) {
     const log = pane.querySelector('.timeline')
     if (log) messageSizes.unobserve(log)
@@ -687,24 +757,27 @@ function renderWorkers(preserveScroll = false) {
       ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
       <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
       </header><div class="detail-head"><h2>${esc(active.title)}</h2>
-      <div class="line">${status(active)}${isCli(active) ? (done ? '已归档' : '已派发') : (done ? '已完成' : '待处理')}
-        ${isCli(active) ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
+      <div class="line">${status(active)}${managed ? (done ? '已归档' : '已派发') : (done ? '已完成' : '待处理')}
+        ${managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
           title="${esc(cliChoice(active))}" ${done?'disabled':''}>
           ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>` :
           `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`}
       </div>
       <div class="thread-connection">
         <span class="thread-session-status" role="status" hidden></span>
-        ${done && !isCli(active) ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
+        ${managed && Object.hasOwn(cliExecutionLabels, execution) ? `<span class="cli-execution">${cliExecutionLabels[execution]}</span>` : ''}
+        ${done && !managed ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
       </div>
+      ${managed ? '<div class="managed-details"></div>' : ''}
       <div class="thread-task" hidden>
         <button type="button" data-action="brief-task" aria-haspopup="dialog">${icon('board')}<span class="truncate"></span><span class="brief-status"></span></button>
         <p class="thread-task-result"></p>
       </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
-      <div class="child-write"></div>`
+      <div class="child-write">${managed ? `<p class="cli-note">${done ? '归档记录，由 Coordinator 恢复'
+        : '由 Coordinator 分派和追问'}</p>` : ''}</div>`
   }
-  if (!done && !isCli(active)) composer(pane.querySelector('.child-write'), active.id)
-  if (isCli(active)) pane.querySelector('.child-write').innerHTML = '<p class="hint">'+(done?'归档记录 · 不会自动启动':'由 Coordinator 分派和追问 · 只读评审')+'</p>'
+  if (!done && !managed) composer(pane.querySelector('.child-write'), active.id)
+  if (managed) renderManagedDetails(pane.querySelector('.managed-details'), active)
   const binding = pane.querySelector('.thread-session-status')
   const sessionId = externalSession(active)
   const connection = childConnection(active)
@@ -765,7 +838,7 @@ function projectForm(p) {
     <label>项目名称<input name="name" maxlength="200" value="${esc(p?.name)}" required placeholder="项目名称"></label>
     <label>本机目录<input name="path" maxlength="4096" value="${esc(p?.path)}" placeholder="绝对路径，可留空"></label>
     <label>环境标签<input name="environment" maxlength="100" value="${esc(p?.environment)}" placeholder="默认使用本机环境"></label>
-    <p>目录用于显示当前 Git 分支，工作台不会修改项目文件。</p>`,
+    <p>Coordinator 会使用此目录。可填写已有的空目录。</p>`,
   p ? '保存' : '创建项目', async fields => {
     const id = await change(p ? 'editProject' : 'createProject', {...fields, projectId:p?.id})
     if (!p) select(id)
@@ -1080,14 +1153,17 @@ async function coordinators() {
   const selectedProject = project
   const bound = selectedProject.coordinator
   dialog('选择 Coordinator 会话', `<p>${coordinatorScope} 切换时会保留原有草稿。</p>
-    <p>${coordinatorWake}</p>
-    <div class="results coordinator-options">
+    <p>${coordinatorInstructions(bound)}</p>
+    <div class="results coordinator-options" data-bound="${esc(bound?.id)}">
       <button data-action="bind-coordinator" ${bound ? '' : 'disabled'}>
         ${icon('pc')}<span>本地记录</span>${bound ? '' : '<small>当前使用</small>'}</button>
-      <div class="coordinator-sessions" aria-live="polite"><p>正在查找同一项目的 Codex Desktop 会话…</p></div>
+      ${bound ? '' : `<button data-action="create-coordinator">${icon('plus')}创建 Codex Coordinator</button>`}
+      ${selectedProject.path ? '<div class="coordinator-sessions" aria-live="polite"><p>正在查找同一项目的 Codex Desktop 会话…</p></div>'
+        : `<button data-action="edit">${icon('folder')}设置用于连接 Desktop 的项目目录</button>`}
     </div>
     <p class="error" role="alert"></p>`)
   const list = modal.querySelector('.coordinator-sessions')
+  if (!list) return
   try {
     const response = await fetch('/api/coordinators?' + new URLSearchParams({projectId: selectedProject.id}), {cache:'no-store'})
     const result = await response.json()
@@ -1102,6 +1178,59 @@ async function coordinators() {
     }).join('') || '<p>当前项目没有可选的 Codex Desktop 会话。</p>'
   } catch (error) {
     if (list.isConnected && modal.open) list.textContent = error.message
+  }
+}
+function focusCoordinator(selectedProjectId) {
+  if (selectedProjectId !== projectId) return
+  if (project.coordinator) {
+    sessionStorage.removeItem(notesKey(projectId))
+    sessionStorage.removeItem('target:' + projectId)
+  } else {
+    sessionStorage.setItem(notesKey(projectId), 'yes')
+  }
+  render()
+  $('#write textarea').focus()
+}
+async function createCoordinator(selectedProjectId) {
+  try {
+    await change('createCoordinator', {}, selectedProjectId)
+  } catch (error) {
+    if (error.status === 409) await refresh().catch(() => {})
+    throw error
+  }
+}
+async function submitCoordinatorSetup(form, action) {
+  const selected = project
+  if (settingUpCoordinators.has(selected.id) || selected.coordinator) return
+  const errorLine = form.querySelector('.setup-error')
+  const path = form.elements.path.value.trim()
+  errorLine.textContent = ''
+  if (action === 'connect' && !path) {
+    errorLine.textContent = '请输入现有 Codex Desktop 会话所在的项目目录。'
+    form.elements.path.focus()
+    return
+  }
+  settingUpCoordinators.add(selected.id)
+  renderCoordinatorSetup(true)
+  try {
+    if (path !== selected.path) {
+      await change('editProject', {name:selected.name, environment:selected.environment, path}, selected.id)
+    }
+    if (action === 'connect') {
+      if (selected.id === projectId) await coordinators()
+    } else {
+      await createCoordinator(selected.id)
+      focusCoordinator(selected.id)
+    }
+  } catch (error) {
+    if (selected.id === projectId && form.isConnected && !form.parentElement.hidden) errorLine.textContent = error.message
+    else {
+      if (selected.id === projectId && error.status === 409 && project.coordinator) focusCoordinator(selected.id)
+      notify(error.message)
+    }
+  } finally {
+    settingUpCoordinators.delete(selected.id)
+    if (selected.id === projectId && !$('#coordinator-setup').hidden) renderCoordinatorSetup(true)
   }
 }
 async function bindThread(options, threadId, provider, sessionId) {
@@ -1188,12 +1317,42 @@ async function threadSessions(id) {
     }
   }))
 }
+async function loadCodexCapabilities(form) {
+  const {model, effort} = form.elements
+  const statusLine = form.querySelector('.codex-capabilities')
+  try {
+    const response = await fetch('/api/codex-capabilities', {cache:'no-store'})
+    if (!response.ok) throw Error('无法加载 Codex 模型与额度。')
+    const {models, available, windows, asOf} = await response.json()
+    if (!form.isConnected || !modal.open) return
+    const list = form.querySelector('datalist')
+    list.replaceChildren(new Option('沿用 Codex 默认模型', 'default'),
+      ...models.map(item => new Option(item.default ? item.model + ' · 默认' : item.model, item.model)))
+    function showEfforts() {
+      const selected = model.value.trim()
+      const supported = selected === 'default' ? models.find(item => item.default) : models.find(item => item.model === selected)
+      const choices = supported?.efforts?.length ? ['default', ...supported.efforts] : codexEfforts
+      const current = effort.value
+      effort.replaceChildren(...[...new Set([...choices, current])].map(value => new Option(value, value)))
+      effort.value = current
+    }
+    model.addEventListener('input', showEfforts)
+    showEfforts()
+    const limits = windows.map(limit => `额度已用 ${tokenCount.format(limit.usedPercent)}%` +
+      (limit.resetsAt ? ` · ${dateTime.format(limit.resetsAt * 1000)} 重置` : ''))
+    statusLine.textContent = [available === false ? '当前账户额度受限' : '', ...limits].filter(Boolean).join(' / ')
+    if (!statusLine.textContent && available === null) statusLine.textContent = '额度暂不可用。'
+    if (asOf) statusLine.title = '更新于 ' + dateTime.format(asOf)
+  } catch {
+    if (form.isConnected && modal.open) statusLine.textContent = '暂时无法读取 Codex 模型与额度。'
+  }
+}
 function settings() {
   dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
     <div class="setting"><span>外观</span><button class="secondary" data-action="theme">${theme() === 'dark' ? '切换到浅色' : '切换到深色'}</button></div>
-    <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.coordinator ? 'Codex Desktop · ' + project.coordinator.name : '本地记录')}${icon('down')}</button></div>
+    <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.coordinator ? coordinatorName(project.coordinator) : '本地记录')}${icon('down')}</button></div>
     <p>${coordinatorScope} 子会话由 Coordinator 创建，任务保存在本机。</p>
-    <p>${coordinatorWake}</p>
+    <p>${coordinatorInstructions(project.coordinator)}</p>
     <p>Enter 发送或保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。</p>`)
 }
 function toggleWorkers() {
@@ -1221,22 +1380,30 @@ async function handle(action, el) {
     case 'coordinators': await coordinators(); break
     case 'thread-sessions': await threadSessions(id); break
     case 'bind-thread': await bindThread(el.closest('.thread-session-options'), child, el.dataset.provider, id); break
+    case 'local-notes': focusCoordinator(projectId); break
+    case 'create-coordinator':
     case 'bind-coordinator': {
       const options = modal.querySelector('.coordinator-options')
       const errorLine = modal.querySelector('.error')
-      if (options.dataset.busy) break
+      const selectedProjectId = projectId
+      if (options.dataset.busy || settingUpCoordinators.has(selectedProjectId)) break
       options.dataset.busy = 'yes'
       errorLine.textContent = ''
       try {
-        await change('bindCoordinator', {sessionId: id || null})
+        if (action === 'create-coordinator') {
+          settingUpCoordinators.add(selectedProjectId)
+          await createCoordinator(selectedProjectId)
+        } else await change('bindCoordinator', {sessionId:id || null,expectedSessionId:options.dataset.bound || null}, selectedProjectId)
         if (options.isConnected && modal.open) {
           modal.close()
-          $('#write textarea').focus()
+          focusCoordinator(selectedProjectId)
         }
       } catch (error) {
         if (options.isConnected && modal.open) errorLine.textContent = error.message
         else notify(error.message)
       } finally {
+        if (action === 'create-coordinator') settingUpCoordinators.delete(selectedProjectId)
+        if (selectedProjectId === projectId && !$('#coordinator-setup').hidden) renderCoordinatorSetup(true)
         delete options.dataset.busy
       }
       break
@@ -1320,18 +1487,25 @@ async function handle(action, el) {
       const options = (choices, selected) => choices.map(value =>
         `<option value="${value}" ${value === selected ? 'selected' : ''}>${value}</option>`).join('')
       const agy = member.provider === 'agy-cli'
-      const model = agy
+      const codex = member.provider === 'codex-cli'
+      const customModel = agy || codex
+      const model = customModel
         ? `<input name="model" value="${esc(member.model ?? 'default')}" maxlength="128" required
             pattern="[A-Za-z0-9][A-Za-z0-9._:\\x2F\\x2D]{0,127}" autocapitalize="off" spellcheck="false"
-            title="输入 default 或有效的 Antigravity CLI 模型标识">`
+            title="输入 default 或有效的 ${cliProviders[member.provider]} 模型标识"
+            ${codex ? 'list="codex-model-options"' : ''}>`
         : `<select name="model">${options(['haiku','sonnet','opus'],member.model)}</select>`
-      const efforts = agy ? ['default','none','low','medium','high','xhigh','max'] : ['low','medium','high']
+      const efforts = agy ? ['default','none','low','medium','high','xhigh','max']
+        : codex ? codexEfforts : ['low','medium','high']
       dialog(cliProviders[member.provider],`
         <p>Agent 已固定。调整从下一轮开始生效，不打断当前任务。</p>
         <label>模型${model}</label>
-        <label>推理等级<select name="effort">${options(efforts,member.effort)}</select></label>
-        ${agy ? '<p>使用 default 时，沿用 Antigravity CLI 的默认设置。</p>' : ''}`,
+        ${codex ? '<datalist id="codex-model-options"></datalist>' : ''}
+        <label>推理等级<select name="effort">${options(efforts,member.effort ?? 'default')}</select></label>
+        ${codex ? '<p class="codex-capabilities" role="status"></p>' : ''}
+        ${customModel ? `<p>填写 default 以沿用 ${cliProviders[member.provider]} 的默认设置。</p>` : ''}`,
         '保存',data=>change('cliSettings',{threadId:member.id,...data},project))
+      if (codex) void loadCodexCapabilities($('#dialog-form'))
       break
     }
     case 'status':
@@ -1412,7 +1586,13 @@ app.addEventListener('input', e => {
 })
 app.addEventListener('submit', async e => {
   e.preventDefault()
-  const form = e.target, area = form.querySelector('textarea')
+  const form = e.target
+  if (form.matches('.coordinator-setup-form')) {
+    await submitCoordinatorSetup(form, e.submitter?.value || 'create')
+    return
+  }
+  if (!form.matches('.composer')) return
+  const area = form.querySelector('textarea')
   const {draft: key, coordinator, externalSession: sessionId, externalProvider: provider, thread: rightThread} = form.dataset
   const images = draftImages.get(key)
   if ((!area.value.trim() && !images?.length) || sendingDrafts.has(key)) return
@@ -1464,7 +1644,7 @@ app.addEventListener('submit', async e => {
     sendingDrafts.delete(key)
     if (savedProject === projectId) {
       composer($('#write'))
-      const worker = $('#workers .child-write:not(:empty)')
+      const worker = $('#workers .child-write:has(.composer)')
       if (worker && active) composer(worker, active.id)
     }
   }

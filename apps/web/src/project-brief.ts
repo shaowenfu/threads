@@ -195,7 +195,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
       return transaction(()=>{
         const {projectId,coordinator}=scope(p.coordinatorId)
         const after=p.after===undefined || p.after===0 ? 0 : positive(p.after,'变化编号')
-        const brief=snapshot(projectId,coordinator)
+        const brief=p.delta===true ? {seq:Number(latest.get(projectId,coordinator)!.seq)} : snapshot(projectId,coordinator)
         if (after>brief.seq) throw new WorkbenchError(409,'变化编号超出当前项目范围，请重新读取。')
         const rows=changes.all(projectId,coordinator,after)
         const more=rows.length>100
@@ -230,7 +230,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
         db.prepare('UPDATE project_tasks SET attempt=? WHERE id=?').run(attempt,id)
       } else {
         db.prepare(`INSERT INTO project_tasks(id,project_id,coordinator_id,thread_id,title,owner,version,attempt)
-          SELECT ?,?,?,t.id,?,CASE WHEN b.provider IN ('claude-cli','agy-cli') THEN b.session_name ELSE t.title END,1,1
+          SELECT ?,?,?,t.id,?,CASE WHEN b.provider IN ('claude-cli','agy-cli','codex-cli') THEN b.session_name ELSE t.title END,1,1
           FROM threads t JOIN child_bindings b ON b.thread_id=t.id WHERE t.id=?`)
           .run(id,projectId,coordinator,title || text.split('\n',1)[0].slice(0,100).toWellFormed(),threadId)
         db.prepare('INSERT INTO task_requirements VALUES (?,?,?)').run(id,version,text)
@@ -266,7 +266,12 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
           db.prepare('UPDATE project_tasks SET version=version+1 WHERE id=?').run(id)
         } else {
           if (message!==row.message_id || row.status!=='review') throw new WorkbenchError(409,'只能核对当前版本待验收的交付。')
-          if (verdict==='accepted') delivery.canAccept(String(message))
+          if (verdict==='accepted') {
+            delivery.canAccept(String(message))
+            const run=db.prepare(`SELECT json_extract(e.verification,'$.status') AS status FROM member_work w
+              LEFT JOIN run_evidence e ON e.message_id=? WHERE w.thread_id=?`).get(message,row.thread_id)
+            if(run && (!run.status || run.status==='failed')) throw new WorkbenchError(409,'请先取得变更记录并修正未通过的验收。')
+          }
           db.prepare('UPDATE task_attempts SET verdict=?,evidence=? WHERE message_id=?').run(verdict,text,message)
         }
         event.run(projectId,coordinator,id,receipt.version,row.message_id,verdict ?? 'revised',Date.now())

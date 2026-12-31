@@ -1,3 +1,4 @@
+import {installExecution,execution} from './execution.ts'
 import {cliTasks,settings,type CliProvider} from './cli-tasks.ts'
 import {formatShared,type ContextRef} from './shared-context.ts'
 import {installBrief,projectBrief,type Retry} from './project-brief.ts'
@@ -17,7 +18,8 @@ export type ChildProvider = 'antigravity'|'claude'
 export const coordinatorUnbindHint = '请在冲突项目的 Coordinator 会话选择器中选「本地记录」解除绑定，或为该项目选择其他会话。'
 type ThreadStatus = 'open' | 'done'
 type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity' | 'report'
-type Coordinator = {id:string; name:string}
+type Coordinator = {id:string; name:string;managed?:boolean}
+type CoordinatorOwner = {projectId:string; id:string; name:string; nativeId:string|null}
 type Check = {path:string; session:Coordinator; coordinatorId?:string; steerTurn?:string}
 export type Delivery = {
   messageId:string; projectId:string; threadId:string|null; sessionId:string; createdAt:number
@@ -41,7 +43,8 @@ type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
 type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
   | {type: 'createProject'; project: ProjectDetails}
   | {type:'setMode';projectId:string;mode:'create'|'work'}
-  | {type: 'bindCoordinator'; projectId:string; sessionId:string|null}
+  | {type:'createCoordinator';projectId:string}
+  | {type: 'bindCoordinator'; projectId:string; sessionId:string|null; expectedSessionId?:string|null}
   | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'|'auto'; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
   | {type:'bindThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
@@ -128,8 +131,10 @@ function readAction(input: Record<string, unknown>): Action {
   }
   if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
     threadId:readId(input.threadId,'会话编号'),model:readText(input.model,'模型',128),effort:readText(input.effort,'推理等级',16)}
+  if (type==='createCoordinator') return {type,projectId:readId(input.projectId,'项目编号')}
   if (type === 'bindCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
-    sessionId:input.sessionId === null ? null : readId(input.sessionId,'Codex 会话编号')}
+    sessionId:input.sessionId === null ? null : readId(input.sessionId,'Codex 会话编号'),
+    expectedSessionId:input.expectedSessionId == null ? input.expectedSessionId : readId(input.expectedSessionId,'原 Codex 会话编号')}
   if (type === 'sendCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     sessionId:readId(input.sessionId,'Codex 会话编号'), text:readText(input.text,'消息',32_000), mode}
   if (type === 'cancelCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
@@ -358,6 +363,7 @@ export function openWorkbench(home: string) {
         db.exec('ALTER TABLE deliveries ADD COLUMN dispatched_at INTEGER')
       }
       installBrief(db)
+      installExecution(db)
       const initialized = db.prepare('INSERT OR IGNORE INTO state (id, version) VALUES (1, 0)').run()
       if (initialized.changes) {
         db.prepare('INSERT INTO projects VALUES (?, ?, ?, ?)').run(randomUUID(), 'Threads', repoPath, localEnvironment)
@@ -368,15 +374,28 @@ export function openWorkbench(home: string) {
     throw error
   }
 
+  const runs=execution(db,home)
   const brief = projectBrief(db,transaction,home)
   const findProject = db.prepare('SELECT path FROM projects WHERE id = ?')
   const findCoordinator = db.prepare('SELECT session_id AS id, name FROM coordinators WHERE project_id=?')
-  const otherCoordinatorProject = db.prepare(`
-    SELECT p.name FROM coordinators c JOIN projects p ON p.id=c.project_id
-    WHERE c.session_id=? AND c.project_id<>? LIMIT 1`)
+  const coordinatorOwners = db.prepare(`
+    SELECT c.project_id AS projectId,c.session_id AS id,p.name,l.native_id AS nativeId
+    FROM coordinators c JOIN projects p ON p.id=c.project_id
+    LEFT JOIN managed_leads l ON l.project_id=c.project_id AND l.session_id=c.session_id
+    WHERE c.session_id=? OR l.native_id=?`)
+  const childOwner = db.prepare('SELECT provider FROM child_bindings WHERE session_id=?')
+  const managed = db.prepare('SELECT native_id FROM managed_leads WHERE project_id=? AND session_id=?')
+  function leadId(project:string,id:string) {
+    return managed.get(project,id)?.native_id as string|undefined
+  }
+  function coordinatorFor(id:string) {
+    const row=findCoordinator.get(id) as Coordinator|undefined
+    return row && managed.get(id,row.id)?{...row,managed:true}:row
+  }
   const bindings = db.prepare(`
     SELECT c.project_id AS projectId, c.session_id AS sessionId, p.path, s.last_turn AS lastTurn
-    FROM coordinators c JOIN projects p ON p.id=c.project_id LEFT JOIN desktop_sync s ON s.project_id=p.id`)
+    FROM coordinators c JOIN projects p ON p.id=c.project_id LEFT JOIN desktop_sync s ON s.project_id=p.id
+      WHERE NOT EXISTS (SELECT 1 FROM managed_leads l WHERE l.project_id=c.project_id)`)
   const webTurn = db.prepare(`SELECT d.message_id AS id FROM deliveries d JOIN messages m ON m.id=d.message_id
     WHERE m.thread_id IS NULL AND d.source IS NULL AND m.project_id=? AND d.session_id=? AND (d.turn_id=? OR d.message_id IN (SELECT value FROM json_each(?)))`)
   const matchSteer = db.prepare(`SELECT d.message_id AS id FROM deliveries d JOIN messages m ON m.id=d.message_id
@@ -411,7 +430,7 @@ export function openWorkbench(home: string) {
       AND d.delivery IN ('sending','running','unknown')`)
   const boundChildren = `FROM child_bindings b JOIN threads t ON t.id=b.thread_id
     JOIN coordinators c ON c.project_id=t.project_id WHERE c.session_id=?
-    AND (b.provider NOT IN ('claude-cli','agy-cli') OR EXISTS (SELECT 1 FROM cli_members x
+    AND (b.provider NOT IN ('claude-cli','agy-cli','codex-cli') OR EXISTS (SELECT 1 FROM cli_members x
       WHERE x.thread_id=t.id AND x.coordinator_id=c.session_id))`
   const listChildren = db.prepare(`SELECT t.id AS threadId,t.title,t.status ${boundChildren} ORDER BY t.rowid`)
   const findTarget = db.prepare(`SELECT t.project_id AS projectId,b.session_id AS sessionId,b.provider ${boundChildren} AND t.id=?`)
@@ -434,6 +453,11 @@ export function openWorkbench(home: string) {
       LEFT JOIN child_bindings b ON b.thread_id=t.id
       WHERE m.id=deliveries.message_id AND ((m.thread_id IS NULL AND c.session_id=deliveries.session_id)
         OR (t.status='open' AND b.session_id=deliveries.session_id AND b.provider=deliveries.provider)))`)
+  const detachManaged = db.prepare(`
+    UPDATE deliveries SET delivery='unknown',error='托管 Coordinator 已解绑，原会话结果待核对。'
+    WHERE delivery IN ('sending','queued','running','steering') AND session_id=(
+      SELECT session_id FROM managed_leads WHERE project_id=?)
+    AND message_id IN (SELECT id FROM messages WHERE project_id=? AND thread_id IS NULL)`)
   const pictureNames = db.prepare('SELECT name FROM pasted_images WHERE message_id=? ORDER BY rowid')
   const findThread = db.prepare('SELECT id, title, status FROM threads WHERE project_id = ? AND id = ?')
   const findChild = db.prepare('SELECT session_id AS sessionId,provider FROM child_bindings WHERE thread_id=?')
@@ -447,7 +471,7 @@ export function openWorkbench(home: string) {
       AND b.session_id=d.session_id AND b.provider=d.provider`
   const activeChildren = db.prepare(`SELECT d.provider,d.session_id AS sessionId,d.message_id AS messageId,d.turn_id AS turnId,
     p.path,a.started_at AS startedAt,d.delivery ${boundActivity}
-    JOIN projects p ON p.id=m.project_id WHERE a.status='running' AND d.provider NOT IN ('claude-cli','agy-cli')`)
+    JOIN projects p ON p.id=m.project_id WHERE a.status='running' AND d.provider NOT IN ('claude-cli','agy-cli','codex-cli')`)
   const saveSteps = db.prepare(`UPDATE child_activity SET steps=? WHERE message_id=? AND status='running' AND steps<>?
     AND EXISTS (SELECT 1 ${boundActivity} WHERE a.message_id=? AND d.session_id=? AND d.turn_id IS ?)`)
   const claudeTurn = db.prepare(deliveryQuery + `
@@ -482,12 +506,36 @@ export function openWorkbench(home: string) {
   }
 
   function checkCoordinatorBinding(projectId:string, sessionId:string) {
-    if (findCoordinator.get(projectId)?.id === sessionId) return true
-    const owner = otherCoordinatorProject.get(sessionId,projectId)
+    const owners = ownersOf(sessionId)
+    if (owners.some(owner=>owner.projectId===projectId)) return true
+    const [owner] = owners
     if (owner) {
       throw new WorkbenchError(409,`该 Codex 会话已绑定项目「${owner.name}」。请选择其他会话，或先到「${owner.name}」的 Coordinator 会话选择器中选「本地记录」解除绑定。`)
     }
+    if (childOwner.get(sessionId)?.provider==='codex-cli') {
+      throw new WorkbenchError(409,'该 Codex 会话已由子会话使用，请选择其他会话。')
+    }
     return false
+  }
+
+  function ownersOf(id:string) {
+    return coordinatorOwners.all(id,id) as CoordinatorOwner[]
+  }
+
+  function conflictingOwners(owners:CoordinatorOwner[]) {
+    const [owner] = owners
+    return owners.length>1 || Boolean(owner?.nativeId && ownersOf(owner.nativeId).length>1)
+  }
+
+  function hasCoordinatorConflict(projectId:string, sessionId:string) {
+    const owners = ownersOf(sessionId)
+    return owners.some(owner=>owner.projectId===projectId && owner.id===sessionId) && conflictingOwners(owners)
+  }
+
+  function requireUniqueCoordinator(id:string) {
+    if (conflictingOwners(ownersOf(id))) {
+      throw new WorkbenchError(409,'此 Codex 会话绑定了多个项目。'+coordinatorUnbindHint)
+    }
   }
 
   function applyAction(action: Action, requestId:string, checked?:Check) {
@@ -500,6 +548,18 @@ export function openWorkbench(home: string) {
     }
     const projectId = action.projectId
     const pathNow = location(projectId)
+    if (action.type==='createCoordinator') {
+      if (!checked || (pathNow && pathNow!==checked.path) || findCoordinator.get(projectId)) throw new WorkbenchError(409,'项目已绑定或目录已变化，请刷新。')
+      const id=readId(checked.session.id,'Codex')
+      if(ownersOf(id).length || childOwner.get(id)) {
+        throw new WorkbenchError(409,'Codex 返回的会话已被占用。')
+      }
+      checkProjectDirectory(checked.path)
+      if(!pathNow) db.prepare('UPDATE projects SET path=? WHERE id=?').run(checked.path,projectId)
+      db.prepare('INSERT INTO coordinators VALUES (?,?,?)').run(projectId,id,checked.session.name)
+      db.prepare('INSERT INTO managed_leads(project_id,session_id) VALUES (?,?)').run(projectId,id)
+      return {id:projectId,changed:true}
+    }
     if (action.type==='setMode') return {id:projectId,changed:brief.plans.set(projectId,action.mode,requestId)}
     if ('threadId' in action && action.threadId && db.prepare('SELECT 1 FROM cli_members WHERE thread_id=?').get(action.threadId)) {
       const thread = requireThread(projectId,action.threadId)
@@ -512,7 +572,12 @@ export function openWorkbench(home: string) {
     if (action.type==='cliSettings') throw new WorkbenchError(400,'不是托管的 CLI 会话。')
     if (action.type === 'bindCoordinator' || action.type === 'sendCoordinator') {
       const {sessionId} = action
+      if (action.type === 'bindCoordinator' && action.expectedSessionId !== undefined &&
+          action.expectedSessionId !== (findCoordinator.get(projectId)?.id ?? null)) {
+        throw new WorkbenchError(409,'项目的 Coordinator 绑定已变化，请关闭选择器后重新选择。')
+      }
       if (sessionId === null) {
+        detachManaged.run(projectId,projectId)
         const {changes} = db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
         return {id:projectId, changed:Boolean(changes)}
       }
@@ -525,12 +590,14 @@ export function openWorkbench(home: string) {
         throw new WorkbenchError(409,'项目目录或 Codex 会话已变化，请重新选择')
       }
       if (action.type === 'bindCoordinator') {
+        detachManaged.run(projectId,projectId)
         db.prepare('INSERT OR REPLACE INTO coordinators VALUES (?, ?, ?)').run(projectId,sessionId,checked.session.name)
         return {id:projectId, changed:true}
       }
       if (findCoordinator.get(projectId)?.id !== sessionId) {
         throw new WorkbenchError(409,'Coordinator 已切换，请确认接收会话')
       }
+      requireUniqueCoordinator(sessionId)
       const {reporter} = action
       if (reporter && reportTarget.get(reporter.sessionId,reporter.provider ?? 'antigravity')?.threadId !== reporter.threadId) {
         throw new WorkbenchError(409,'子会话的绑定已改变。')
@@ -558,6 +625,7 @@ export function openWorkbench(home: string) {
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       const {threadId,sessionId} = action
       const thread = requireThread(projectId,threadId)
+      if (action.type==='sendThread' && checked?.coordinatorId) requireUniqueCoordinator(checked.coordinatorId)
       const bound = findChild.get(threadId)
       const provider = action.provider ?? 'antigravity'
       const same = bound?.sessionId === sessionId && bound.provider === provider
@@ -613,6 +681,7 @@ export function openWorkbench(home: string) {
         }
         if (pending.all().some(d=>d.projectId===projectId && d.threadId && d.delivery !== 'scheduled')) throw new WorkbenchError(409,'子会话仍在等待回复。')
         db.prepare('DELETE FROM child_bindings WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)').run(projectId)
+        detachManaged.run(projectId,projectId)
         db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
       }
       const result = db.prepare(`
@@ -657,11 +726,25 @@ export function openWorkbench(home: string) {
 
   return {
     brief,
-    cli:cliTasks(db,transaction,createThread,record,brief),
+    coordinatorFor,leadId,
+    identifyLead(project:string,id:string,native:string) {
+      return transaction(()=>{
+        const row=managed.get(project,id)
+        if (!row || row.native_id && row.native_id!==native) throw new WorkbenchError(409,'主会话已更换。')
+        requireUniqueCoordinator(id)
+        if (ownersOf(native).some(owner=>owner.projectId!==project) || childOwner.get(native)) {
+          throw new WorkbenchError(409,'Codex 返回的原生会话已被占用。')
+        }
+        if (!row.native_id) {
+          db.prepare('UPDATE managed_leads SET native_id=? WHERE project_id=? AND session_id=?').run(native,project,id)
+        }
+      })
+    },
+    cli:cliTasks(db,transaction,createThread,record,brief,home),
     location,
     receipt,
-    checkCoordinatorBinding,
-    bindings: () => bindings.all() as Binding[],
+    checkCoordinatorBinding,hasCoordinatorConflict,requireUniqueCoordinator,
+    bindings: () => (bindings.all() as Binding[]).filter(b=>!hasCoordinatorConflict(b.projectId,b.sessionId)),
     finishSteer(id:string, delivery:'steered'|'unknown'|'failed', error?:string) {
       transaction(() => {
         if (finishSteer.run(delivery,error ?? null,id).changes) db.exec('UPDATE state SET version=version+1')
@@ -675,6 +758,7 @@ export function openWorkbench(home: string) {
       return transaction(() => {
         const {projectId,sessionId} = binding
         if (findCoordinator.get(projectId)?.id !== sessionId || location(projectId) !== binding.path) return false
+        if (hasCoordinatorConflict(projectId,sessionId)) return false
         let changed = false
         for (const turn of snapshot.turns) {
           // Web submissions already have their own delivery record and reply.
@@ -714,6 +798,7 @@ export function openWorkbench(home: string) {
     claim(d:Delivery) {
       return transaction(() => {
         // Re-check the head and binding under the write lock, after asynchronous availability checks.
+        if (!d.threadId && hasCoordinatorConflict(d.projectId,d.sessionId)) return
         const tasks = (pending.all() as Delivery[]).filter(row=>row.sessionId===d.sessionId)
         if (tasks[0]?.messageId !== d.messageId || tasks[0].delivery !== 'scheduled' ||
             tasks.some(row=>row.delivery !== 'scheduled' && row.delivery !== 'waiting')) return
@@ -775,8 +860,12 @@ export function openWorkbench(home: string) {
       })
     },
     childDelivery: (sessionId:string) => latestChildDelivery.get(sessionId) as Delivery|undefined,
-    children: (coordinatorId:string) => listChildren.all(coordinatorId),
+    children(coordinatorId:string) {
+      requireUniqueCoordinator(coordinatorId)
+      return listChildren.all(coordinatorId)
+    },
     target(coordinatorId:string, threadId:string) {
+      requireUniqueCoordinator(coordinatorId)
       return findTarget.get(coordinatorId,threadId) as {projectId:string;sessionId:string;provider:ChildProvider|CliProvider}|undefined
     },
     // Only the private child connection can provide a reporter. The HTTP
@@ -795,6 +884,7 @@ export function openWorkbench(home: string) {
     reportResult: (sessionId:string,messageId:string,provider:unknown='antigravity') => reportStatus.get(sessionId,messageId,childProvider(provider)),
     waitingReport: (messageId:string) => waitingReport.get(messageId) as {text:string;threadId:string;provider:ChildProvider}|undefined,
     result(coordinatorId:string,messageId:string) {
+      requireUniqueCoordinator(coordinatorId)
       const row=db.prepare(`SELECT d.delivery,d.error,r.text AS reply,
         (a.attempt<>t.attempt OR a.version<>t.version OR ctx.version IS NOT ctx.latest OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
         FROM coordinator_requests cr
@@ -813,6 +903,7 @@ export function openWorkbench(home: string) {
       return transaction(() => {
         const current = db.prepare('SELECT delivery FROM deliveries WHERE message_id=?').get(d.messageId)
         if (current?.delivery !== d.delivery || change.delivery === d.delivery) return false
+        if (!d.threadId && hasCoordinatorConflict(d.projectId,d.sessionId)) return false
         if (d.delivery === 'waiting' && change.delivery === 'sending') {
           // User input may have arrived while Desktop was reporting its idle state.
           const head = pending.all().find(row => row.sessionId === d.sessionId)
@@ -858,7 +949,7 @@ export function openWorkbench(home: string) {
         const {version} = db.prepare('SELECT version FROM state').get() as {version: number}
         const projects = (db.prepare('SELECT id, name, path, environment FROM projects ORDER BY rowid').all() as Project[])
           .map(project => {
-            const coordinator=(findCoordinator.get(project.id) as Coordinator|undefined) ?? null
+            const coordinator=coordinatorFor(project.id) ?? null
             return {...project,mode:brief.plans.mode(project.id),coordinator,brief:coordinator?brief.snapshot(project.id,coordinator.id):undefined,
               threads: [] as Thread[],messages: [] as Message[]}
           })
@@ -892,7 +983,7 @@ export function openWorkbench(home: string) {
           ORDER BY m.rowid
         `).all() as (Omit<Message,'images'|'activity'|'pictures'|'stale'> & {projectId:string;stale:number|null})[]
         for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
-          byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId:provider==='agy-cli' && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery}:{})} : thread)
+          byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId:(provider==='agy-cli'||provider==='codex-cli') && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery,...runs.summary(thread.id)}:{})} : thread)
         }
         const pictures = new Map<string,string[]>()
         for (const row of db.prepare('SELECT message_id,name FROM pasted_images ORDER BY rowid').all()) {
@@ -913,7 +1004,7 @@ export function openWorkbench(home: string) {
             LEFT JOIN task_attempts x ON x.message_id=m.id LEFT JOIN project_tasks p ON p.id=x.task_id
             LEFT JOIN messages r ON r.id=d.reply_id LEFT JOIN child_activity a ON a.message_id=m.id
             JOIN threads t ON t.id=m.thread_id JOIN coordinators c ON c.project_id=t.project_id
-            WHERE d.provider IN ('claude-cli','agy-cli') AND c.session_id=cr.coordinator_id AND (r.id IS NOT NULL OR d.error IS NOT NULL)`).all()) {
+            WHERE d.provider IN ('claude-cli','agy-cli','codex-cli') AND c.session_id=cr.coordinator_id AND (r.id IS NOT NULL OR d.error IS NOT NULL)`).all()) {
           byId.get(String(row.project_id))?.messages.push({id:'report-'+row.id,threadId:null,kind:'report',provider:row.provider as CliProvider,
             text:String(row.text),createdAt:Number(row.created_at),sessionName:String(row.title),reportStatus:String(row.delivery),
             ...(row.task_id?{taskId:String(row.task_id),taskVersion:Number(row.version),stale:!!row.stale}:{})})

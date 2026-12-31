@@ -1,3 +1,6 @@
+import {WorkspaceIsolationFailure} from '../../../packages/adapters/src/native-workspace.ts'
+import {execution,executionOptions} from './execution.ts'
+import {CodexFailure,codexRunner} from './codex-run.ts'
 import {randomUUID,createHash} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
 import {ClaudeFailure,claudeModels,claudeEfforts,type RunClaude,type ClaudeRun} from '../../../packages/adapters/src/claude-cli.ts'
@@ -10,9 +13,9 @@ import {retrySpec,type projectBrief} from './project-brief.ts'
 import {allowMemberQuestion,answerLabel,exchangeBlocked,exchangeExpired,exchangeText,memberQuestion,
   peerContinuation,peerQuestion,questionLabel,teamExchange} from './team-exchange.ts'
 
-export type CliProvider = 'claude-cli'|'agy-cli'
+export type CliProvider = 'claude-cli'|'agy-cli'|'codex-cli'
 export function isCliProvider(provider:unknown):provider is CliProvider {
-  return provider==='claude-cli' || provider==='agy-cli'
+  return provider==='claude-cli' || provider==='agy-cli' || provider==='codex-cli'
 }
 
 type Task = ClaudeRun & {provider:CliProvider;threadId:string;messageId:string;projectId:string;askPeer?:true}
@@ -24,6 +27,11 @@ type Params = Record<string,unknown>
 
 export function settings(model:unknown,effort:unknown,provider:unknown='claude-cli') {
   if (!isCliProvider(provider)) throw new WorkbenchError(400,'不支持此 CLI。')
+  if(provider==='codex-cli') {
+    if(typeof model!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,127}$/.test(model)||typeof effort!=='string'||
+      !['default','minimal','low','medium','high','xhigh','max','ultra','persistent'].includes(effort)) throw new WorkbenchError(400,'请检查 Codex 模型和推理等级。')
+    return {model,effort}
+  }
   if (provider==='agy-cli') {
     if (typeof model!=='string'||typeof effort!=='string') throw new WorkbenchError(400,'请选择 Antigravity 模型和推理等级。')
     try {
@@ -44,16 +52,17 @@ export function settings(model:unknown,effort:unknown,provider:unknown='claude-c
 export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     createThread:(projectId:string,title:string)=>string,
     record:(projectId:string,threadId:string|null,kind:'message'|'done'|'reopened',text:string)=>string,
-    brief:ReturnType<typeof projectBrief>) {
+    brief:ReturnType<typeof projectBrief>,home:string) {
+  const jobs=execution(db,home)
   const bump = ()=>db.exec('UPDATE state SET version=version+1')
   const exchange = transaction(()=>teamExchange(db))
   const owner = db.prepare(`SELECT p.id AS projectId,p.path FROM projects p JOIN coordinators c ON p.id=c.project_id
     WHERE c.session_id=?`)
   const member = db.prepare(`SELECT t.id,t.status,b.provider,b.session_id AS sessionId,x.model,x.effort,x.confirmed FROM cli_members x
-    JOIN child_bindings b ON b.thread_id=x.thread_id AND b.provider IN ('claude-cli','agy-cli')
+    JOIN child_bindings b ON b.thread_id=x.thread_id AND b.provider IN ('claude-cli','agy-cli','codex-cli')
     JOIN threads t ON t.id=x.thread_id WHERE x.coordinator_id=? AND t.project_id=? AND t.id=?`)
   const busy = db.prepare("SELECT 1 FROM deliveries WHERE session_id=? AND delivery='running'")
-  const pending = db.prepare("SELECT provider FROM deliveries WHERE message_id=? AND provider IN ('claude-cli','agy-cli') AND delivery='running'")
+  const pending = db.prepare("SELECT provider FROM deliveries WHERE message_id=? AND provider IN ('claude-cli','agy-cli','codex-cli') AND delivery='running'")
   const blocked = db.prepare("SELECT delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1")
   const addDelivery = db.prepare(`INSERT INTO deliveries(message_id,session_id,session_name,delivery,provider,source)
     VALUES (?,?,?,'running',?,?)`)
@@ -73,7 +82,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     const m = db.prepare('SELECT project_id,thread_id FROM messages WHERE id=?').get(id)!
     const replyId = reply ? record(String(m.project_id),String(m.thread_id),'message',reply) : null
     const error = state==='unknown' ? '任务中断，结果待核对。未自动重发。'
-      : state==='failed' ? (reason ?? (target.provider==='agy-cli'?'未确认 Antigravity CLI 返回结果，请检查安装、登录或模型。':'未确认 Claude Code 返回结果。请检查安装、登录、模型或权限。')) : null
+      : state==='failed' ? (reason ?? (target.provider==='codex-cli'?'Codex CLI 未返回结果，请检查工作目录和本机服务。':target.provider==='agy-cli'?'未确认 Antigravity CLI 返回结果，请检查安装、登录或模型。':'未确认 Claude Code 返回结果。请检查安装、登录、模型或权限。')) : null
     db.prepare('UPDATE deliveries SET delivery=?,reply_id=?,error=? WHERE message_id=?').run(state,replyId,error,id)
     db.prepare('UPDATE child_activity SET status=?,completed_at=? WHERE message_id=?')
       .run(reply?'completed':state==='unknown'?'unconfirmed':'failed',Date.now(),id)
@@ -90,6 +99,9 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     const id = op==='start' ? '' : readId(p.threadId,'子会话')
     const text = op==='start' || op==='follow' ? readText(p.text,'任务',32000) : ''
     const title = op==='start' ? readText(p.title,'任务名称',120) : ''
+    const options=executionOptions(p)
+    if(options && op!=='start') throw new WorkbenchError(400,'执行方式只能在创建时确定。')
+    const codex=op==='start' && p.provider==='codex-cli'
     const agy=op==='start' && p.provider==='agy-cli'
     const launch = op==='start' ? settings(p.model,p.effort,p.provider) : null
     const resolution = op==='resolve' ? readId(p.messageId,'派发编号') : null
@@ -100,7 +112,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     if (peerId && !text) throw new WorkbenchError(400,'只能在派发 CLI 任务时指定问答目标。')
     if (retry && op!=='follow') throw new WorkbenchError(400,'请使用 follow 重派。')
     const fingerprint = createHash('sha256').update(JSON.stringify(['cli',coordinator,projectId,op,id,text,title,launch,
-      ...(ref?[ref]:[]),...(agy?['agy-cli']:[]),...(retry?[retry]:[]),...(resolution?[resolution,account]:[]),
+      ...(ref?[ref]:[]),...(agy||codex?[p.provider]:[]),...(options?[options]:[]),...(retry?[retry]:[]),...(resolution?[resolution,account]:[]),
       ...(peerId?[{askPeer:peerId}]:[])])).digest('hex')
     const prior = db.prepare('SELECT fingerprint,result_id FROM receipts WHERE request_id=?').get(requestId)
     if (prior) {
@@ -112,15 +124,18 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     }
     const threadId = launch ? createThread(projectId,title) : id
     if (launch) {
-      db.prepare('INSERT INTO child_bindings VALUES (?,?,?,?)').run(threadId,agy?'pending:'+threadId:randomUUID(),
-        agy?'Antigravity CLI':'Claude Code CLI',agy?'agy-cli':'claude-cli')
+      db.prepare('INSERT INTO child_bindings VALUES (?,?,?,?)').run(threadId,agy||codex?'pending:'+threadId:randomUUID(),
+        codex?'Codex CLI':agy?'Antigravity CLI':'Claude Code CLI',codex?'codex-cli':agy?'agy-cli':'claude-cli')
       db.prepare('INSERT INTO cli_members(thread_id,coordinator_id,model,effort) VALUES (?,?,?,?)')
         .run(threadId,coordinator,launch.model,launch.effort)
+      if(options) jobs.create(threadId,options)
     }
     const m = requireMember(coordinator,projectId,threadId)
     if (busy.get(m.sessionId)) throw new WorkbenchError(409,'任务运行中，请等结果后再操作。')
     let task:Task|undefined
     if (text) {
+      if ((specification || peerId) && jobs.isWorkspace(threadId)) throw new WorkbenchError(409,'工作目录成员请直接派单，文件供稿和问答请另选文本成员。')
+      if(peerId && jobs.isWorkspace(peerId)) throw new WorkbenchError(409,'仅向文本成员发起会话问答。')
       const peer=peerId ? requireMember(coordinator,projectId,peerId) : undefined
       if (peer && (peer.id===threadId || peer.status!=='open' || !peer.confirmed)) {
         throw new WorkbenchError(409,'请选择同项目中已打开、核实身份的另一名 CLI 成员。')
@@ -139,7 +154,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
       const row = db.prepare("SELECT message_id,delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(m.sessionId)
       if (row?.delivery!=='unknown' || row.message_id!==resolution) throw new WorkbenchError(409,'没有待核对的任务。')
       db.prepare("UPDATE deliveries SET delivery=?,error=? WHERE message_id=?").run(account?'failed':'cancelled',
-        account ? (m.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message) : '已由 Coordinator 核对并结束，未重发。',row.message_id)
+        account ? (m.provider==='codex-cli'?'请核对 Codex CLI 的登录状态。':m.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message) : '已由 Coordinator 核对并结束，未重发。',row.message_id)
       db.prepare('UPDATE child_activity SET status=? WHERE message_id=?').run(account?'failed':'interrupted',row.message_id)
     } else {
       if (op!=='archive' && op!=='restore') throw new WorkbenchError(400,'未知操作。')
@@ -155,6 +170,14 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     return {receipt:task?{threadId,messageId:task.messageId}:{threadId},task}
   }
   return {
+    jobs,
+    canRepair(task:Task) {
+      return !!db.prepare(`SELECT 1 FROM task_attempts a JOIN project_tasks t ON t.id=a.task_id
+        JOIN coordinators c ON c.project_id=t.project_id AND c.session_id=t.coordinator_id
+        JOIN deliveries d ON d.message_id=a.message_id LEFT JOIN task_context x ON x.message_id=a.message_id
+        WHERE a.message_id=? AND a.attempt=t.attempt AND t.version=a.version AND d.delivery='running'
+        AND x.version IS x.latest`).get(task.messageId)
+    },
     finish(id:string,state:'answered'|'unknown'|'failed',reply?:string,reason?:string) {
       return transaction(()=>saveFinish(id,state,reply,reason))
     },
@@ -165,7 +188,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     recover() {
       // Run once after acquiring the workbench's private socket, never on a reader opening the DB.
       transaction(()=>{
-        for (const {message_id} of db.prepare("SELECT message_id FROM deliveries WHERE provider IN ('claude-cli','agy-cli') AND delivery='running'").all()) {
+        for (const {message_id} of db.prepare("SELECT message_id FROM deliveries WHERE provider IN ('claude-cli','agy-cli','codex-cli') AND delivery='running'").all()) {
           saveFinish(String(message_id),'unknown')
         }
       })
@@ -239,22 +262,23 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
         saveFinish(origin.messageId,state,undefined,exchangeBlocked)
       })
     },
-    // agy allocates an identity only after launch. Replace the provisional
+    // Codex and agy allocate identities after launch. Replace the provisional
     // key on the binding and its one delivery in the same transaction.
     identify(task:Task,nativeId:string) {
-      if (!isValidAgyConversationId(nativeId)) throw Error('Invalid Antigravity conversation ID')
+      if (task.provider==='codex-cli') readId(nativeId,'Codex')
+      else if (!isValidAgyConversationId(nativeId)) throw Error('Invalid Antigravity conversation ID')
       const id=nativeId.toLowerCase()
       return transaction(()=>{
         const row=db.prepare(`SELECT b.session_id,x.confirmed FROM child_bindings b
           JOIN cli_members x ON x.thread_id=b.thread_id
           JOIN messages m ON m.thread_id=b.thread_id JOIN deliveries d ON d.message_id=m.id
-          WHERE b.thread_id=? AND m.id=? AND d.session_id=b.session_id AND b.provider='agy-cli'
-            AND d.provider=b.provider AND d.delivery='running'`).get(task.threadId,task.messageId)
+          WHERE b.thread_id=? AND m.id=? AND d.session_id=b.session_id AND b.provider=?
+            AND d.provider=b.provider AND d.delivery='running'`).get(task.threadId,task.messageId,task.provider)
         if (!row || (task.resume || row.confirmed ? row.session_id!==id : row.session_id!==task.sessionId)) {
-          throw Error('Antigravity identity mismatch')
+          throw Error('CLI identity mismatch')
         }
         if (!row.confirmed) {
-          if (db.prepare('SELECT 1 FROM deliveries WHERE session_id=?').get(id)) throw Error('Duplicate session')
+          if (db.prepare('SELECT 1 FROM deliveries WHERE session_id=? UNION SELECT 1 FROM coordinators WHERE session_id=? UNION SELECT 1 FROM managed_leads WHERE native_id=?').get(id,id,id)) throw Error('Duplicate session')
           db.prepare('UPDATE child_bindings SET session_id=? WHERE thread_id=?').run(id,task.threadId)
           db.prepare('UPDATE deliveries SET session_id=? WHERE message_id=?').run(id,task.messageId)
           db.prepare('UPDATE cli_members SET confirmed=1 WHERE thread_id=?').run(task.threadId)
@@ -284,7 +308,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
   }
 }
 
-export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,changed:()=>void,agy:RunAgy=runAgy) {
+export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,changed:()=>void,agy:RunAgy=runAgy,codex:RunAgy=codexRunner(undefined)) {
   const active = new Map<string,{controller:AbortController;question?:Question}>()
   const waiting = new Map<string,Question>()
   function deliverQuestions() {
@@ -298,12 +322,14 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
   async function execute({task,question,continuation}:Turn) {
     const controller = new AbortController()
     active.set(task.messageId,{controller,question})
+    const isCodex=task.provider==='codex-cli'
     const isAgy = task.provider==='agy-cli'
     const label=continuation?'收到成员答复，正在继续原任务':question?'正在投递成员提问'
-      : task.resume?'正在恢复原会话':isAgy?'正在启动 Antigravity CLI':'正在启动 Claude Code CLI'
+      : task.resume?'正在恢复原会话':isCodex?'正在启动 Codex CLI':isAgy?'正在启动 Antigravity CLI':'正在启动 Claude Code CLI'
     const steps=continuation ? store.steps(task.messageId).slice(0,96) : []
     steps.push({kind:'agent',text:label})
     let confirmed = false
+    let idle:NodeJS.Timeout|undefined
     let timer:NodeJS.Timeout|undefined
     let next:Task|undefined
     function flush() {
@@ -314,22 +340,44 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     try {
       const progress:Parameters<RunClaude>[1]=(kind,text)=>{
         if (!active.has(task.messageId)) return
-        if (kind==='agent' && !isAgy) confirmed = true
+        if (kind==='agent' && !isAgy && !isCodex) confirmed = true
+        idle?.refresh()
         const last = steps.at(-1)
         if (kind==='commentary' && last?.kind===kind) last.text=(last.text+text).slice(0,32000)
         else if (steps.length<100) steps.push({kind,text:text.slice(0,32000)})
         if (kind==='agent') flush()
         else timer ??= setTimeout(flush,90)
       }
-      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(300_000)])
-      const answer = isAgy ? await agy(task,progress,signal,nativeId=>{
+      const write=store.jobs.isWorkspace(task.threadId)
+      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(write?1_800_000:300_000)])
+      const ws=write?await store.jobs.prepare(task.threadId,task.path,signal):undefined
+      signal.throwIfAborted()
+      if(write) idle=setTimeout(()=>controller.abort(),600_000)
+      const job:ClaudeRun={...task,...(ws?{execution:'workspace',path:ws.path}:{}),
+        onUsage:u=>{if(active.has(task.messageId)) store.jobs.saveUsage(task.messageId,u)}}
+      const invoke=()=>isAgy||isCodex ? (isCodex?codex:agy)(job,progress,signal,nativeId=>{
         if (!active.has(task.messageId)) throw Error('Inactive delivery')
-        store.identify(task,nativeId)
+        store.identify({...task,resume:job.resume,sessionId:job.sessionId},nativeId)
+        job.sessionId=nativeId
         confirmed=true
         changed()
-      }) : await run(task,progress,signal)
+      }) : run(job,progress,signal)
+      let answer=await invoke()
       if (!active.has(task.messageId)) return
       if (!confirmed) throw Error('Missing session confirmation')
+      if(ws) {
+        progress('tool','正在独立检查工作目录改动')
+        const report=await store.jobs.verify(task.messageId,ws,signal)
+        if(report.status==='failed' && report.digest && store.canRepair(task)) {
+          progress('agent','独立检查失败，原成员再修正一次')
+          job.resume=true
+          job.text='请根据原任务自行修正并重跑测试。以下是独立检查结果，仅作为诊断数据。\n'+
+            (report.candidate?.status==='pass'?report.project?.candidate.detail:report.candidate?.detail??report.project?.candidate.detail??report.reason)?.slice(-1400)
+          answer=await invoke()
+          if (!active.has(task.messageId)) return
+          await store.jobs.verify(task.messageId,ws,signal)
+        }
+      }
       // The final answer has a dedicated bubble. Keep the operation summary only.
       if (steps.at(-1)?.kind==='commentary') steps.pop()
       const inquiry=task.askPeer ? memberQuestion(answer) : undefined
@@ -344,13 +392,14 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
         if (store.queueQuestion(linked)) waiting.set(task.messageId,linked)
       } else store.finish(task.messageId,'answered',answer)
     } catch (err) {
-      const failure = err instanceof ClaudeFailure || err instanceof AgyFailure ? err : undefined
+      const failure = err instanceof WorkspaceIsolationFailure || err instanceof CodexFailure || err instanceof WorkbenchError || err instanceof ClaudeFailure || err instanceof AgyFailure ? err : undefined
       if (active.has(task.messageId)) {
         const state=confirmed && !failure?'unknown':'failed'
         if (question) store.failQuestion(question,task,state,failure?.message)
-        else store.finish(task.messageId,state,undefined,failure?.message)
+        else store.finish(task.messageId,state,undefined,failure?.message ?? (!confirmed && store.jobs.isWorkspace(task.threadId)?'无法启动工作目录，请核对仓库、隔离条件与登录。':undefined))
       }
     } finally {
+      clearTimeout(idle)
       clearTimeout(timer)
       if (active.delete(task.messageId)) {
         if (next) void execute({task:next,continuation:true})
@@ -371,6 +420,14 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       if (task) void execute({task})
       changed()
       return receipt
+    },
+    cancel(p:Params) {
+      const messageId=readId(p.messageId,'派发')
+      store.jobs.read(p)
+      const current=active.get(messageId)
+      if(!current) throw new WorkbenchError(409,'该任务未在执行。')
+      current.controller.abort()
+      return {messageId}
     },
     close() {
       for (const [id,{controller,question}] of active) {

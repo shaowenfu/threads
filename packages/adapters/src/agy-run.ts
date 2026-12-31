@@ -1,5 +1,5 @@
 import {spawn} from 'node:child_process'
-import {existsSync, statSync} from 'node:fs'
+import {existsSync, realpathSync, statSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {isAbsolute, join} from 'node:path'
 import {
@@ -7,6 +7,8 @@ import {
   type AgyEffort, type AgyParsedEvent, type AgyRejection,
 } from './agy-cli.ts'
 import type {ClaudeRun, Progress} from './claude-cli.ts'
+import {nativeWorkspaceLaunch, reportedModel, WorkspaceIsolationFailure} from './native-workspace.ts'
+import type {NativeUsage} from './claude-cli.ts'
 
 type FailureReason = AgyRejection | 'installation'
 
@@ -36,13 +38,22 @@ const reviewSettings = JSON.stringify({
   allowNonWorkspaceAccess: false,
   permissions: {deny: ['command(*)', 'unsandboxed(*)', 'write_file(*)', 'read_file(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)']},
 })
+const workspaceDenied = ['unsandboxed(*)', 'read_url(*)', 'execute_url(*)', 'mcp(*)']
+export function agyWorkspaceSettings(path: string, profile = join(homedir(), '.gemini')) {
+  if ([path, profile].some(value => /[()\r\n*]/u.test(value))) throw new AgyFailure('configuration')
+  return JSON.stringify({
+    toolPermission: 'proceed-in-sandbox', enableTerminalSandbox: true, allowNonWorkspaceAccess: false,
+    permissions: {deny: [...workspaceDenied, `read_file(${profile})`, `write_file(${profile})`,
+      ...['.git', '.agents', '.gemini'].map(file=>`write_file(${join(path,file)})`)]},
+  })
+}
 const safeEnvironment = ['HOME', 'PATH', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TERM',
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR']
 const outputLimit = 8_000_000
 const replyLimit = 100_000
 const diagnosticsLimit = 8_192
 
-function launchArgs(job: ClaudeRun) {
+function launchArgs(job: ClaudeRun, settings: string) {
   try {
     if (!isAbsolute(job.path) || !statSync(job.path).isDirectory()) throw new Error()
     return [...buildAgyArgs({
@@ -51,10 +62,10 @@ function launchArgs(job: ClaudeRun) {
       conversationId: job.resume ? job.sessionId : undefined,
       model: job.model === 'default' ? undefined : job.model,
       effort: job.effort === 'default' ? undefined : job.effort as AgyEffort,
-      mode: 'plan',
+      mode: job.execution === 'workspace' ? 'accept-edits' : 'plan',
       sandbox: true,
       disableSlashCommands: true,
-    }), '--no-server', '--settings', reviewSettings]
+    }), '--no-server', '--settings', settings]
   } catch {
     throw new AgyFailure('configuration')
   }
@@ -72,14 +83,24 @@ export const runAgy: RunAgy = (job, progress, signal, identify) => {
 export async function executeAgy(binary: string, job: ClaudeRun, progress: Progress, signal: AbortSignal, identify: (nativeId: string) => void) {
   if (signal.aborted) throw unconfirmed()
   if (job.resume && !isValidAgyConversationId(job.sessionId)) throw new AgyFailure('configuration')
-  const args = launchArgs(job)
+  const workspace = job.execution === 'workspace'
+  let settings = reviewSettings
+  if (workspace) {
+    if (!isAbsolute(job.path) || !existsSync(job.path)) throw new AgyFailure('configuration')
+    const home = realpathSync(homedir())
+    const localProfile = join(home, '.gemini')
+    settings = agyWorkspaceSettings(realpathSync(job.path), existsSync(localProfile) ? realpathSync(localProfile) : localProfile)
+  }
+  const args = launchArgs(job, settings)
   const env: NodeJS.ProcessEnv = {AGY_CLI_DISABLE_AUTO_UPDATE: '1'}
   for (const name of safeEnvironment) {
     if (process.env[name] !== undefined) env[name] = process.env[name]
   }
 
+  const launch = workspace ? await nativeWorkspaceLaunch(binary, job.path, {kind: 'agy', settings}, signal) : undefined
   const detached = process.platform !== 'win32'
-  const proc = spawn(binary, args, {cwd: job.path, env, detached, stdio: ['pipe', 'pipe', 'pipe']})
+  const proc = spawn(launch?.binary ?? binary, [...(launch?.args ?? []), ...args],
+    {cwd: launch?.cwd ?? job.path, env: launch?.env ?? env, detached, stdio: ['pipe', 'pipe', 'pipe']})
   let launchError: NodeJS.ErrnoException | undefined
   const exited = new Promise<number | null>(resolve => {
     proc.once('error', (error: NodeJS.ErrnoException) => { launchError = error })
@@ -106,17 +127,22 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
   })
   proc.stdin.once('error', () => { inputError = true })
 
-  const parser = createAgyStreamParser(job.resume ? job.sessionId : undefined, true)
+  const parser = createAgyStreamParser(job.resume ? job.sessionId : undefined, true, launch?.cwd)
   const shownTools = new Set<number>()
-  let confirmed = false, total = 0
+  let confirmed = false, total = 0, model: string | undefined
   let result: Extract<AgyParsedEvent, {type: 'result'}> | undefined
   function accept(event: AgyParsedEvent) {
     if (signal.aborted) throw unconfirmed()
     if (event.type === 'init') {
       if (!isValidAgyConversationId(event.conversationId)) throw unconfirmed()
+      if (workspace && (!event.workspaceMatches || event.permissionMode !== 'proceed-in-sandbox')) {
+        throw new WorkspaceIsolationFailure('Antigravity CLI 未确认工作副本及受限权限。')
+      }
       identify(event.conversationId)
       confirmed = true
       if (/^(?:always-proceed|accept-edits|auto)$/iu.test(event.permissionMode ?? '')) throw new AgyFailure('configuration')
+      // `init.model` is the effective explicit model reported by agy. On default selections it can be absent.
+      model = reportedModel(event.model)
       if (signal.aborted) throw unconfirmed()
       progress('agent', job.resume ? '已恢复原会话' : 'Antigravity CLI 已接收任务')
     } else if (event.type === 'result') {
@@ -142,6 +168,9 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     if (parser.mismatchedConversation || signal.aborted) throw unconfirmed()
     const code = await exited
     if (signal.aborted) throw unconfirmed()
+    if (workspace && /(?:^bwrap:|terminal sandbox unavailable|sandbox(?: is)? not available)/imu.test(diagnostic)) {
+      throw new WorkspaceIsolationFailure('Antigravity CLI 无法启用终端隔离。')
+    }
     if (launchError && ['ENOENT', 'EACCES', 'ENOEXEC'].includes(launchError.code ?? '')) {
       throw new AgyFailure('installation')
     }
@@ -151,15 +180,23 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     }
     if (result?.rejection) throw new AgyFailure(result.rejection)
     if (code !== 0 || inputError || !confirmed || !result?.reply) throw unconfirmed()
+    // The result counters are cumulative for a stream. Each process sends one prompt.
+    // On resume only use counters that explicitly describe a single turn.
+    const counters = result.numTurns === 1 || (!job.resume && result.numTurns === undefined) ? result.usage : undefined
+    const values: NativeUsage = {model, input: counters?.inputTokens, output: counters?.outputTokens,
+      cached: counters?.cacheReadTokens, reasoning: counters?.thinkingTokens}
+    const usage: NativeUsage = Object.fromEntries(Object.entries(values).filter(([,value])=>value!==undefined))
+    if (Object.keys(usage).length) job.onUsage?.(usage)
     if (result.reply.length <= replyLimit) return result.reply
     const notice = '【回复过长，以下仅为节选。完整内容请查看 Antigravity CLI 原会话。】\n\n'
     return notice + result.reply.slice(0, replyLimit - notice.length).replace(/[\uD800-\uDBFF]$/u, '')
   } catch (error) {
-    if (!signal.aborted && error instanceof AgyFailure) throw error
+    if (!signal.aborted && (error instanceof AgyFailure || error instanceof WorkspaceIsolationFailure)) throw error
     throw unconfirmed()
   } finally {
     signal.removeEventListener('abort', stop)
     stop()
     await exited
+    launch?.cleanup()
   }
 }

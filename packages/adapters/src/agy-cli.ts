@@ -1,6 +1,7 @@
 // Antigravity CLI (agy) 纯参数构造与无头流式事件解析。
 // 对齐官方 headless stream-json 嵌套格式：event + init / step_update / result。
 // 不启动子进程、不读写配置、不暴露内部推理或原始命令参数。
+import {tokenCount} from './native-workspace.ts'
 
 export type AgyEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type AgyPermissionMode = 'plan' | 'accept-edits' | 'auto'
@@ -29,6 +30,8 @@ export type AgyUsage = {
   inputTokens?: number
   outputTokens?: number
   totalTokens?: number
+  cacheReadTokens?: number
+  thinkingTokens?: number
 }
 
 export type AgyRejection = 'authentication' | 'configuration' | 'rejected'
@@ -40,6 +43,7 @@ export type AgyParsedEvent =
       model?: string
       effort?: string
       permissionMode?: string
+      workspaceMatches?: boolean
     }
   | {
       type: 'text_delta'
@@ -270,18 +274,15 @@ function readStepState(state: unknown): 'active' | 'done' {
 function readUsage(raw: unknown): AgyUsage | undefined {
   const u = asRecord(raw)
   if (!u) return undefined
-  const inputTokens = typeof u.input_tokens === 'number' ? u.input_tokens
-    : typeof u.inputTokens === 'number' ? u.inputTokens : undefined
-  const outputTokens = typeof u.output_tokens === 'number' ? u.output_tokens
-    : typeof u.outputTokens === 'number' ? u.outputTokens : undefined
-  const totalTokens = typeof u.total_tokens === 'number' ? u.total_tokens
-    : typeof u.totalTokens === 'number' ? u.totalTokens : undefined
-  if (inputTokens === undefined && outputTokens === undefined && totalTokens === undefined) return undefined
-  return {
-    ...(inputTokens !== undefined ? {inputTokens} : {}),
-    ...(outputTokens !== undefined ? {outputTokens} : {}),
-    ...(totalTokens !== undefined ? {totalTokens} : {}),
+  const counts = {
+    inputTokens: tokenCount(u.input_tokens ?? u.inputTokens),
+    outputTokens: tokenCount(u.output_tokens ?? u.outputTokens),
+    totalTokens: tokenCount(u.total_tokens ?? u.totalTokens),
+    cacheReadTokens: tokenCount(u.cache_read_tokens ?? u.cacheReadTokens),
+    thinkingTokens: tokenCount(u.thinking_tokens ?? u.thinkingTokens),
   }
+  const usage = Object.fromEntries(Object.entries(counts).filter(([,value]) => value !== undefined))
+  if (Object.keys(usage).length) return usage
 }
 
 function readDurationMs(payload: Record<string, unknown>): number | undefined {
@@ -298,7 +299,7 @@ function readToolName(payload: Record<string, unknown>): unknown {
   return toolInfo?.name ?? toolInfo?.tool_name ?? payload.tool_name ?? toolObj?.name
 }
 
-export function createAgyStreamParser(expectedConversationId?: string, strictIdentity = false) {
+export function createAgyStreamParser(expectedConversationId?: string, strictIdentity = false, expectedWorkspace?: string) {
   let pinnedId: string | null = expectedConversationId && isValidAgyConversationId(expectedConversationId)
     ? expectedConversationId.toLowerCase()
     : null
@@ -384,6 +385,7 @@ export function createAgyStreamParser(expectedConversationId?: string, strictIde
         ...(model ? {model} : {}),
         ...(effort ? {effort} : {}),
         ...(permissionMode ? {permissionMode} : {}),
+        ...(expectedWorkspace !== undefined ? {workspaceMatches: payload.cwd === expectedWorkspace} : {}),
       }]
     }
 

@@ -15,7 +15,7 @@ npm start
 
 Open [localhost:4317](http://localhost:4317) or [127.0.0.1:4317](http://127.0.0.1:4317). One process serves the page, local API and live updates. It listens only on IPv4 loopback. Keep it running while you work, or run the same command under your user service manager. Set `PORT` to change the port.
 
-Use the center conversation to give the Coordinator a task. Open the assigned conversations on the right. The workbench no longer creates threads from a plus button or by splitting pasted lines. **Ctrl+K** searches local records. Environment labels group projects.
+Choose **新建项目** in the left pane. Enter an absolute path for an existing project or leave it blank to start with a private empty directory. Select **创建 Codex Coordinator** in the center pane, then send a goal and acceptance criteria. Setup checks the running Desktop App Server and saves the project binding. The first message starts the native Codex conversation. Assigned members appear on the right. **Ctrl+K** searches local records. Environment labels group projects.
 
 Drag a column divider to resize the workbench. Double-click it or press Home while focused to reset it. Widths adapt to the window and the browser remembers your choices. Narrow screens use slide-out panels.
 
@@ -27,7 +27,7 @@ Paste images in the right-hand input, with or without text. Each message can inc
 
 In WSL, click the mode button below the center input and select an existing Codex Desktop conversation for the project directory. Keep the original conversation open. Enter submits to that conversation using its model and quota. Switch back to **本地记录** to keep notes locally. Notes addressed with **@** stay local.
 
-Threads connects only to the existing Codex [App Server](https://developers.openai.com/codex/app-server/) Unix socket under `CODEX_HOME` (default `~/.codex`). It requires support for the [Codex queue](https://developers.openai.com/codex/cli/reference/#codex-queue) and matching user message IDs. Threads never starts another Codex process or resumes the conversation in a second process. A queued message can be withdrawn while waiting. If it stays queued, open the conversation in Desktop. Delivery to an unloaded conversation and automatic wake-up are not guaranteed.
+Run the Desktop [App Server](https://developers.openai.com/codex/app-server/) as the same local user as the workbench in WSL. Threads connects to its Unix socket under `CODEX_HOME` (default `~/.codex`). A workbench-created Coordinator and Codex members use that same server. Connecting an existing Desktop conversation requires the [Codex queue](https://developers.openai.com/codex/cli/reference/#codex-queue) and matching user message IDs. A queued message can be withdrawn while waiting. If it stays queued, open the original conversation in Desktop.
 
 The center column also shows messages sent from Desktop and final replies. The first sync reads the last 10 turns of the selected conversation. While the page is open, Threads checks for updates every three seconds. After a pause it can catch up on up to 100 turns. This requires Desktop support for turn summaries. Sending the same text twice preserves both messages, and a message sent from the web appears only once.
 
@@ -41,7 +41,7 @@ Tabs update automatically. Saved records survive restarts in `~/.threads-local/w
 
 ### Delegate a review to Claude Code CLI
 
-The bound Coordinator can run these commands in the project. Install and sign in to [Claude Code](https://code.claude.com/docs/en/cli-reference) in the same environment as the server. The bridge trusts local processes under the same OS user. Text reviews and scoped code deliveries run with tools disabled and a five-minute limit per turn. A dispatch uses the selected provider's quota. Replies over 100,000 UTF-16 code units are labelled as excerpts. Keep the original session for the full reply.
+The bound Coordinator can run these commands with `CODEX_THREAD_ID` supplied by the session. Run the client from the Threads checkout or use its absolute path. Use the same `THREADS_HOME` as the workbench if you override it. The bridge trusts local processes under the same OS user. Install and sign in to [Claude Code](https://code.claude.com/docs/en/cli-reference) in the workbench environment. Claude is the default member for `start`. Text reviews and scoped code deliveries run with tools disabled and a five-minute limit per turn. A dispatch uses the selected provider's quota. Replies over 100,000 UTF-16 code units are labelled as excerpts. Keep the original session for the full reply.
 
 To use an existing gateway profile, set `THREADS_CLAUDE_SETTINGS` on the workbench service to an absolute path to a trusted Claude settings JSON file accessible from its environment. Restart the service. Threads passes the path to Claude Code with `--settings` and `--restricted`. The provider may map the displayed model alias to another model. Do not put credentials in tasks or the repository.
 
@@ -69,13 +69,34 @@ printf '%s' 'What is the first constraint?' | node apps/client/src/team.ts follo
 
 Optionally supply a model and effort after `--agy`. Omit them or use `default` for the CLI defaults. Change next-turn settings in the right pane. The first launch waits for a native conversation ID. Follow-ups resume that exact ID. Use the archive, restore and resolve commands above. Archiving closes the record in Threads only. Without a confirmed ID, the thread cannot resume. Check uncertain deliveries before retrying. Threads never resends them automatically.
 
-Text reviews and scoped code deliveries receive prompts on standard input. Use trusted local environments. Existing hooks and extensions remain under the native clients' control. Codex Desktop acts as Coordinator. Starting a Codex CLI member from the workbench is not supported yet.
+Text reviews and scoped code deliveries receive prompts on standard input. Use trusted local environments. Existing hooks and extensions remain under the native clients' control.
+
+### Dispatch a Codex member or use a task workspace
+
+For a new Coordinator, describe the goal in the center pane. For example, ask for a small module and a boundary test using `node --test`. The Coordinator can request isolated Node or npm replay, inspect the latest member report, and assign follow-up work to the same member. The report appears in the center pane without starting another model turn. A failed check can return the task to the original member once. A conflict with the source directory blocks packaging and preserves both copies.
+
+The new Coordinator needs a local Codex App Server with dynamic tools and named permission profiles. Claude Code also needs `socat` for isolated terminal work. A returned message alone does not verify the patch.
+
+`start TITLE --codex` selects a Codex member through the running Desktop App Server. `--agy` selects Antigravity CLI. Omitting both selects Claude Code CLI. `start` creates the member's native session and returns a receipt without waiting for completion. Use `follow` with the member's ID to continue in the same session. Run `capabilities` to read the Codex models, supported reasoning settings and any quota information the App Server exposes.
+
+Add `--workspace` to let a member edit a private working copy. Threads starts from the committed Git `HEAD` or an empty directory, including a newly initialized empty repository. For a nonempty project with no commit, initialize Git and commit the files before dispatching. The copy excludes uncommitted files, hidden configuration and known credential paths. The baseline must contain no symbolic links or Git submodules. Keep required dependencies installed in the original project so supported local packages can be copied. Each member keeps its own copy for follow-ups. Workspace members use direct dispatches. Use text members for `develop` batches and `--ask` exchanges.
+
+```sh
+printf '%s' 'Implement the export and cover empty rows.' | node apps/client/src/team.ts start 'Export' --codex --workspace --acceptance /absolute/path/accept-export.mjs --test npm
+node apps/client/src/team.ts capabilities
+node apps/client/src/team.ts evidence MESSAGE_ID
+node apps/client/src/team.ts cancel MESSAGE_ID
+```
+
+`--acceptance` pins a Coordinator-supplied JavaScript file outside the project and task directories. It can import project modules by relative path. `--test node` runs the Node test runner and `--test npm` runs `npm test` with the copied dependencies. Both options require `--workspace`. An independent check passes when the pinned assertion fails on the baseline and the candidate passes the acceptance script and any selected project tests. Project tests alone provide test evidence. Workspace runs require a supported local provider and isolation. Claude and Antigravity workspace runs also require Bubblewrap and nested user namespaces on Linux or WSL2. Independent replay requires Linux x64 or arm64, `prlimit`, Bubblewrap and working namespaces. If replay cannot be isolated, the patch is marked unverified.
+
+`evidence` returns the dispatch's reported token usage, changed paths, verification result and local patch location when available. `cancel` requests an interruption for an active dispatch. Check `result` for the outcome before retrying. In the right pane, open **文件变更** to see the check and download the patch. Inspect it and run `git apply --check /path/to/threads.patch` in the intended checkout. Applying or merging the patch is a manual step.
 
 ### Project briefing and task review
 
-Open **项目简报** in the center header to see tasks and incoming reports for the current Coordinator. Its badge counts tasks needing attention. Each new dispatch by the bound Coordinator to Claude Code CLI, Antigravity CLI or a connected desktop member starts a task. Each task tracks the owner, requirement version, attempt and original delivery. Existing history stays in place. Old messages and ordinary user chats are not converted to tasks.
+Open **项目简报** in the center header to see tasks and incoming reports for the current Coordinator. Its badge counts tasks needing attention. Each new dispatch by the Coordinator to Codex, Claude Code CLI, Antigravity CLI or a connected desktop member starts a task. Each task tracks the owner, requirement version, attempt and original delivery. Existing history stays in place.
 
-The commands below are for the bound Coordinator. Reading the brief does not run a model. `brief` shows open tasks, counts, recent acceptances and outstanding notices. `brief AFTER` also returns changes since a sequence number. Start at 0 for history. While `more` is true, use `next` for the next page. Web previews show up to 600 characters. Use `task` for the requirements and review history and `result` for the original reply.
+The commands below are for the bound Coordinator. `brief` shows open tasks, counts, recent acceptances and outstanding notices. `brief AFTER` returns only changes and cursor information with the current mode. Start at 0 for history. While `more` is true, use `next` for the next page. Web previews show up to 600 characters. Use `task` for the requirements and review history and `result` for the original reply.
 
 ```sh
 node apps/client/src/team.ts brief
@@ -110,7 +131,7 @@ printf '%s' 'Propose edge cases.' | node apps/client/src/team.ts start 'Tests' -
 
 The center header saves a mode per project. In creative mode the Coordinator can dispatch independent, authorized tasks and continue the discussion as soon as it has their IDs. Work mode favors a durable plan with critical steps owned by the Coordinator. Threads prefixes Desktop submissions with a short mode reminder and keeps the original web text. For direct Desktop input the Coordinator reads the mode from the brief. Switching modes preserves the current turn, permissions and review status.
 
-- `team.ts brief AFTER OFFSET` pages through open tasks, context names and pending notices, 12 of each at a time. Follow `nextOffset` for these lists. Event history uses its own `next` cursor. Task previews are capped at 160 characters. Fetch originals by ID for review.
+- `team.ts brief 0 OFFSET` pages through the full summary, with 12 open tasks, context names and pending notices per list. Follow `nextOffset` for these lists. `brief AFTER` uses the separate event cursor `next`. Task previews are capped at 160 characters. Fetch originals by ID for review.
 - Pipe the example below to `node apps/client/src/team.ts plan 0`. To replace the plan supply its current version in place of 0. The brief returns available steps in `plan.ready`. Each step names its owner, dependencies and criticality. Valid states are `pending`, `running`, `blocked`, `review` and `done`. Blocked and completed steps require `evidence`. The plan tracks progress. Tasks still require separate review. Read the brief after a restart and check interrupted work before retrying.
 - Append `--ask THREAD_ID` to a CLI `start` or `follow` to allow one question to another confirmed, managed member of the same project. If the sender returns only `{"question":"…"}`, Threads waits for the target to become idle, sends the question and any explicitly referenced context, then resumes the original assignment with the answer. A change of version or identity stops forwarding. See both turns in the right pane. Replies cannot start another exchange. Enable this only for content both members may see. Additional model calls can incur charges.
 
@@ -138,7 +159,7 @@ Pipe this structure to `node apps/client/src/team.ts develop "$(git rev-parse HE
 
 ### Follow child activity
 
-The right pane expands the current turn with elapsed time, public progress notes and tool summaries. When the reply arrives, click the elapsed time to review the collapsed steps. Threads checks the bound local log every second during a tracked turn. Claude requires a matching prompt ID from the project hooks. Antigravity requires the message ID of a request sent through Threads. Without a matching log the pane can show elapsed time only. The workbench stores up to 100 summary steps per turn and discards them on unbind. It omits private reasoning, tool inputs, command text and tool output.
+The right pane expands the current turn with elapsed time, public progress notes and tool summaries. When the reply arrives, click the elapsed time to review the collapsed steps. For managed members, the pane also shows the reported model and token counts when available, plus the check and patch for workspace deliveries. For bound desktop conversations, Threads checks the local log every second during a tracked turn. Claude requires a matching prompt ID from the project hooks. Antigravity requires the message ID of a request sent through Threads. The workbench stores up to 100 summary steps per turn and discards them on unbind. It omits private reasoning, tool inputs, command text and tool output.
 
 ### Connect an existing Antigravity conversation
 

@@ -39,17 +39,27 @@ function summary(brief:Brief,incremental:boolean,offset:number) {
 }
 
 const [action,subject,...args] = process.argv.slice(2)
-const agy = action==='start' && args[0]==='--agy'
-if (agy) args.shift()
+function flag(name:string) {
+  const i=args.indexOf(name)
+  if(i<0) return false
+  args.splice(i,1)
+  return true
+}
+function option(name:string) {
+  const i=args.indexOf(name)
+  if(i<0) return
+  if(!args[i+1] || args[i+1].startsWith('--')) throw Error('请为 '+name+' 指定值。')
+  return args.splice(i,2)[1]
+}
 const coordinatorId = process.env.CODEX_THREAD_ID
 const requestId = process.env.THREADS_REQUEST_ID || randomUUID()
 try {
   if (!coordinatorId) throw Error('请通过已绑定的 Coordinator 操作。')
-  if (!['start','follow','result','archive','restore','resolve','list','brief','task','context','publish','revise','review','plan','develop','verify'].includes(action) ||
-      !['list','brief'].includes(action) && !subject) {
-    throw Error('team.ts start TITLE [--agy] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | result MESSAGE | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | develop BASE | verify BATCH | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
+  if (!['start','follow','result','evidence','capabilities','cancel','archive','restore','resolve','list','brief','task','context','publish','revise','review','plan','develop','verify'].includes(action) ||
+      !['list','brief','capabilities'].includes(action) && !subject) {
+    throw Error('team.ts start TITLE [--agy|--codex] [--workspace] [--acceptance PATH] [--test node|npm] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | capabilities | evidence MESSAGE | cancel MESSAGE | result MESSAGE | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | develop BASE | verify BATCH | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
   }
-  const method = ['result','list','brief','task','context'].includes(action) ? 'threads/'+action : 'team/'+action
+  const method = ['result','list','brief','task','context','evidence','capabilities'].includes(action) ? 'threads/'+action : 'team/'+action
   const params:Record<string,unknown> = {coordinatorId,requestId}
   if (action==='start'||action==='follow') {
     const ask=args.indexOf('--ask')
@@ -69,6 +79,7 @@ try {
   if (action==='brief') {
     if (!Number.isSafeInteger(offset)||offset<0||args.length>1) throw Error('请核对简报偏移量。')
     params.after=Number(subject ?? 0)
+    if(subject!==undefined && !args.length) params.delta=true
   }
   else if (action==='develop') {
     const {members,context}=JSON.parse(await readStdinText())
@@ -90,11 +101,16 @@ try {
     if (action==='review') Object.assign(params,{messageId:process.argv[5],verdict:process.argv[6]})
   }
   else if (action==='start') {
-    const [model=agy?'default':'sonnet',effort=agy?'default':'medium'] = args
+    const agy=flag('--agy'),codex=flag('--codex')
+    if(agy && codex) throw Error('请选择一个 Agent。')
+    if(flag('--workspace')) params.execution='workspace'
+    params.acceptanceScript=option('--acceptance')
+    params.projectTest=option('--test')
+    const [model=agy||codex?'default':'sonnet',effort=agy||codex?'default':'medium'] = args
     if (args.length>2) throw Error('请检查模型和推理等级。')
-    Object.assign(params,{title:subject,model,effort,provider:agy?'agy-cli':'claude-cli'})
+    Object.assign(params,{title:subject,model,effort,provider:codex?'codex-cli':agy?'agy-cli':'claude-cli'})
   }
-  else if (action==='result') params.messageId = subject
+  else if (['result','cancel','evidence'].includes(action)) params.messageId = subject
   else if (subject) params.threadId = subject
   if (action==='follow' && args.length) {
     if (args.length!==2) throw Error('请同时指定重派任务编号和版本。')
@@ -103,7 +119,7 @@ try {
   if (['start','follow','revise','review','publish'].includes(action)) params.text = await readStdinText()
   const data = await callBridgeRpc(process.env.THREADS_BRIDGE_SOCKET || defaultBridgeSocketPath(),method,params,action==='verify'?30000:undefined)
   if (!data) throw Error('没有找到这条派发记录。')
-  console.log(JSON.stringify(action==='brief'?summary(data as Brief,subject!==undefined,offset):data))
+  console.log(JSON.stringify(action==='brief' && !params.delta?summary(data as Brief,subject!==undefined,offset):data))
 } catch (error) {
   console.error(error instanceof Error ? error.message : '无法联系工作台。')
   if (['start','follow','revise','review','publish','plan','develop','verify'].includes(action)) console.error('核对请求时请复用 THREADS_REQUEST_ID='+requestId)

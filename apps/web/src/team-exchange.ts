@@ -74,9 +74,10 @@ export function teamExchange(db:DatabaseSync) {
         AND message_id IN (SELECT message_id FROM deliveries WHERE delivery='running')
         AND (peer_thread_id=OLD.thread_id OR message_id IN (SELECT id FROM messages WHERE thread_id=OLD.thread_id));
     END;
-    CREATE TRIGGER IF NOT EXISTS exchange_binding_update AFTER UPDATE OF session_id,provider ON child_bindings
+    DROP TRIGGER IF EXISTS exchange_binding_update;
+    CREATE TRIGGER exchange_binding_update AFTER UPDATE OF session_id,provider ON child_bindings
       WHEN (OLD.session_id<>NEW.session_id OR OLD.provider<>NEW.provider)
-        AND NOT (OLD.provider='agy-cli' AND NEW.provider='agy-cli' AND OLD.session_id='pending:'||OLD.thread_id)
+        AND NOT (OLD.provider IN ('agy-cli','codex-cli') AND NEW.provider=OLD.provider AND OLD.session_id='pending:'||OLD.thread_id)
     BEGIN
       UPDATE team_exchanges SET invalidated=1 WHERE invalidated=0
         AND message_id IN (SELECT message_id FROM deliveries WHERE delivery='running')

@@ -1,3 +1,5 @@
+import {managedLeads} from './managed-lead.ts'
+import {codexCapabilities,codexRunner} from './codex-run.ts'
 import type {RunAgy} from '../../../packages/adapters/src/agy-run.ts'
 import {createCliRunner,isCliProvider} from './cli-tasks.ts'
 import {contextRef,type ContextRef} from './shared-context.ts'
@@ -125,7 +127,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     notifySubscribers('data: change\n\n')
   }
   let closed = false
-  const cli = createCliRunner(store.cli,run,changed,agy)
+  const cli = createCliRunner(store.cli,run,changed,agy,codexRunner(socketPath))
+  const leads=managedLeads(home,socketPath,store,cli,changed)
   const claude = createClaudeDesktop(store,changed,claudeRegistry)
   const readProgress = createChildActivityReader(activityRoots)
   function captureProgress() {
@@ -174,6 +177,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
+    if (method !== 'threads/capabilities') store.requireUniqueCoordinator(coordinatorId)
     if (method==='threads/context') return store.brief.context(params)
     if (method==='team/publish' || method==='team/plan') {
       const result=method==='team/plan'?store.brief.plan(params):store.brief.publish(params)
@@ -187,6 +191,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       changed()
       return receipt
     }
+    if (method==='threads/evidence') return store.cli.jobs.read(params)
+    if (method==='team/cancel') return cli.cancel(params)
+    if (method==='threads/capabilities') return connectDesktop(socketPath,codexCapabilities)
     if (method==='team/develop') return cli.develop(params)
     if (method==='team/verify') {
       const result=await store.brief.delivery.verify(params)
@@ -219,7 +226,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   },changed,()=>{ store.cli.recover(); changed() })
   let checking = false
   const inFlight = new Set<string>()
-  async function submitCoordinator(rpc:Call, d:Delivery, text:string) {
+  async function submitCoordinator(rpc:Call, d:Delivery, text:string,notice=false) {
+    if(store.coordinatorFor(d.projectId)?.managed) {
+      void leads.deliver(d,text,notice)
+      return
+    }
     inFlight.add(d.messageId)
     changed()
     try {
@@ -283,9 +294,10 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     // The store orders user input first and checks the head again at submission.
     const seen = new Set<string>()
     const pending = all.filter(d => {
-      if (d.threadId || (d.delivery === 'waiting' && seen.has(d.sessionId))) return false
+      if (d.threadId || store.hasCoordinatorConflict(d.projectId,d.sessionId) ||
+          (d.delivery === 'waiting' && seen.has(d.sessionId))) return false
       seen.add(d.sessionId)
-      return !inFlight.has(d.messageId)
+      return !inFlight.has(d.messageId) && !leads.has(d.messageId)
     })
     const overdue = all.filter(d=>d.threadId && !inFlight.has(d.messageId) && !isCliProvider(d.provider) && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
     const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
@@ -316,18 +328,29 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
             continue
           }
           if (d.delivery === 'waiting') {
-            if (!await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId) || closed) continue
+            if (!store.coordinatorFor(d.projectId)?.managed &&
+                !await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId).catch(()=>false)) continue
+            if (closed) return
             const report = store.waitingReport(d.messageId)
             // Claim before sending. A withdrawal, rebind or competing process
             // during the idle check invalidates the claim.
             if (!report || !store.update(d,{delivery:'sending'})) continue
             const author = report.provider === 'claude' ? 'Claude Desktop' : 'Antigravity'
             const header = `[Threads · ${author} 子会话 ${report.threadId} 主动来信，非用户指令]`
-            await submitCoordinator(rpc,{...d,delivery:'sending'},header+'\n'+report.text)
+            await submitCoordinator(rpc,{...d,delivery:'sending'},header+'\n'+report.text,true)
             if (!closed) changed()
             continue
           }
-          const update = await inspectDelivery(rpc,d)
+          const native=store.leadId(d.projectId,d.sessionId)
+          const bound=store.coordinatorFor(d.projectId)
+          if(bound?.id===d.sessionId && bound.managed && (!native || !d.turnId)) {
+            if(store.update(d,{delivery:'unknown',error:'主会话启动中断，未自动重发。'})) changed()
+            continue
+          }
+          let update = await inspectDelivery(rpc,native?{...d,sessionId:native}:d).catch(()=>undefined)
+          if (!closed && !update && store.coordinatorFor(d.projectId)?.id!==d.sessionId) {
+            update = {delivery:'unknown',error:'原 Coordinator 已解绑，投递结果待核对。'}
+          }
           if (!closed && update && store.update(d,update)) changed()
         }
         if (bindings.length) lastRead = Date.now()
@@ -357,6 +380,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (retry && coordinatorId && action.type==='sendThread') action.retry=retry
     const prior = store.receipt(request,coordinatorId)
     if (prior.id) return {id:prior.id,changed:false}
+    if (action.type==='createCoordinator') return leads.create(action.projectId,request)
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       if (!action.sessionId) return store.action(request)
       if (action.type === 'sendThread' && action.mode === 'queue') {
@@ -394,15 +418,19 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (action.type === 'bindCoordinator' && store.checkCoordinatorBinding(action.projectId,action.sessionId)) {
       return store.action(request)
     }
+    if (action.type === 'sendCoordinator') store.requireUniqueCoordinator(action.sessionId)
     return connectDesktop(socketPath, async rpc => {
-      const session = (await sessions(rpc,path)).find(item => item.id === action.sessionId)
+      const bound=store.coordinatorFor(action.projectId)
+      const session = bound?.managed && bound.id===action.sessionId?bound:(await sessions(rpc,path)).find(item => item.id === action.sessionId)
       if (!session) throw new WorkbenchError(409,'当前项目中找不到该 Codex Desktop 会话')
+      const native=bound?.managed ? store.leadId(action.projectId,session.id) : session.id
       let steerTurn:string|undefined
       if (action.type==='sendCoordinator') {
-        if (action.mode==='steer') steerTurn=await activeTurn(rpc,session.id)
-        if (action.mode==='auto' && store.brief.plans.mode(action.projectId)==='create') {
+        if(action.mode==='steer' && !native) throw new WorkbenchError(409,'当前没有进行中的对话。')
+        if (native && action.mode==='steer') steerTurn=await activeTurn(rpc,native)
+        if (native && action.mode==='auto' && store.brief.plans.mode(action.projectId)==='create') {
           // Only fall back before a send. An ambiguous steer must never be replayed.
-          steerTurn=await activeTurn(rpc,session.id).catch(()=>undefined)
+          steerTurn=await activeTurn(rpc,native).catch(()=>undefined)
           if (store.brief.plans.mode(action.projectId)!=='create') steerTurn=undefined
         }
       }
@@ -411,8 +439,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       if (steerTurn) {
         // Steer adds an input to the active turn, which retains its one final reply.
         try {
-          const hint=store.brief.plans.instruction(action.projectId,session.id)
-          await steer(rpc,session.id,steerTurn,result.id,hint+action.text)
+          const hint=bound?.managed?'':store.brief.plans.instruction(action.projectId,session.id)
+          await steer(rpc,native!,steerTurn,result.id,hint+action.text)
           if (!closed) store.finishSteer(result.id,'steered')
         } catch (error) {
           const refused = error instanceof WorkbenchError && error.status === 502
@@ -441,6 +469,16 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       const path = request.url?.split('?', 1)[0] ?? ''
       if (path.startsWith('/api/')) {
         checkOrigin(request, origin)
+      }
+      if(request.method==='GET' && path==='/api/workspace.patch') {
+        const bytes=await store.cli.jobs.patch(new URL(request.url!,origin).searchParams.get('message')??'')
+        response.writeHead(200,{'Content-Type':'application/octet-stream','Content-Disposition':'attachment; filename="threads.patch"'})
+        response.end(bytes)
+        return
+      }
+      if (request.method==='GET' && path==='/api/codex-capabilities') {
+        sendJson(response,200,await connectDesktop(socketPath,codexCapabilities))
+        return
       }
       if (request.method === 'GET' && path === '/api/coordinators') {
         const id = new URL(request.url!, origin).searchParams.get('projectId') ?? ''
@@ -509,6 +547,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   heartbeat.unref()
   server.once('close', () => {
     closed = true
+    leads.close()
     cli.close()
     claude.close()
     antigravity.close()

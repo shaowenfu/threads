@@ -1,8 +1,10 @@
 import {createHash} from 'node:crypto'
+import {fileURLToPath} from 'node:url'
 import type {DatabaseSync} from 'node:sqlite'
 import {readId,readText,WorkbenchError} from './workbench-store.ts'
 
 type Params=Record<string,unknown>
+const teamPath=fileURLToPath(new URL('../../client/src/team.ts',import.meta.url))
 type Scope={projectId:string;coordinator:string}
 export type Mode='work'|'create'
 type Step={id:string; title:string; owner:string; status:string; critical:boolean; dependsOn:string[]; evidence?:string}
@@ -114,8 +116,8 @@ export function planning(db:DatabaseSync) {
       const policy=current==='work'
         ? '工作模式。复杂任务先用 team.ts plan 保存目标和依赖，按步骤推进。关键步骤亲自处理，核验证据后更新计划。'
         : '创造模式。先回应新想法，已获授权的独立工作用 team.ts start 或 follow 并行派发，取得编号即可继续交流。'
-      return '[Threads · '+policy+' 涉及项目任务时先读 node apps/client/src/team.ts brief'+
-        (plan?'，当前计划 v'+plan.version:'')+'。不改变授权范围。]\n'
+      return '[Threads · '+policy+' 涉及项目任务时先读 node '+JSON.stringify(teamPath)+' brief'+
+        (plan?'，当前计划 v'+plan.version:'')+'。开发派单用 start 标题 --workspace，选择 --codex、--agy 或默认 Claude Code，任务由标准输入提供。仅评审文字时省略 --workspace。不改变授权范围。]\n'
     },
   }
 }

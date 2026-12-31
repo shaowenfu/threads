@@ -32,7 +32,7 @@ function fixture(t) {
       return nativeId
     }})
   })
-  let runner=createCliRunner(store.cli,run,()=>{},run)
+  let runner=createCliRunner(store.cli,run,()=>{},run,run)
   t.after(()=>{
     runner.close()
     store.close()
@@ -62,10 +62,28 @@ function fixture(t) {
     store.close()
     store=openWorkbench(home)
     store.cli.recover()
-    runner=createCliRunner(store.cli,run,()=>{},run)
+    runner=createCliRunner(store.cli,run,()=>{},run,run)
   }
   return {coordinatorId,request,result,state,bind,action,jobs,start,members,follow,publish,revise,brief,restart,home}
 }
+
+test('confirming a new Codex identity preserves its authorized question through to the reply',async t=>{
+  const {jobs,start,result}=fixture(t)
+  const peer=start()
+  jobs[0].answer('Ready')
+  await tick()
+  const receipt=start('codex-cli',{model:'default',askPeer:peer.threadId})
+  const id=jobs[1].answer('{"question":"Is zero allowed?"}')
+  await tick()
+  assert.equal(jobs[2].task.threadId,peer.threadId)
+  jobs[2].answer('Yes')
+  await tick()
+  assert.equal(jobs[3].task.sessionId,id)
+  assert.equal(jobs[3].task.resume,true)
+  jobs[3].answer('Verified')
+  await tick()
+  assert.equal(result(receipt).delivery,'answered')
+})
 
 test('managed CLI members exchange a question when the peer is idle and the original dispatch finishes',async t=>{
   const {members,jobs,follow,request,result,state,brief,publish,home}=fixture(t)

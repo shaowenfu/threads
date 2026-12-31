@@ -15,7 +15,7 @@ npm start
 
 打开 [localhost:4317](http://localhost:4317) 或 [127.0.0.1:4317](http://127.0.0.1:4317)。网页、数据接口和实时更新由同一个进程提供，只监听本机 IPv4 回环地址。使用时保持进程运行，也可以用当前用户的服务管理器常驻运行。用 `PORT` 可以更换端口。
 
-在中栏把任务交给 Coordinator，在右栏查看它安排的子会话。网页不再提供手动新建和按行拆分入口。按 **Ctrl+K** 搜索本地记录。环境标签用于归类项目。
+在左栏选择「新建项目」。已有项目填写本机目录的绝对路径，留空则由工作台创建私有空目录。在中栏点击「创建 Codex Coordinator」，再发送目标和验收条件。创建时检查 Desktop App Server 是否运行，并保存项目绑定。首次发信才启动原生 Codex 会话。派发的成员会出现在右栏。按 **Ctrl+K** 搜索本地记录。环境标签用于归类项目。
 
 拖动两侧分隔线调整栏宽。双击分隔线或选中后按 Home 恢复默认。浏览器会记住比例，窗口缩小时自动调整，窄屏改用侧滑面板。
 
@@ -27,7 +27,7 @@ npm start
 
 在 WSL 中，点击中间输入框下方的模式按钮，选择同一项目目录中的已有对话。保持原会话打开。按 Enter 会把消息交给该会话，使用它的模型和额度。切回「本地记录」即可只在网页中保存。用 **@** 指定的记录只保存在本地。
 
-Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App Server](https://developers.openai.com/codex/app-server/) 本机接口。需要支持 [Codex 消息队列](https://developers.openai.com/codex/cli/reference/#codex-queue)和消息编号。Threads 不启动第二个 Codex 进程，也不会在另一进程中恢复同一会话。消息还在排队时可以撤回。若一直排队，请在 Desktop 中打开原会话，未加载的会话不保证自动唤醒。
+在 WSL 中，以运行工作台的同一用户保持 Desktop [App Server](https://developers.openai.com/codex/app-server/) 运行。Threads 连接 `CODEX_HOME`（默认 `~/.codex`）下的本机 Unix 接口。工作台创建的 Coordinator 和 Codex 成员也使用这个服务。连接已有的 Desktop 会话需要支持 [Codex 消息队列](https://developers.openai.com/codex/cli/reference/#codex-queue)和消息编号。消息还在排队时可以撤回。若一直排队，请在 Desktop 中打开原会话。
 
 中栏也会显示你在 Desktop 发送的消息和 Codex 的最终回复。首次同步所选会话最近 10 轮，页面打开时每 3 秒检查一次更新，中断后最多补齐最近 100 轮。需要 Desktop 支持读取对话摘要。相同内容发两次会保留两条，从网页发送的消息只显示一次。
 
@@ -41,7 +41,7 @@ Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App 
 
 ### 由 Coordinator 向 Claude Code CLI 派发评审
 
-在工作台服务所在环境安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。以下命令由已绑定的 Coordinator 在项目中运行。本机通信信任同一操作系统用户的进程。支持文字评审和限定文件的代码交付，禁用工具，每轮最长五分钟。真实派单会使用所选服务商的额度。超过 10 万个 UTF-16 单元的回复会标明为节选，原文保留在 Claude Code 原会话。
+以下命令由已绑定的 Coordinator 运行，会话需提供 `CODEX_THREAD_ID`。在 Threads 仓库执行命令，或使用客户端的绝对路径。若自定义了 `THREADS_HOME`，客户端和工作台须用同一目录。本机通信信任同一操作系统用户的进程。在工作台服务所在环境安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。`start` 默认选择 Claude。文字评审和限定文件的代码交付禁用工具，每轮最长五分钟。真实派单会使用所选服务商的额度。超过 10 万个 UTF-16 单元的回复会标明为节选，原文保留在 Claude Code 原会话。
 
 使用已有的第三方网关时，在工作台服务中将 `THREADS_CLAUDE_SETTINGS` 设为可信 Claude 设置文件的绝对路径，确保服务能访问该 JSON 文件，然后重启服务。Threads 通过 `--settings` 和 `--restricted` 把路径交给 Claude Code。网关可能将界面上的模型别名映射到其他模型。请勿把密钥写进任务或仓库。
 
@@ -69,13 +69,34 @@ printf '%s' 'What is the first constraint?' | node apps/client/src/team.ts follo
 
 `--agy` 后可选模型和推理等级，省略或使用 `default` 时沿用 CLI 默认值。右栏可改下一轮设置。首次执行时等待 CLI 报告原生会话编号，追问只按完整编号续接。归档、恢复和中断核对沿用上方命令。归档只关闭 Threads 中的记录。未确认编号时不能续聊，结果不明时须先核对，不自动重发。
 
-文字评审和限定文件的代码交付通过标准输入派发。请使用可信的本机环境，现有本机扩展和钩子仍由各自的客户端管理。Codex Desktop 目前担任 Coordinator，尚不支持由工作台新建 Codex CLI 子会话。
+文字评审和限定文件的代码交付通过标准输入派发。请使用可信的本机环境，现有本机扩展和钩子仍由各自的客户端管理。
+
+### 派发 Codex 成员或使用任务工作副本
+
+新建 Coordinator 后，在中栏直接说明目标。例如，请它实现一个小模块并用 `node --test` 验证边界。Coordinator 可以要求在独立环境重跑 Node 或 npm 测试、核对成员最近的交付，并让原成员继续工作。回报直接显示到中栏，不会为显示回报再启动一轮模型。检查未通过时，最多自动退回原成员一次。与源目录冲突时停止打包，保留两边改动。
+
+新建 Coordinator 需要本机 Codex App Server 支持动态工具和按名称指定权限。Claude Code 的隔离命令执行还需要 `socat`。收到回信并不代表补丁通过验收。
+
+`start TITLE --codex` 通过运行中的 Desktop App Server 选择 Codex 成员。`--agy` 选择 Antigravity CLI，两者都省略时使用 Claude Code CLI。`start` 创建成员的原生会话并立即返回回执。用成员编号执行 `follow` 可继续原会话。用 `capabilities` 查看 App Server 提供的 Codex 模型、推理等级和可用的额度信息。
+
+在 `start` 加 `--workspace`，允许成员修改私有工作副本。副本以已提交的 Git `HEAD` 为基线，空目录和刚初始化的空 Git 仓库也可作为起点。项目已有文件但还没有提交时，先初始化 Git 并提交。副本排除未提交的文件、隐藏配置和已知凭据路径。基线不能含符号链接或 Git 子模块。请在原项目安装所需依赖，工作台会复制支持的本地依赖。每位成员有独立副本，追问沿用原副本。工作副本成员使用直接派单。`develop` 批次和 `--ask` 成员问答使用文字成员。
+
+```sh
+printf '%s' '实现导出并覆盖空行。' | node apps/client/src/team.ts start '导出' --codex --workspace --acceptance /absolute/path/accept-export.mjs --test npm
+node apps/client/src/team.ts capabilities
+node apps/client/src/team.ts evidence MESSAGE_ID
+node apps/client/src/team.ts cancel MESSAGE_ID
+```
+
+`--acceptance` 固定一份由 Coordinator 提供的 JavaScript 文件，文件须在项目和任务目录之外。它可以相对导入项目模块。`--test node` 使用 Node 测试运行器，`--test npm` 使用复制的依赖运行 `npm test`。两项都需要 `--workspace`。同一份独立断言须在基线失败，候选须通过验收脚本和指定的项目测试。仅跑项目测试时会保留测试证据。工作副本需要本机执行工具和相应隔离条件。Claude 和 Antigravity 的工作副本另需 Linux 或 WSL2 的 Bubblewrap 和嵌套用户命名空间。独立重放需要 Linux x64 或 arm64、`prlimit`、Bubblewrap 和可用的命名空间。无法隔离重放时，补丁会标为待核对。
+
+`evidence` 查询派单已有的用量、变动路径、验收结果和本机补丁位置。`cancel` 请求中断正在执行的派单，重试前先用 `result` 确认结果。在右栏打开「文件变更」，可查看检查状态和下载补丁。在目标工作目录执行 `git apply --check /path/to/threads.patch` 核对。补丁的应用和合并由你手动完成。
 
 ### 项目简报与验收
 
-点击中栏顶部的**项目简报**，查看当前 Coordinator 的任务和成员来信。数字表示需要关注的任务数。由 Coordinator 向 Claude Code CLI、Antigravity CLI 或已接入的桌面成员派发的新任务，都会记录负责人、要求版本、执行次数和原始回执。历史消息和普通用户对话保留原样。
+点击中栏顶部的**项目简报**，查看当前 Coordinator 的任务和成员来信。数字表示需要关注的任务数。Coordinator 向 Codex、Claude Code CLI、Antigravity CLI 或已接入的桌面成员派发任务时，会记录负责人、要求版本、执行次数和原始回执。历史消息和普通用户对话保留原样。
 
-下面的命令供已绑定的 Coordinator 使用。只读查询不调用模型。`brief` 返回未结任务、各状态数量、最近验收结果和未完成的主动来信。`brief AFTER` 另附指定序号以后的变化。从 0 开始可查历史，若 `more` 为真，下一页使用 `next`。网页简报正文最多预览 600 字，可用 `task` 核对完整要求和验收记录，用 `result` 查询原回信。
+下面的命令供已绑定的 Coordinator 使用。`brief` 返回未结任务、各状态数量、最近验收结果和未完成的主动来信。`brief AFTER` 只返回指定序号后的变化、游标和当前模式。从 0 开始可查历史，若 `more` 为真，下一页使用 `next`。网页简报正文最多预览 600 字，可用 `task` 核对完整要求和验收记录，用 `result` 查询原回信。
 
 ```sh
 node apps/client/src/team.ts brief
@@ -110,7 +131,7 @@ printf '%s' '设计边界用例。' | node apps/client/src/team.ts start '用例
 
 中栏顶部的按钮按项目保存选择。创造模式优先即时交流。Coordinator 可把已经授权的独立工作分别交给成员，取回派发编号后继续交流。工作模式优先推进计划，关键步骤由 Coordinator 亲自负责。工作台在发送到 Desktop 时附加简短的模式说明，网页保留原文。直接在 Desktop 输入时，Coordinator 通过简报获取当前模式。切换不打断当前轮，不新增授权，不会把探索结果自动标记为已验收。
 
-- `team.ts brief AFTER OFFSET` 按页读取开放任务、资料目录和待处理来信，每类 12 条。按 `nextOffset` 翻页。事件的 `next` 是独立游标。任务预览最多 160 个字符。复核时按编号读取原文。
+- `team.ts brief 0 OFFSET` 按页读取完整简报，其中未结任务、资料目录和待处理来信每类 12 条。按 `nextOffset` 翻页。`brief AFTER` 的事件游标独立使用 `next`。任务预览最多 160 个字符。复核时按编号读取原文。
 - `node apps/client/src/team.ts plan 0` 从标准输入读取下例。以后用当前计划版本代替 0，提交完整新计划。简报的 `plan.ready` 列出可以开始的步骤。每步明确负责人、依赖和是否关键。状态为 `pending`、`running`、`blocked`、`review`、`done`。受阻或完成必须提供 `evidence`。计划是 Coordinator 的进度记录，任务仍须单独验收。重启后先查简报，核实中断任务，避免重复派发。
 - 在 CLI 的 `start` 或 `follow` 末尾加 `--ask THREAD_ID` 授权一次定向问答。只选择同一项目下已确认身份的另一位托管成员。提问方返回单一 JSON 对象 `{"question":"…"}` 后，平台等对方空闲，送出问题和已指定的共享资料，再将答复交回原会话继续原任务。任务版本或身份有变即停止转发。问答可在右栏回看，不能再触发新问答。仅对已允许双方看到的内容使用这项功能。每次模型调用可能计费。
 
@@ -138,7 +159,7 @@ printf '%s' '设计边界用例。' | node apps/client/src/team.ts start '用例
 
 ### 查看子会话执行过程
 
-右栏在执行时自动展开计时、公开的进度说明和工具操作摘要。收到回复后自动收起，点击用时可回看。工作台在有任务执行时每秒检查已绑定会话的本机记录。Claude 按项目钩子提供的提问编号匹配，Antigravity 按从 Threads 发出的消息编号匹配。没有匹配记录时只能显示计时。每轮最多保存最近 100 条摘要，解除绑定时清除。不保存内部推理、工具参数、命令原文或工具输出。
+右栏在执行时自动展开计时、公开的进度说明和工具操作摘要。收到回复后自动收起，点击用时可回看。托管成员提供模型和 token 用量时会显示相关数据，工作副本交付也会显示检查状态和补丁。对于绑定的桌面会话，执行时每秒检查本机记录。Claude 按项目钩子提供的提问编号匹配，Antigravity 按从 Threads 发出的消息编号匹配。每轮最多保存最近 100 条摘要，解除绑定时清除。不保存内部推理、工具参数、命令原文或工具输出。
 
 ### 接入已有的 Antigravity 会话
 
