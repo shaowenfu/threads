@@ -47,6 +47,17 @@
         <button class="icon" data-action="history" title="项目动态" aria-label="项目动态"><svg><use href="/icons.svg#history"/></svg></button>
         <button class="icon" data-action="right" title="子会话面板" aria-label="子会话面板"><svg><use href="/icons.svg#right"/></svg></button>
       </header>
+      <div class="project-mode-bar" data-mode="create">
+        <div class="project-mode-inner">
+          <div class="project-mode-switch" role="group" aria-label="项目模式" aria-describedby="project-mode-hint">
+            <button type="button" data-action="project-mode" data-id="create" aria-pressed="true" disabled
+              title="高频沟通，用户定方向，成员并行探索"><svg aria-hidden="true"><use href="/icons.svg#fork"/></svg>创造</button>
+            <button type="button" data-action="project-mode" data-id="work" aria-pressed="false" disabled
+              title="按计划推进，Coordinator 主导关键步骤及验收"><svg aria-hidden="true"><use href="/icons.svg#board"/></svg>工作</button>
+          </div>
+          <p id="project-mode-hint" aria-live="polite">高频沟通，用户定方向，成员并行探索</p>
+        </div>
+      </div>
       <div id="center" class="empty">
         <div class="welcome">
           <img src="/art.svg" alt="" width="416" height="158">

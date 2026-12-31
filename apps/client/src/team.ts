@@ -4,7 +4,9 @@ import {callBridgeRpc,defaultBridgeSocketPath} from '../../../packages/adapters/
 import {readStdinText} from './child.ts'
 
 type Brief = {
-  tasks:{status:string}[]
+  mode:'create'|'work'
+  plan?:unknown
+  tasks:{status:string;requirement:string;summary:string;evidence?:string}[]
   contexts?:{name:string;version:number}[]
   inbox:{delivery:string}[]
   changes:{kind:string}[]
@@ -15,14 +17,24 @@ type Brief = {
 
 // Keep the Coordinator's context focused on open work. Older items are still
 // accessible on the board and by task ID. Fetch event history only on request.
-function summary(brief:Brief,incremental:boolean) {
+function summary(brief:Brief,incremental:boolean,offset:number) {
   const {tasks,inbox,changes,seq,next,more}=brief
   const counts:Record<string,number>={}
   for (const task of tasks) counts[task.status]=(counts[task.status] ?? 0)+1
   const open=tasks.filter(task=>task.status!=='accepted')
   const pending=inbox.filter(item=>item.delivery!=='answered')
-  return {seq,counts,contexts:brief.contexts?.map(({name,version})=>({name,version})),tasks:open,recentlyAccepted:tasks.filter(task=>task.status==='accepted').slice(0,3),
-    inbox:pending,answeredNotices:inbox.length-pending.length,
+  const size=12
+  const preview=(s?:string)=>s && s.length>160?s.slice(0,160).toWellFormed()+'…':s
+  const compact=({requirement,summary,evidence,...task}:Brief['tasks'][number])=>({
+    ...task,requirement:preview(requirement),summary:preview(summary),evidence:preview(evidence)})
+  const contexts=brief.contexts??[]
+  const nextOffset=offset+size
+  return {seq,mode:brief.mode,plan:brief.plan,counts,
+    contexts:contexts.slice(offset,nextOffset).map(({name,version})=>({name,version})),
+    tasks:open.slice(offset,nextOffset).map(compact),
+    recentlyAccepted:tasks.filter(task=>task.status==='accepted').slice(0,3).map(compact),
+    inbox:pending.slice(offset,nextOffset),answeredNotices:inbox.length-pending.length,
+    ...(Math.max(open.length,pending.length,contexts.length)>nextOffset?{nextOffset}:{}),
     ...(incremental?{changes,next,more}:{})}
 }
 
@@ -33,13 +45,18 @@ const coordinatorId = process.env.CODEX_THREAD_ID
 const requestId = process.env.THREADS_REQUEST_ID || randomUUID()
 try {
   if (!coordinatorId) throw Error('请通过已绑定的 Coordinator 操作。')
-  if (!['start','follow','result','archive','restore','resolve','list','brief','task','context','publish','revise','review'].includes(action) ||
+  if (!['start','follow','result','archive','restore','resolve','list','brief','task','context','publish','revise','review','plan'].includes(action) ||
       !['list','brief'].includes(action) && !subject) {
-    throw Error('team.ts start TITLE [--agy] [MODEL] [EFFORT] [--context NAME VERSION] | follow THREAD [TASK VERSION] [--context NAME VERSION] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | result MESSAGE | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
+    throw Error('team.ts start TITLE [--agy] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | result MESSAGE | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
   }
   const method = ['result','list','brief','task','context'].includes(action) ? 'threads/'+action : 'team/'+action
   const params:Record<string,unknown> = {coordinatorId,requestId}
   if (action==='start'||action==='follow') {
+    const ask=args.indexOf('--ask')
+    if (ask>=0) {
+      if (!args[ask+1] || args[ask+1].startsWith('--')) throw Error('请在 --ask 后指定另一位成员。')
+      params.askPeer=args.splice(ask,2)[1]
+    }
     const flag=args.indexOf('--context')
     if (flag>=0) {
       if (flag+3!==args.length) throw Error('请在命令末尾指定 --context 资料名 版本。')
@@ -48,7 +65,15 @@ try {
     }
   }
   if (action==='resolve') Object.assign(params,{messageId:process.argv[4],reason:process.argv[5] || 'interrupted'})
-  if (action==='brief') params.after=Number(subject ?? 0)
+  const offset=Number(args[0]??0)
+  if (action==='brief') {
+    if (!Number.isSafeInteger(offset)||offset<0||args.length>1) throw Error('请核对简报偏移量。')
+    params.after=Number(subject ?? 0)
+  }
+  else if (action==='plan') {
+    params.version=Number(subject)
+    params.plan=JSON.parse(await readStdinText())
+  }
   else if (action==='context'||action==='publish') {
     if (args.length>1 || action==='publish' && !args[0]) throw Error('请核对资料名与版本。')
     params.name=subject
@@ -73,9 +98,9 @@ try {
   if (['start','follow','revise','review','publish'].includes(action)) params.text = await readStdinText()
   const data = await callBridgeRpc(process.env.THREADS_BRIDGE_SOCKET || defaultBridgeSocketPath(),method,params)
   if (!data) throw Error('没有找到这条派发记录。')
-  console.log(JSON.stringify(action==='brief'?summary(data as Brief,subject!==undefined):data))
+  console.log(JSON.stringify(action==='brief'?summary(data as Brief,subject!==undefined,offset):data))
 } catch (error) {
   console.error(error instanceof Error ? error.message : '无法联系工作台。')
-  if (['start','follow','revise','review','publish'].includes(action)) console.error('核对请求时请复用 THREADS_REQUEST_ID='+requestId)
+  if (['start','follow','revise','review','publish','plan'].includes(action)) console.error('核对请求时请复用 THREADS_REQUEST_ID='+requestId)
   process.exitCode=1
 }

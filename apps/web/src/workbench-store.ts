@@ -39,8 +39,9 @@ type ProjectDetails = Omit<Project, 'id'>
 type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
 type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
   | {type: 'createProject'; project: ProjectDetails}
+  | {type:'setMode';projectId:string;mode:'create'|'work'}
   | {type: 'bindCoordinator'; projectId:string; sessionId:string|null}
-  | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'; reporter?:Reporter}
+  | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'|'auto'; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
   | {type:'bindThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
   | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; pictures?:string[];retry?:Retry;context?:ContextRef}
@@ -117,7 +118,11 @@ function readAction(input: Record<string, unknown>): Action {
     throw new WorkbenchError(400,'子会话每次最多粘贴 4 张 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。')
   }
   const mode = input.mode
-  if (mode !== undefined && mode !== 'queue' && !(mode === 'steer' && type === 'sendCoordinator')) {
+  if (type==='setMode') {
+    if (mode!=='work' && mode!=='create') throw new WorkbenchError(400,'请选择创造模式或工作模式。')
+    return {type,projectId:readId(input.projectId,'项目编号'),mode}
+  }
+  if (mode !== undefined && mode !== 'queue' && !((mode === 'steer'||mode==='auto') && type === 'sendCoordinator')) {
     throw new WorkbenchError(400,'此会话不支持这种发送方式。')
   }
   if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
@@ -471,7 +476,7 @@ export function openWorkbench(home: string) {
     return row.path as string
   }
 
-  function applyAction(action: Action, checked?:Check) {
+  function applyAction(action: Action, requestId:string, checked?:Check) {
     if (action.type === 'createProject') {
       const {name, path, environment} = action.project
       checkProjectDirectory(path)
@@ -481,6 +486,7 @@ export function openWorkbench(home: string) {
     }
     const projectId = action.projectId
     const pathNow = location(projectId)
+    if (action.type==='setMode') return {id:projectId,changed:brief.plans.set(projectId,action.mode,requestId)}
     if ('threadId' in action && action.threadId && db.prepare('SELECT 1 FROM cli_members WHERE thread_id=?').get(action.threadId)) {
       const thread = requireThread(projectId,action.threadId)
       if (action.type!=='cliSettings' || thread.status!=='open') throw new WorkbenchError(403,'CLI 子会话由 Coordinator 管理。')
@@ -512,7 +518,7 @@ export function openWorkbench(home: string) {
         throw new WorkbenchError(409,'子会话的绑定已改变。')
       }
       const existing = reporter ? [] : pending.all().filter(row => row.sessionId === sessionId && row.delivery !== 'waiting')
-      if (existing.length && !checked.steerTurn && action.mode !== 'queue') {
+      if (existing.length && !checked.steerTurn && action.mode !== 'queue' && action.mode!=='auto') {
         throw new WorkbenchError(409,'已有消息在等待 Coordinator 处理。')
       }
       const delivery = reporter ? 'waiting' : checked.steerTurn ? 'steering' : existing.length ? 'scheduled' : 'sending'
@@ -813,7 +819,7 @@ export function openWorkbench(home: string) {
       return withPictures(home,write => transaction(() => {
         const {fingerprint,id} = receipt(request,checked?.coordinatorId)
         if (id) return {id, changed:false}
-        const result = applyAction(action,checked)
+        const result = applyAction(action,requestId,checked)
         if ('pictures' in action && action.pictures) {
           for (const name of write(action.pictures)) db.prepare('INSERT INTO pasted_images VALUES (?,?)').run(result.id,name)
         }
@@ -834,7 +840,7 @@ export function openWorkbench(home: string) {
         const projects = (db.prepare('SELECT id, name, path, environment FROM projects ORDER BY rowid').all() as Project[])
           .map(project => {
             const coordinator=(findCoordinator.get(project.id) as Coordinator|undefined) ?? null
-            return {...project,coordinator,brief:coordinator?brief.snapshot(project.id,coordinator.id):undefined,
+            return {...project,mode:brief.plans.mode(project.id),coordinator,brief:coordinator?brief.snapshot(project.id,coordinator.id):undefined,
               threads: [] as Thread[],messages: [] as Message[]}
           })
         const byId = new Map(projects.map(project => [project.id, project]))

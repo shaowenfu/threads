@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
+import {installPlanning,planning} from './work-plan.ts'
 import {installContext,sharedContext,type ContextRef} from './shared-context.ts'
 import {readId,readText,WorkbenchError} from './workbench-store.ts'
 
@@ -64,6 +65,7 @@ export function installBrief(db:DatabaseSync) {
 
   `)
   installContext(db)
+  installPlanning(db)
   // Reinstall once when upgrading an existing pre-context workbench.
   db.exec(`
     DROP TRIGGER IF EXISTS record_project_delivery;
@@ -117,6 +119,7 @@ const preview=(column:string)=>`CASE WHEN length(${column})>600 THEN substr(${co
 
 export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BEGIN')=>T) {
   const contexts=sharedContext(db)
+  const plans=planning(db)
   const projects = db.prepare('SELECT project_id AS id FROM coordinators WHERE session_id=?')
   function scope(value:unknown) {
     const coordinator=readId(value,'Coordinator')
@@ -145,12 +148,14 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
     FROM project_events WHERE project_id=? AND coordinator_id=? AND seq>? ORDER BY seq LIMIT 101`)
   function snapshot(projectId:string,coordinator:string) {
     const docs=contexts.list(projectId,coordinator)
+    const plan=plans.read(projectId,coordinator)
     return {seq:Number(latest.get(projectId,coordinator)!.seq),tasks:list.all(projectId,coordinator).map(withContext),
-      ...(docs.length?{contexts:docs}:{}),
+      ...(plan?{plan}:{}),...(docs.length?{contexts:docs}:{}),
       inbox:inbox.all(projectId,coordinator)}
   }
   return {
-    snapshot,
+    snapshot,plans,
+    plan(p:Params) { return transaction(()=>plans.save(scope(p.coordinatorId),p)) },
     publish(p:Params) { return transaction(()=>contexts.publish(scope(p.coordinatorId),p)) },
     context(p:Params) { return transaction(()=>contexts.read(scope(p.coordinatorId),p),'BEGIN') },
     details(p:Params) {
@@ -186,7 +191,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
         if (after>brief.seq) throw new WorkbenchError(409,'变化编号超出当前项目范围，请重新读取。')
         const rows=changes.all(projectId,coordinator,after)
         const more=rows.length>100
-        return {...brief,changes:rows.slice(0,100),more,next:more?rows[99].seq:brief.seq}
+        return {...brief,mode:plans.mode(projectId),changes:rows.slice(0,100),more,next:more?rows[99].seq:brief.seq}
       },'BEGIN')
     },
     // Called inside the same write transaction as creation of the delivery.

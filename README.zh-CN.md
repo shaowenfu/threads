@@ -19,7 +19,7 @@ npm start
 
 拖动两侧分隔线调整栏宽。双击分隔线或选中后按 Home 恢复默认。浏览器会记住比例，窗口缩小时自动调整，窄屏改用侧滑面板。
 
-已绑定的会话默认按 **Enter** 排队发送，**Shift+Enter** 换行。排队中的消息可点「撤回」。在 Codex 中栏点「插话」或按 **Ctrl+Enter**（Mac 用 ⌘+Enter）可补充到当前轮，需要 Desktop 支持 [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn)。插话被拒绝时保留草稿。Claude 和 Antigravity 等待会话空闲后发送。
+中栏默认使用创造模式。**Enter** 在 Codex 正忙时追加到当前轮，空闲时排队。点「排队」可单独发起下一轮。工作模式和已绑定的右栏会话按 **Enter** 排队。**Shift+Enter** 换行。排队中的消息可点「撤回」。在 Codex 中栏点「插话」或按 **Ctrl+Enter**（Mac 用 ⌘+Enter）可补充到当前轮，需要 Desktop 支持 [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn)。插话被拒绝时保留草稿。Claude 和 Antigravity 等待会话空闲后发送。
 
 右栏支持粘贴图片，可单独发送或配文字。每条最多 4 张 PNG、JPEG、WebP 或 GIF，合计不超过 5 MiB。刷新会清除未发送的图片。提交后图片保存在本机工作台目录中。已接入的子会话收到本机文件路径，需要有读取权限才能看图。
 
@@ -75,7 +75,7 @@ printf '%s' 'What is the first constraint?' | node apps/client/src/team.ts follo
 
 点击中栏顶部的**项目简报**，查看当前 Coordinator 的任务和成员来信。数字表示需要关注的任务数。由 Coordinator 向 Claude Code CLI、Antigravity CLI 或已接入的桌面成员派发的新任务，都会记录负责人、要求版本、执行次数和原始回执。历史消息和普通用户对话保留原样。
 
-下面的命令供已绑定的 Coordinator 使用。只读查询不调用模型。`brief` 返回未结任务、各状态数量、最近验收结果和未完成的主动来信。`brief AFTER` 另附指定序号以后的变化。从 0 开始可查历史，若 `more` 为真，下一页使用 `next`。简报正文最多预览 600 字，可用 `task` 核对完整要求和验收记录，用 `result` 查询原回信。
+下面的命令供已绑定的 Coordinator 使用。只读查询不调用模型。`brief` 返回未结任务、各状态数量、最近验收结果和未完成的主动来信。`brief AFTER` 另附指定序号以后的变化。从 0 开始可查历史，若 `more` 为真，下一页使用 `next`。网页简报正文最多预览 600 字，可用 `task` 核对完整要求和验收记录，用 `result` 查询原回信。
 
 ```sh
 node apps/client/src/team.ts brief
@@ -105,6 +105,18 @@ printf '%s' '设计边界用例。' | node apps/client/src/team.ts start '用例
 - `--context 名称 版本` 放在 `start` 或 `follow` 末尾，明确给本次派发附上一份资料。工作台仅发送指定版本的正文，不自动附加其他会话或未选资料。复用原生会话时，该会话仍保有自己的历史。资料不能扩大权限。请勿发布凭据或私人记录。
 - 资料最多 12000 个 UTF-16 单元。任务和资料编码后合计最多 32000 个单元，超出则派发失败，需先精简。引用路径只作为文字，不能代替需要提供给只读成员的内容。
 - 资料更新只影响引用旧版的任务。旧回信和验收依据保留，禁止按旧版验收。工作台不会打断、唤醒或重派。用 `follow THREAD_ID TASK_ID TASK_VERSION --context export 2` 指定同一份资料的最新版。任务版本和资料版本各自独立。用 `task TASK_ID` 查看各次引用。
+
+### 创造模式、工作模式与成员问答
+
+中栏顶部的按钮按项目保存选择。创造模式优先即时交流。Coordinator 可把已经授权的独立工作分别交给成员，取回派发编号后继续交流。工作模式优先推进计划，关键步骤由 Coordinator 亲自负责。工作台在发送到 Desktop 时附加简短的模式说明，网页保留原文。直接在 Desktop 输入时，Coordinator 通过简报获取当前模式。切换不打断当前轮，不新增授权，不会把探索结果自动标记为已验收。
+
+- `team.ts brief AFTER OFFSET` 按页读取开放任务、资料目录和待处理来信，每类 12 条。按 `nextOffset` 翻页。事件的 `next` 是独立游标。任务预览最多 160 个字符。复核时按编号读取原文。
+- `node apps/client/src/team.ts plan 0` 从标准输入读取下例。以后用当前计划版本代替 0，提交完整新计划。简报的 `plan.ready` 列出可以开始的步骤。每步明确负责人、依赖和是否关键。状态为 `pending`、`running`、`blocked`、`review`、`done`。受阻或完成必须提供 `evidence`。计划是 Coordinator 的进度记录，任务仍须单独验收。重启后先查简报，核实中断任务，避免重复派发。
+- 在 CLI 的 `start` 或 `follow` 末尾加 `--ask THREAD_ID` 授权一次定向问答。只选择同一项目下已确认身份的另一位托管成员。提问方返回单一 JSON 对象 `{"question":"…"}` 后，平台等对方空闲，送出问题和已指定的共享资料，再将答复交回原会话继续原任务。任务版本或身份有变即停止转发。问答可在右栏回看，不能再触发新问答。仅对已允许双方看到的内容使用这项功能。每次模型调用可能计费。
+
+```json
+{"goal":"核对并发领取","steps":[{"id":"test","title":"独立复现","owner":"Antigravity","critical":false,"status":"pending"},{"id":"check","title":"复核结果","owner":"Coordinator","critical":true,"status":"pending","dependsOn":["test"]}]}
+```
 
 ### 查看子会话执行过程
 

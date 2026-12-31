@@ -55,7 +55,7 @@ test('Desktop binding scopes each queue entry and reply to an existing conversat
       result={data:[session,{...session, id:otherId,cwd:home},{...session,id:randomUUID(),source:'cli'}]}
     } else if (method==='thread/queue/add') {
       assert.equal(params.threadId,sessionId)
-      assert.equal(params.input[0].text,'只发给选中的对话')
+      assert.match(params.input[0].text,/^\[Threads · 创造模式。.*\]\n只发给选中的对话$/u)
       const queuedSubmission = {id:randomUUID(), clientUserMessageId:params.clientUserMessageId}
       queue.push(queuedSubmission)
       submissions++
@@ -412,13 +412,28 @@ test('web sends queue behind a pending delivery and steer only the observed Code
   assert.equal(steers.length,1)
   assert.equal(steers[0].expectedTurnId,'turn')
   assert.equal(steers[0].threadId,sessionId)
-  assert.equal(steers[0].input[0].text,'more')
+  assert.match(steers[0].input[0].text,/创造模式.*\nmore$/)
   reject = true
   await send({mode:'steer'},409)
   active = false
   await send({mode:'steer'},409)
   assert.equal(steers.length,2)
   assert.equal(queue.length,1)
+  reject=false
+  active=true
+  const auto=await send({mode:'auto'})
+  assert.equal(steers[2].clientUserMessageId,auto.id)
+  assert.match(steers[2].input[0].text,/创造模式.*\nmore$/)
+  assert.equal((await project()).messages.at(-1).text,'more')
+  await send({type:'setMode',mode:'work'})
+  await send({mode:'auto'})
+  assert.equal(steers.length,3)
+  assert.equal((await project()).messages.at(-1).delivery,'scheduled')
+  await send({type:'setMode',mode:'create'})
+  active=false
+  await send({mode:'auto'})
+  assert.equal(steers.length,3)
+  assert.equal((await project()).messages.at(-1).delivery,'scheduled')
   await send({type:'cancelCoordinator',messageId:first.id})
   for (let i=0;i<50 && !queue.length;i++) await wait(100)
   assert.equal(queue[0]?.clientUserMessageId,second.id)

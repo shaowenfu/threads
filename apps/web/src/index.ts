@@ -175,8 +175,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
     if (method==='threads/context') return store.brief.context(params)
-    if (method==='team/publish') {
-      const result=store.brief.publish(params)
+    if (method==='team/publish' || method==='team/plan') {
+      const result=method==='team/plan'?store.brief.plan(params):store.brief.publish(params)
       changed()
       return result
     }
@@ -190,6 +190,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (method==='team/follow') {
       const target=store.target(coordinatorId,String(params.threadId ?? ''))
       if (target && !isCliProvider(target.provider)) method='threads/sendToThread'
+    }
+    if (params.askPeer!==undefined && method!=='team/start' && method!=='team/follow') {
+      throw new WorkbenchError(400,'成员问答仅用于托管的 CLI 任务。')
     }
     if (method.startsWith('team/')) return cli.request(method.slice(5),params)
     if (method === 'threads/list') return {threads:store.children(coordinatorId)}
@@ -214,7 +217,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     inFlight.add(d.messageId)
     changed()
     try {
-      const queueId = await submit(rpc,d.sessionId,d.messageId,text)
+      const hint=store.brief.plans.instruction(d.projectId,d.sessionId)
+      const queueId = await submit(rpc,d.sessionId,d.messageId,hint+text)
       if (!closed) store.update(d,{delivery:'queued',queueId})
     } catch (error) {
       if (!closed && error instanceof WorkbenchError && error.status === 502) {
@@ -384,14 +388,22 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     return connectDesktop(socketPath, async rpc => {
       const session = (await sessions(rpc,path)).find(item => item.id === action.sessionId)
       if (!session) throw new WorkbenchError(409,'当前项目中找不到该 Codex Desktop 会话')
-      const steerTurn = action.type === 'sendCoordinator' && action.mode === 'steer'
-        ? await activeTurn(rpc,session.id) : undefined
+      let steerTurn:string|undefined
+      if (action.type==='sendCoordinator') {
+        if (action.mode==='steer') steerTurn=await activeTurn(rpc,session.id)
+        if (action.mode==='auto' && store.brief.plans.mode(action.projectId)==='create') {
+          // Only fall back before a send. An ambiguous steer must never be replayed.
+          steerTurn=await activeTurn(rpc,session.id).catch(()=>undefined)
+          if (store.brief.plans.mode(action.projectId)!=='create') steerTurn=undefined
+        }
+      }
       const result = store.action(request,{path,session,steerTurn})
       if (action.type !== 'sendCoordinator' || !result.changed) return result
       if (steerTurn) {
         // Steer adds an input to the active turn, which retains its one final reply.
         try {
-          await steer(rpc,session.id,steerTurn,result.id,action.text)
+          const hint=store.brief.plans.instruction(action.projectId,session.id)
+          await steer(rpc,session.id,steerTurn,result.id,hint+action.text)
           if (!closed) store.finishSteer(result.id,'steered')
         } catch (error) {
           const refused = error instanceof WorkbenchError && error.status === 502

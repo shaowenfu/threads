@@ -19,7 +19,7 @@ Use the center conversation to give the Coordinator a task. Open the assigned co
 
 Drag a column divider to resize the workbench. Double-click it or press Home while focused to reset it. Widths adapt to the window and the browser remembers your choices. Narrow screens use slide-out panels.
 
-In a bound conversation, **Enter** queues a message and **Shift+Enter** inserts a line break. Click **撤回** to withdraw a waiting message. In the Codex center pane, **插话** or **Ctrl+Enter** (⌘+Enter on Mac) adds input to the active turn. This requires Desktop support for [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn). A refusal leaves the draft in place. Claude and Antigravity wait for an idle session.
+In the default creative mode, **Enter** adds input to an active Codex turn or queues it when idle. Click **排队** to explicitly queue a new turn. In work mode and bound child conversations, **Enter** queues a message. **Shift+Enter** inserts a line break. Click **撤回** to withdraw a waiting message. In the Codex center pane, **插话** or **Ctrl+Enter** (⌘+Enter on Mac) adds input to the active turn. This requires Desktop support for [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn). A refusal leaves the draft in place. Claude and Antigravity wait for an idle session.
 
 Paste images in the right-hand input, with or without text. Each message can include up to four PNG, JPEG, WebP or GIF images totaling 5 MiB. Unsent images stay in this tab until reload. Submitted images remain in the private workbench directory. A connected child receives local file paths and needs read access to view them.
 
@@ -75,7 +75,7 @@ Currently limited to text reviews with prompts sent on standard input. Use trust
 
 Open **项目简报** in the center header to see tasks and incoming reports for the current Coordinator. Its badge counts tasks needing attention. Each new dispatch by the bound Coordinator to Claude Code CLI, Antigravity CLI or a connected desktop member starts a task. Each task tracks the owner, requirement version, attempt and original delivery. Existing history stays in place. Old messages and ordinary user chats are not converted to tasks.
 
-The commands below are for the bound Coordinator. Reading the brief does not run a model. `brief` shows open tasks, counts, recent acceptances and outstanding notices. `brief AFTER` also returns changes since a sequence number. Start at 0 for history. While `more` is true, use `next` for the next page. Previews show up to 600 characters. Use `task` for the requirements and review history and `result` for the original reply.
+The commands below are for the bound Coordinator. Reading the brief does not run a model. `brief` shows open tasks, counts, recent acceptances and outstanding notices. `brief AFTER` also returns changes since a sequence number. Start at 0 for history. While `more` is true, use `next` for the next page. Web previews show up to 600 characters. Use `task` for the requirements and review history and `result` for the original reply.
 
 ```sh
 node apps/client/src/team.ts brief
@@ -105,6 +105,18 @@ printf '%s' 'Propose edge cases.' | node apps/client/src/team.ts start 'Tests' -
 - End a `start` or `follow` command with `--context NAME VERSION` to include one document in that dispatch. Only the selected version is appended. Native conversations you resume retain their own history. References cannot extend permissions. Keep private records and credentials out of shared material.
 - The document limit is 12,000 UTF-16 units. If the encoded task and context exceed 32,000 units, shorten them before dispatch. Paths are text references. Supply relevant excerpts to text-only reviewers.
 - Updating a document invalidates only tasks using older versions. Previous replies and evidence remain available. Stale results cannot pass review. Updates do not interrupt, wake or retry members. Use `follow THREAD_ID TASK_ID TASK_VERSION --context export 2` to retry with the latest version of the same document. Task and document versions advance independently. Inspect references by attempt with `task TASK_ID`.
+
+### Creative mode, work mode and member questions
+
+The center header saves a mode per project. In creative mode the Coordinator can dispatch independent, authorized tasks and continue the discussion as soon as it has their IDs. Work mode favors a durable plan with critical steps owned by the Coordinator. Threads prefixes Desktop submissions with a short mode reminder and keeps the original web text. For direct Desktop input the Coordinator reads the mode from the brief. Switching modes preserves the current turn, permissions and review status.
+
+- `team.ts brief AFTER OFFSET` pages through open tasks, context names and pending notices, 12 of each at a time. Follow `nextOffset` for these lists. Event history uses its own `next` cursor. Task previews are capped at 160 characters. Fetch originals by ID for review.
+- Pipe the example below to `node apps/client/src/team.ts plan 0`. To replace the plan supply its current version in place of 0. The brief returns available steps in `plan.ready`. Each step names its owner, dependencies and criticality. Valid states are `pending`, `running`, `blocked`, `review` and `done`. Blocked and completed steps require `evidence`. The plan tracks progress. Tasks still require separate review. Read the brief after a restart and check interrupted work before retrying.
+- Append `--ask THREAD_ID` to a CLI `start` or `follow` to allow one question to another confirmed, managed member of the same project. If the sender returns only `{"question":"…"}`, Threads waits for the target to become idle, sends the question and any explicitly referenced context, then resumes the original assignment with the answer. A change of version or identity stops forwarding. See both turns in the right pane. Replies cannot start another exchange. Enable this only for content both members may see. Additional model calls can incur charges.
+
+```json
+{"goal":"Check concurrent claims","steps":[{"id":"test","title":"Reproduce","owner":"Antigravity","critical":false,"status":"pending"},{"id":"check","title":"Review","owner":"Coordinator","critical":true,"status":"pending","dependsOn":["test"]}]}
+```
 
 ### Follow child activity
 

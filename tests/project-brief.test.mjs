@@ -342,3 +342,30 @@ test('a desktop task keeps its dispatched version and cannot be retried on a rep
   assert.match(db.outgoing(retry.id),/Review both rows\./)
   assert.match(db.outgoing(retry.id),/Check the empty row too\./)
 })
+
+test('a versioned plan survives restart, keeps critical work with the lead and never approves tasks',async t=>{
+  const {rpc,brief,finish,request,bind,state,restart}=await fixture(t)
+  assert.equal((await brief()).mode,'create')
+  const rec=await rpc('team/start',request)
+  await finish(rec,'A suggestion, not a decision')
+  const first={id:'research',title:'Check the design',owner:'reviewer',critical:false,status:'pending'}
+  const gate={id:'gate',title:'Confirm',owner:'Coordinator',critical:true,status:'pending',dependsOn:['research']}
+  const input={version:0,requestId:randomUUID(),plan:{goal:'Plan without replaying raw replies',steps:[first,gate]}}
+  const saved=await rpc('team/plan',input)
+  assert.deepEqual(saved.ready,['research'])
+  assert.deepEqual(await rpc('team/plan',input),saved)
+  await assert.rejects(rpc('team/plan',{...input,requestId:randomUUID()}))
+  await restart()
+  assert.deepEqual((await state()).brief.plan,saved)
+  const modify=steps=>rpc('team/plan',{version:1,plan:{goal:'Prove the change',steps}})
+  for(const bad of [[first,first],[first,{...gate,owner:'reviewer'}],[gate],
+    [{...first,dependsOn:['gate']},gate],[first,{...gate,status:'running'}],
+    [{...first,status:'done'},gate],[{...first,status:'blocked'},gate]]) await assert.rejects(modify(bad))
+  const updated=await modify([{...first,status:'done',evidence:'Compared both replies'},gate])
+  assert.equal(updated.version,2)
+  assert.deepEqual(updated.ready,['gate'])
+  assert.equal((await brief()).tasks[0].status,'review')
+  bind(randomUUID())
+  assert.equal((await state()).brief.plan,undefined)
+  await assert.rejects(modify([first]))
+})

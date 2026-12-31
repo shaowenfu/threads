@@ -18,6 +18,12 @@ const deliveryLabels = {
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
 const taskLabels = {running: '执行中', review: '待验收', stale: '已过期', blocked: '已阻塞', accepted: '已验收', returned: '已退回'}
+const planLabels = {pending: '待开始', running: '进行中', blocked: '已阻塞', review: '待验收', done: '已完成'}
+const projectModeHints = {
+  create: '高频沟通，用户定方向，成员并行探索',
+  work: '按计划推进，Coordinator 主导关键步骤及验收'
+}
+const projectMode = project => project?.mode === 'work' ? 'work' : 'create'
 const noticeLabels = {...deliveryLabels, waiting:'等待投递', queued:'已排队', running:'处理中', unknown:'待核对'}
 const taskAttention = new Set(['review', 'stale', 'blocked', 'returned'])
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
@@ -70,6 +76,7 @@ let projectId = sessionStorage.getItem('project')
 let threadId = sessionStorage.getItem('thread')
 const draftKey = (id = '') => 'draft:' + projectId + ':' + id
 const sendingDrafts = new Set()
+const switchingModes = new Set()
 const draftImages = new Map()
 function showPictures(form) {
   const list = form.querySelector('.draft-images')
@@ -152,7 +159,8 @@ async function refresh() {
     const statusChanged = next.projects.some((p, i) => p.threads.some((t, j) =>
       t.sessionStatus !== state.projects[i]?.threads[j]?.sessionStatus))
     const briefChanged = next.projects.some((p, i) => p.brief?.seq !== state.projects[i]?.brief?.seq)
-    if (!statusChanged && !briefChanged && next.antigravityConnected === state.antigravityConnected) return
+    const modeChanged = next.projects.some((p, i) => projectMode(p) !== projectMode(state.projects[i]))
+    if (!statusChanged && !briefChanged && !modeChanged && next.antigravityConnected === state.antigravityConnected) return
   }
   appliedRefresh = Math.max(appliedRefresh, sequence)
   state = next
@@ -164,7 +172,9 @@ async function change(type, details, projectIdForSend = projectId, pictureKeys) 
   const key = JSON.stringify({...data,pictures:pictureKeys})
   const requestId = pending.get(key) || crypto.randomUUID()
   pending.set(key, requestId)
-  const response = await fetch(details.pictures ? '/api/action/images' : details.mode ? '/api/send' : '/api/action', {
+  const route = details.pictures ? '/api/action/images'
+    : type === 'sendCoordinator' || type === 'sendThread' ? '/api/send' : '/api/action'
+  const response = await fetch(route, {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({...data, requestId})
   })
@@ -196,7 +206,9 @@ function select(id, child = null, reveal = false) {
   render()
 }
 function render() {
+  const previous = project
   project = state.projects.find(p => p.id === projectId) || state.projects[0]
+  const preserveScroll = previous?.id === project.id && projectMode(previous) !== projectMode(project)
   waitingThreads.clear()
   runningChildren.clear()
   for (const m of project.messages) {
@@ -227,6 +239,7 @@ function render() {
       ${env === project.environment ? '<i class="connection"></i>' : ''}</button>`).join('')
   $('#breadcrumb').innerHTML = `<button data-action="edit">${icon('folder')}${text(project.name)}</button>
     <span class="slash">/</span><strong>Coordinator</strong>`
+  renderProjectMode()
   $('#context').innerHTML = `<button data-action="edit" title="${esc(project.path || '项目设置')}">${icon('folder')}${text(project.name)}</button>
     ${project.branch ? `<span>·</span><button data-action="edit">${icon('branch')}${text(project.branch)}</button>` : ''}`
   const taskVersions = new Map(project.brief?.tasks.map(task => [task.id, task.version]))
@@ -236,11 +249,24 @@ function render() {
   $('#center').classList.toggle('empty', !entries.length)
   composer($('#write'))
   const timeline = $('#timeline')
-  feed(timeline, entries)
-  renderWorkers()
+  feed(timeline, entries, preserveScroll)
+  renderWorkers(preserveScroll)
   renderBrief()
   syncActivityClock(app)
   connection(connected)
+}
+function renderProjectMode() {
+  const bar = $('.project-mode-bar')
+  const mode = projectMode(project)
+  const busy = switchingModes.has(projectId)
+  bar.dataset.mode = mode
+  bar.querySelectorAll('[data-action="project-mode"]').forEach(button => {
+    button.disabled = false
+    button.setAttribute('aria-pressed', String(button.dataset.id === mode))
+    button.setAttribute('aria-disabled', String(busy))
+  })
+  const hint = $('#project-mode-hint')
+  if (hint.textContent !== projectModeHints[mode]) hint.textContent = projectModeHints[mode]
 }
 const activityLabels = {running: '执行中', unconfirmed: '等待确认结果', interrupted: '已中断', failed: '执行失败'}
 const activityIcons = {command:'terminal',files:'pen',tool:'layers',agent:'fork',context:'history',
@@ -394,10 +420,10 @@ function needsUpdate(message, before) {
     message.text !== before.text || JSON.stringify(message.attachments) !== JSON.stringify(before.attachments) ||
     JSON.stringify(message.media) !== JSON.stringify(before.media)
 }
-function feed(el, entries) {
+function feed(el, entries, preserveScroll = false) {
   if (!feedEntries.has(el)) messageSizes.observe(el)
   const sameProject = el.dataset.project === projectId
-  const atEnd = !sameProject || el.scrollHeight - el.scrollTop - el.clientHeight < 60
+  const atEnd = !sameProject || (!preserveScroll && el.scrollHeight - el.scrollTop - el.clientHeight < 60)
   const previous = sameProject ? feedEntries.get(el) || new Map() : new Map()
   const next = new Map()
   for (const message of entries) {
@@ -461,8 +487,9 @@ function composer(el, id = '') {
           ${main ? button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
           ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
-          ${coordinator ? '<button class="steer" type="submit" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>' : ''}
-          <button class="send${coordinator || sessionId ? ' queue' : ''}" type="submit">${coordinator || sessionId ? '排队' : ''}${icon('arrow')}</button>
+          ${coordinator ? `<button class="send-option steer" type="submit" value="steer" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>
+            <button class="send-option explicit-queue" type="submit" value="queue" title="按序排队，等当前轮结束再发送">排队</button>` : ''}
+          <button class="send${coordinator || sessionId ? ' queue' : ''}" type="submit" value="queue">${coordinator || sessionId ? '<span>排队</span>' : ''}${icon('arrow')}</button>
         </div>
       </form>`
     el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
@@ -479,7 +506,19 @@ function composer(el, id = '') {
   form.dataset.externalSession = sessionId || ''
   form.dataset.externalProvider = provider
   const send = form.querySelector('.send')
-  send.setAttribute('aria-label', coordinator ? '排队发给 Codex Desktop' : sessionId ? '排队发给 ' + providerName : '保存消息')
+  const automatic = coordinator && projectMode(project) === 'create'
+  if (coordinator) {
+    const steer = form.querySelector('.steer')
+    const queue = form.querySelector('.explicit-queue')
+    if (document.activeElement === (automatic ? steer : queue)) send.focus({preventScroll:true})
+    steer.hidden = Boolean(automatic)
+    queue.hidden = !automatic
+    send.value = automatic ? 'auto' : 'queue'
+    const action = automatic ? '发送' : '排队'
+    if (send.firstElementChild.textContent !== action) send.firstElementChild.textContent = action
+  }
+  send.setAttribute('aria-label', coordinator ? (automatic ? '发送给 Codex Desktop' : '排队发给 Codex Desktop')
+    : sessionId ? '排队发给 ' + providerName : '保存消息')
   updateSendButton(area)
   const mode = form.querySelector('.mode')
   const label = coordinator ? 'Codex Desktop · ' + coordinator.name
@@ -498,39 +537,52 @@ function updateSendButton(area) {
   const status = sessionId ? childConnection(project.threads.find(t => t.id === thread)) : null
   const send = form.querySelector('.send')
   send.disabled = (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
-  const steer = form.querySelector('.steer')
-  if (steer) steer.disabled = send.disabled
+  form.querySelectorAll('.send-option').forEach(button => {button.disabled = send.disabled})
   send.title = status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
-    : coordinator || sessionId ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
+    : send.value === 'auto' ? 'Enter 发送，忙碌时插话，Shift + Enter 换行'
+      : coordinator || sessionId ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
 }
 function updateComposer(area) {
   updateSendButton(area)
   sessionStorage.setItem(area.form.dataset.draft, area.value)
 }
+function latestMemberTasks() {
+  const latestTasks = new Map()
+  for (const task of project.brief?.tasks || []) {
+    const previous = latestTasks.get(task.threadId)
+    if (!previous || task.updatedAt > previous.updatedAt) latestTasks.set(task.threadId, task)
+  }
+  return latestTasks
+}
 function rows(threads) {
+  const latestTasks = latestMemberTasks()
   return threads.map(t => {
     const latest = project.messages.findLast(m => m.threadId === t.id && m.kind !== 'activity')
     const progress = runningChildren.get(t.id)
     const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
       : latest && isConversationEntry(latest) ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : (t.status === 'open' ? '待处理' : '已完成')
     const binding = childConnection(t)
+    const taskState = latestTasks.get(t.id)?.status
+    const taskLabel = Object.hasOwn(taskLabels, taskState) ? taskLabels[taskState] : ''
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${status(t)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
-      ${binding ? `<span class="thread-session-status${t.provider === 'antigravity' ? ' antigravity-status' : ''}"
-        data-connected="${binding.online}" data-waiting="${Boolean(binding.online && (binding.waiting || binding.busy))}">${binding.label}</span>` : ''}
+      ${binding || taskLabel ? `<span class="thread-row-meta">
+        ${binding ? `<span class="thread-session-status${t.provider === 'antigravity' ? ' antigravity-status' : ''}"
+          data-connected="${binding.online}" data-waiting="${Boolean(binding.online && (binding.waiting || binding.busy))}">${binding.label}</span>` : ''}
+        ${taskLabel ? `<span class="brief-status" data-status="${esc(taskState)}" title="最近任务 · ${taskLabel}">${taskLabel}</span>` : ''}
+      </span>` : ''}
       <span class="preview">${esc(preview)}</span></button>`
   }).join('')
 }
-function renderWorkers() {
+let workerListMarkup
+function renderWorkers(preserveScroll = false) {
   const pane = $('#workers')
   const threads = [...project.threads].reverse()
   const close = button('dismiss','x','关闭子会话面板')
   if (!active) {
-    const log = pane.querySelector('.timeline')
-    if (log) messageSizes.unobserve(log)
-    pane.dataset.view = ''
+    const key = 'list:' + projectId
     const list = threads.filter(t => filter === 'all' || t.status === filter)
-    pane.innerHTML = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
+    const markup = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
       <div class="spacer"></div><span class="mobile">${close}</span></header>
       ${threads.length ? `<nav class="tabs">${[['all','全部'],['open','打开'],['done','已关闭']].map(([value,label]) =>
         `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label}</button>`).join('')}</nav>
@@ -540,6 +592,14 @@ function renderWorkers() {
         <strong>还没有子会话</strong>
         <p>子会话创建后会显示在这里</p>
       </div>`}`
+    const sameList = pane.dataset.view === key
+    if (sameList && markup === workerListMarkup) return
+    const log = pane.querySelector('.timeline')
+    if (log) messageSizes.unobserve(log)
+    const scrollTop = sameList && pane.querySelector('.thread-list')?.scrollTop
+    pane.dataset.view = key
+    pane.innerHTML = workerListMarkup = markup
+    if (scrollTop) pane.querySelector('.thread-list').scrollTop = scrollTop
     return
   }
   const key = JSON.stringify([projectId, active.id, active.status, active.provider, active.model, active.effort, active.lastDelivery])
@@ -561,6 +621,10 @@ function renderWorkers() {
       <div class="thread-connection">
         <span class="thread-session-status" role="status" hidden></span>
         ${done && !isCli(active) ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
+      </div>
+      <div class="thread-task" hidden>
+        <button type="button" data-action="brief-task" aria-haspopup="dialog">${icon('board')}<span class="truncate"></span><span class="brief-status"></span></button>
+        <p class="thread-task-result"></p>
       </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
       <div class="child-write"></div>`
   }
@@ -579,9 +643,22 @@ function renderWorkers() {
       ? '未找到正在运行的原会话。请在 Claude Desktop 中打开它，空闲后将自动按顺序发送。\n' + name : name
     if (binding.textContent !== connection.label) binding.textContent = connection.label
   }
+  const task = latestMemberTasks().get(active.id)
+  const taskPanel = pane.querySelector('.thread-task')
+  taskPanel.hidden = !task
+  if (task) {
+    const link = taskPanel.querySelector('button')
+    const label = taskPanel.querySelector('.brief-status')
+    link.dataset.id = task.id
+    link.title = `查看任务 · ${task.title}`
+    label.dataset.status = task.status
+    briefText(taskPanel, '.truncate', task.title)
+    briefText(taskPanel, '.brief-status', Object.hasOwn(taskLabels, task.status) ? taskLabels[task.status] : '状态未知')
+    briefText(taskPanel, '.thread-task-result', task.status === 'stale' ? '' : task.summary || '')
+  }
   const notes = project.messages.filter(m => m.threadId === active.id && (isConversationEntry(m) || m.kind === 'activity'))
   const log = pane.querySelector('.timeline')
-  feed(log, notes)
+  feed(log, notes, preserveScroll)
   log.classList.toggle('no-messages', !notes.length)
 }
 
@@ -649,12 +726,23 @@ function board() {
   }).join('')}</div>`)
   modal.className = 'wide'
 }
-function showBrief() {
+function showBrief(taskId) {
   dialog('项目简报', `<nav class="brief-nav" aria-label="简报目录">
+    <button type="button" data-action="brief-section" data-id="brief-plan-title" hidden>工作计划</button>
     <button type="button" data-action="brief-section" data-id="brief-task-title">任务清单</button>
     <button type="button" data-action="brief-section" data-id="brief-inbox-title">成员来信</button>
   </nav><div class="brief-scroll">
     <p class="brief-project"></p>
+    <section class="brief-plan" aria-labelledby="brief-plan-title" hidden>
+      <div class="brief-plan-header">
+        <h3 tabindex="-1" id="brief-plan-title">${icon('board')}工作计划 <span class="brief-plan-version"></span></h3>
+        <div class="brief-plan-progress" hidden>
+          <progress aria-label="工作计划进度"></progress><span></span>
+        </div>
+      </div>
+      <p class="brief-plan-goal"></p>
+      <ol class="brief-plan-steps" role="list"></ol>
+    </section>
     <details class="brief-item brief-contexts" hidden>
       <summary><span class="brief-identity"><strong>共享资料</strong></span><span class="count"></span>${icon('down')}</summary>
       <ul class="brief-details brief-context-list"></ul>
@@ -674,10 +762,57 @@ function showBrief() {
   </div>`)
   modal.className = 'project-brief'
   renderBrief()
+  if (taskId) {
+    const task = modal.querySelector(`#brief-tasks > [data-id="${CSS.escape(taskId)}"]`)
+    if (task) {
+      task.open = true
+      const heading = task.querySelector('summary')
+      heading.scrollIntoView({block:'start'})
+      heading.focus({preventScroll:true})
+    }
+  }
 }
 function briefText(parent, selector, value) {
   const item = parent.querySelector(selector)
   if (item.textContent !== value) item.textContent = value
+}
+function syncBriefPlan(plan) {
+  const section = modal.querySelector('.brief-plan')
+  section.hidden = !plan && projectMode(project) !== 'work'
+  modal.querySelector('[data-id="brief-plan-title"]').hidden = section.hidden
+  if (section.hidden) return
+
+  const steps = plan?.steps || []
+  const done = steps.filter(step => step.status === 'done').length
+  const progress = section.querySelector('.brief-plan-progress')
+  progress.hidden = !steps.length
+  const bar = progress.querySelector('progress')
+  bar.max = steps.length || 1
+  bar.value = done
+  briefText(progress, 'span', `已完成 ${done} / ${steps.length}`)
+  briefText(section, '.brief-plan-version', plan ? `v${plan.version}` : '')
+  briefText(section, '.brief-plan-goal', plan?.goal || (project.coordinator
+    ? '尚无计划。可以请 Coordinator 整理目标和步骤。' : '绑定 Coordinator 后可以建立工作计划。'))
+  const titles = new Map(steps.map(step => [step.id, step.title]))
+  const ready = new Set(plan?.ready)
+  const list = section.querySelector('.brief-plan-steps')
+  const markup = steps.map(step => {
+    const status = Object.hasOwn(planLabels, step.status) ? step.status : 'pending'
+    const dependencies = step.dependsOn.map(id => titles.get(id) || id).join('、')
+    const statusLabel = status === 'pending' && ready.has(step.id) ? '可开始' : planLabels[status]
+    const evidenceLabel = status === 'blocked' ? '受阻原因' : status === 'done' ? '验收依据' : '证据'
+    return `<li data-status="${status}">
+      <div class="brief-plan-step">
+        <strong>${esc(step.title)}</strong>${step.critical ? '<span class="plan-critical">关键步骤</span>' : ''}
+        <span class="brief-status" data-status="${status}">${statusLabel}</span>
+      </div>
+      ${step.owner || dependencies ? `<p class="brief-plan-meta">${esc([
+        step.owner, dependencies && `依赖 ${dependencies}`
+      ].filter(Boolean).join(' · '))}</p>` : ''}
+      ${step.evidence ? `<p class="brief-plan-evidence"><span>${evidenceLabel}</span> ${esc(step.evidence)}</p>` : ''}
+    </li>`
+  }).join('')
+  if (list.innerHTML !== markup) list.innerHTML = markup
 }
 function briefItem(task) {
   const row = document.createElement('details')
@@ -692,7 +827,16 @@ function briefItem(task) {
         <div class="brief-context-reference" hidden><dt>引用的共享资料</dt><dd></dd></div>
         <div class="brief-result"><dt></dt><dd></dd></div>
         <div class="brief-evidence"><dt></dt><dd></dd></div>
-      </dl>` : '<p class="brief-letter"></p>'}
+      </dl>
+      <section class="brief-verification" hidden>
+        <h4>${icon('check')}独立验收 <span class="brief-status"></span></h4>
+        <p class="brief-verification-summary"></p>
+        <dl>
+          <div><dt>基线</dt><dd><code></code></dd></div>
+          <div><dt>验收修订</dt><dd><code></code></dd></div>
+          <div class="brief-verification-files"><dt>文件</dt><dd><code></code></dd></div>
+        </dl>
+      </section>` : '<p class="brief-letter"></p>'}
       <div class="brief-footer">
         <time></time>
         <button type="button" data-action="result">${icon('chats')}打开子会话</button>
@@ -727,6 +871,20 @@ function updateBriefItem(row, entry, task, threads) {
     briefText(row, '.brief-evidence dt', outdated ? '过期结果的证据' : '验收证据')
     briefText(row, '.brief-evidence dd', entry.evidence || '')
     row.querySelector('.brief-evidence').hidden = !entry.evidence
+    const verification = row.querySelector('.brief-verification')
+    verification.hidden = !entry.verification
+    if (entry.verification) {
+      const {passed, baseline, revision, summary, files} = entry.verification
+      const verificationStatus = verification.querySelector('.brief-status')
+      const stale = entry.verification.stale || entry.status === 'stale' || (entry.runVersion && entry.runVersion !== entry.version)
+      verificationStatus.dataset.status = stale ? 'stale' : passed ? 'accepted' : 'returned'
+      briefText(verification, '.brief-status', stale ? '记录已过期' : passed ? '通过' : '未通过')
+      briefText(verification, '.brief-verification-summary', summary)
+      briefText(verification, 'dl > div:nth-child(1) code', baseline)
+      briefText(verification, 'dl > div:nth-child(2) code', revision)
+      briefText(verification, '.brief-verification-files code', files.join('\n'))
+      verification.querySelector('.brief-verification-files').hidden = !files.length
+    }
   } else {
     briefText(row, '.brief-letter', entry.text)
   }
@@ -803,6 +961,7 @@ function renderBrief() {
   briefText(modal, '.brief-project', project.name)
   briefText(modal, '#brief-task-title .count', String(tasks.length))
   briefText(modal, '#brief-inbox-title .count', String(inbox.length))
+  syncBriefPlan(project.brief?.plan)
   syncBriefContexts(project.brief?.contexts || [])
   syncBriefItems('#brief-tasks', tasks, true, threads)
   syncBriefItems('#brief-inbox', inbox, false, threads)
@@ -1000,6 +1159,19 @@ async function handle(action, el) {
     case 'project-new': projectForm(); break
     case 'edit': projectForm(id ? state.projects.find(p => p.id === id) : project); break
     case 'project': select(id); break
+    case 'project-mode': {
+      const selectedProjectId = projectId
+      if (!project || id === projectMode(project) || switchingModes.has(selectedProjectId)) break
+      switchingModes.add(selectedProjectId)
+      renderProjectMode()
+      try {
+        await change('setMode', {mode: id}, selectedProjectId)
+      } finally {
+        switchingModes.delete(selectedProjectId)
+        if (selectedProjectId === projectId) renderProjectMode()
+      }
+      break
+    }
     case 'environment': {
       const env = state.projects.find(p => p.id === id).environment
       dialog('环境中的项目', `<p>${esc(env)}</p><div class="results">${state.projects.filter(p => p.environment === env).map(p =>
@@ -1008,6 +1180,7 @@ async function handle(action, el) {
     }
     case 'board': board(); break
     case 'brief': if (project) showBrief(); break
+    case 'brief-task': if (project) showBrief(id); break
     case 'brief-section': {
       const section = document.getElementById(id)
       section.scrollIntoView({block:'start'})
@@ -1110,6 +1283,11 @@ document.addEventListener('click', event => {
   if (!el || el.disabled) return
   handle(el.dataset.action, el).catch(error => notify(error.message))
 })
+$('.project-mode-switch').addEventListener('mousedown', event => {
+  if (event.button === 0 && event.target.closest('button') && document.activeElement?.matches('.composer textarea')) {
+    event.preventDefault()
+  }
+})
 modal.addEventListener('click', e => {
   if (e.target !== modal) return
   const rect = modal.getBoundingClientRect()
@@ -1153,7 +1331,7 @@ app.addEventListener('submit', async e => {
     notify('子会话接入已更改。草稿已保留。')
     return
   }
-  const mode = e.submitter?.classList.contains('steer') ? 'steer' : 'queue'
+  const mode = e.submitter?.value || form.querySelector('.send').value
   const savedProject = projectId
   const value = area.value
   sendingDrafts.add(key)
