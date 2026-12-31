@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto'
 import {constants} from 'node:fs'
 import {open, realpath} from 'node:fs/promises'
-import {homedir} from 'node:os'
+import {homedir, tmpdir} from 'node:os'
 import {isAbsolute, join, relative, resolve} from 'node:path'
 import {marked} from 'marked'
 import {connectDesktop} from './codex-desktop.ts'
@@ -10,7 +10,8 @@ import {WorkbenchError} from './workbench-store.ts'
 import type {Message} from './workbench-store.ts'
 
 type Project = {id:string; path:string; coordinator:{id:string}|null; messages:Message[]}
-type Source = {root:string; path:string} | {threadId:string; attachment:Attachment}
+type Local = {root:string; path:string; viewedTemp?:boolean}
+type Source = Local | {threadId:string; attachment:Attachment}
 const limit = 5 * 1024 * 1024
 const missing = () => new WorkbenchError(404,'找不到此图片。')
 const codexHome = process.env.CODEX_HOME || join(homedir(),'.codex')
@@ -26,14 +27,15 @@ function local(root:string, name:string) {
   if (inside(root,path)) return {root,path}
 }
 
-async function readLocal({root,path}:{root:string;path:string}) {
+async function readLocal({root,path,viewedTemp}:Local) {
   const base = await realpath(root)
   const file = await open(path,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     // Verify the opened descriptor, including parent symlinks, before reading.
     const info = await file.stat()
-    if (!info.isFile() || info.nlink !== 1 || info.size > limit ||
-        !inside(base,await realpath('/proc/self/fd/'+file.fd))) throw missing()
+    const actual = await realpath('/proc/self/fd/'+file.fd)
+    if (!info.isFile() || info.nlink !== 1 || info.size > limit || !inside(base,actual)) throw missing()
+    if (viewedTemp && (info.uid !== process.getuid?.() || (info.mode & 0o022) || actual !== path)) throw missing()
     return await file.readFile()
   } finally { await file.close() }
 }
@@ -58,6 +60,18 @@ export function createMedia(socketPath?:string) {
       const url = '/api/media/' + key
       sources.set(url,source)
       return url
+    }
+    if (message.activity) {
+      const steps = message.activity.steps.map(({imagePath,...step}) => {
+        if (!project.coordinator || !imagePath || step.kind !== 'image') return step
+        // Only a Desktop imageView item can refer to a temporary screenshot.
+        // User Markdown continues to be limited to the project directory.
+        const file = local(project.path,imagePath) || local(join(codexHome,'attachments'),imagePath)
+        const temp = isAbsolute(imagePath) && local(tmpdir(),imagePath)
+        const source = file || (temp && {...temp,viewedTemp:true})
+        return source ? {...step,url:register(source)} : step
+      })
+      return {...message,activity:{...message.activity,steps}}
     }
     const media:Record<string,string> = {}
     if (message.text.includes('![')) {

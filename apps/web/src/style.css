@@ -216,6 +216,25 @@ h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 :root[data-theme="dark"] .delivery[data-delivery="failed"],
 :root[data-theme="dark"] .delivery-error { color: #ff9e99 }
 .delivery-error { margin-top: 3px; font-size: 12px; text-align: right; white-space: pre-wrap; overflow-wrap: anywhere }
+.activity-entry { color: var(--low) }
+.activity-summary {
+  display: flex; align-items: center; gap: 5px; width: fit-content; min-height: 28px; padding: 2px 5px;
+  border-radius: 6px; font-size: 13px; cursor: pointer; user-select: none;
+}
+.activity-summary:hover { background: var(--hover) }
+.activity-summary::-webkit-details-marker { display: none }
+.activity-summary > svg { width: 13px; height: 13px; transform: rotate(-90deg) }
+.activity-details[open] > .activity-summary > svg { transform: none }
+.activity-elapsed { font-variant-numeric: tabular-nums }
+.activity-steps {
+  list-style: none; margin: 2px 0 0 11px; padding: 0 0 0 12px; border-inline-start: 1px solid var(--line);
+}
+.activity-steps:empty { display: none }
+.activity-step { padding-block: 3px; font-size: 13px; overflow-wrap: anywhere }
+.activity-step > svg { width: 15px; height: 15px; vertical-align: -3px; margin-right: 7px }
+.activity-step.rich-message { color: var(--ink); font-size: inherit }
+.activity-image { margin: 4px 0 0 22px }
+.activity-image .image-button { width: min(150px, 100%) }
 .event { display: flex; align-items: center; gap: 7px }
 .event button { min-width: 0; max-width: 100%; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px }
 .event small { flex: none; font-size: 12px; color: var(--muted) }
@@ -319,6 +338,7 @@ dialog .error { color: #df5955 }
   .timeline > article { margin-bottom: 12px }
   .bubble { padding: 6px 9px; max-width: 95% }
   .rich-message { font-size: 14px }
+  .activity-summary { min-height: 32px }
   .tools .rule { margin-inline: 3px }
   .code-copy, .note .icon { min-height: 26px; min-width: 26px }
 }

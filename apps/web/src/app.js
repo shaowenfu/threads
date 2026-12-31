@@ -17,7 +17,7 @@ const deliveryLabels = {
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
-const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新，工具记录不显示。'
+const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 function stamp(time) {
@@ -122,13 +122,94 @@ function render() {
   const entries = project.messages.filter(m => !m.threadId || m.kind !== 'message')
   $('#center').classList.toggle('empty', !entries.length)
   composer($('#write'))
-  feed($('#timeline'), entries)
+  const timeline = $('#timeline')
+  feed(timeline, entries)
+  syncActivityClock(timeline)
   renderWorkers()
   connection(connected)
 }
+const activityLabels = {running: '执行中', interrupted: '已中断', failed: '执行失败'}
+const activityIcons = {command:'terminal',files:'pen',tool:'layers',agent:'fork',context:'history',
+  image:'image',search:'search',plan:'board'}
+function showActivityElapsed(entry, start, end) {
+  const seconds = Math.max(0, Math.floor((end - start) / 1000))
+  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60
+  const duration = [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(' ')
+  const elapsed = entry.querySelector('.activity-elapsed')
+  const label = end == null ? '' : '用时 ' + duration
+  if (elapsed.textContent !== label) elapsed.textContent = label
+}
+let activityClock
+function syncActivityClock(timeline) {
+  const running = '.activity-entry[data-activity-status="running"]'
+  const hasRunning = timeline.querySelector(running)
+  if (hasRunning && !activityClock) {
+    activityClock = setInterval(() => {
+      const now = Date.now()
+      for (const entry of timeline.querySelectorAll(running)) showActivityElapsed(entry, Number(entry.dataset.startedAt), now)
+    }, 1000)
+  } else if (!hasRunning && activityClock) {
+    clearInterval(activityClock)
+    activityClock = undefined
+  }
+}
+function activityStep(step) {
+  const row = document.createElement('li')
+  row.className = 'activity-step'
+  row.dataset.stepKind = step.kind
+  const url = step.kind === 'image' && mediaUrl(step.url)
+  if (step.kind === 'commentary') {
+    row.classList.add('rich-message')
+    row.append(renderMessage(step))
+  } else {
+    row.innerHTML = icon(activityIcons[step.kind] || 'layers')
+    row.append(document.createTextNode(step.text))
+    if (url) {
+      const preview = document.createElement('div')
+      preview.className = 'activity-image'
+      preview.append(renderMessage({text: '', attachments: [{url, alt: '查看的图片'}]}))
+      preview.querySelector('img').addEventListener('error', () => preview.remove(), {once:true})
+      row.append(preview)
+    }
+  }
+  return row
+}
+function updateActivityEntry(entry, activity, before) {
+  const {status, startedAt, completedAt, steps} = activity
+  if (status !== before?.status) {
+    entry.dataset.activityStatus = status
+    const state = activityLabels[status]
+    entry.querySelector('.activity-state').textContent = state
+      ? state + (completedAt || status === 'running' ? ' · ' : '') : completedAt ? '' : '执行过程'
+    if (!before || status === 'running' || before.status === 'running') {
+      entry.querySelector('.activity-details').open = status === 'running'
+    }
+  }
+  entry.dataset.startedAt = startedAt
+  showActivityElapsed(entry, startedAt, status === 'running' ? Date.now() : completedAt)
+  const list = entry.querySelector('.activity-steps')
+  const previous = before?.steps || []
+  steps.forEach((step, index) => {
+    const old = previous[index]
+    if (old && old.kind === step.kind && old.text === step.text && old.url === step.url) return
+    const row = activityStep(step)
+    const current = list.children[index]
+    if (current) current.replaceWith(row)
+    else list.append(row)
+  })
+  while (list.children.length > steps.length) list.lastElementChild.remove()
+}
 function feedEntry(m) {
   const template = document.createElement('template')
-  if (m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply') {
+  if (m.kind === 'activity') {
+    template.innerHTML = `<article class="activity-entry" data-entry="${esc(m.id)}">
+      <details class="activity-details">
+        <summary class="activity-summary">${icon('down')}<span><span class="activity-state"></span><span class="activity-elapsed" aria-live="off"></span></span></summary>
+        <ol class="activity-steps" role="list"></ol>
+      </details>
+    </article>`
+    updateActivityEntry(template.content.firstElementChild, m.activity)
+  } else if (m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply') {
     const prompt = m.kind === 'prompt'
     const reply = m.kind === 'reply'
     const desktop = m.source === 'desktop'
@@ -185,7 +266,9 @@ function feed(el, entries) {
   for (const [id, message] of next) {
     const before = previous.get(id)
     let item = before?.node
-    if (!item || needsUpdate(message, before.message)) {
+    if (item && message.kind === 'activity' && before.message.kind === 'activity') {
+      updateActivityEntry(item, message.activity, before.message.activity)
+    } else if (!item || needsUpdate(message, before.message)) {
       const replacement = feedEntry(message)
       if (item === cursor) cursor = item.nextElementSibling
       item?.remove()
@@ -507,7 +590,7 @@ async function handle(action, el) {
     case 'board': board(); break
     case 'search': search(); break
     case 'history':
-      dialog('项目动态', `<div class="results">${project.messages.toReversed().slice(0,100).map(m => `
+      dialog('项目动态', `<div class="results">${project.messages.filter(m => m.kind !== 'activity').toReversed().slice(0,100).map(m => `
         <button data-action="result" data-id="${esc(projectId)}" data-child="${esc(m.threadId)}" data-entry="${esc(m.id)}">
           ${icon(m.threadId ? 'thread' : 'layers')}${text((verbs[m.kind] || '') + ' ' + m.text)}${stamp(m.createdAt)}</button>`).join('') || '<p class="hint">还没有项目动态</p>'}</div>`)
       break

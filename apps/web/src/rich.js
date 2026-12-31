@@ -171,6 +171,7 @@ export function renderMessage(message) {
     if (!url || inBody.has(url)) continue
     inBody.add(url)
     const image = document.createElement('img')
+    image.loading = 'lazy'
     image.src = url
     image.alt = attachment.alt || '图片'
     content.append(image)

@@ -6,9 +6,10 @@ import {isAbsolute, join, resolve} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 import type {Attachment, Binding, History} from './desktop-history.ts'
+import type {Activity} from './desktop-activity.ts'
 
 type ThreadStatus = 'open' | 'done'
-type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply'
+type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity'
 type Coordinator = {id:string; name:string}
 type Check = {path:string; session:Coordinator}
 export type Delivery = {
@@ -23,7 +24,7 @@ export type DeliveryUpdate = {
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number}
 export type Message = {
   id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
-  source?:'desktop'; sessionName?:string; images?:Attachment[]
+  source?:'desktop'; sessionName?:string; images?:Attachment[]; activity?:Activity
 }
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
@@ -233,6 +234,13 @@ export function openWorkbench(home: string) {
           project_id TEXT PRIMARY KEY REFERENCES coordinators(project_id) ON DELETE CASCADE,
           last_turn TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS desktop_activity (
+          project_id TEXT NOT NULL REFERENCES coordinators(project_id) ON DELETE CASCADE,
+          turn_id TEXT NOT NULL,
+          prompt_id TEXT NOT NULL,
+          data TEXT NOT NULL,
+          PRIMARY KEY(project_id,turn_id)
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS desktop_items (
           id TEXT PRIMARY KEY,
           project_id TEXT NOT NULL REFERENCES coordinators(project_id) ON DELETE CASCADE,
@@ -275,6 +283,13 @@ export function openWorkbench(home: string) {
     INSERT INTO desktop_items (id,project_id,kind,text,created_at,images) VALUES (?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET text=excluded.text,images=excluded.images,created_at=excluded.created_at
     WHERE text<>excluded.text OR images<>excluded.images OR created_at<>excluded.created_at`)
+  const findActivity = db.prepare(`SELECT a.data FROM desktop_activity a
+    JOIN coordinators c ON c.project_id=a.project_id
+    WHERE a.project_id=? AND c.session_id=? AND a.turn_id=?`)
+  const saveActivity = db.prepare(`
+    INSERT INTO desktop_activity (project_id,turn_id,prompt_id,data) VALUES (?,?,?,?)
+    ON CONFLICT(project_id,turn_id) DO UPDATE SET prompt_id=excluded.prompt_id,data=excluded.data
+    WHERE prompt_id<>excluded.prompt_id OR data<>excluded.data`)
   const pending = db.prepare(`
     SELECT d.message_id AS messageId, m.project_id AS projectId, d.session_id AS sessionId,
       m.created_at AS createdAt, d.delivery, d.queue_id AS queueId, d.turn_id AS turnId
@@ -394,6 +409,10 @@ export function openWorkbench(home: string) {
     location,
     receipt,
     bindings: () => bindings.all() as Binding[],
+    activity(binding:Binding,turnId:string):Activity|undefined {
+      const row = findActivity.get(binding.projectId,binding.sessionId,turnId)
+      return row && JSON.parse(row.data as string)
+    },
     sync(binding:Binding, snapshot:History) {
       return transaction(() => {
         const {projectId,sessionId} = binding
@@ -404,6 +423,13 @@ export function openWorkbench(home: string) {
           // Do not compare text: intentionally repeated prompts are distinct.
           const web = webTurn.get(projectId,sessionId,turn.id,JSON.stringify(turn.clients))
           const original = web && (turn.entries.find(e=>e.clientId===web.id) ?? turn.entries.find(e=>e.kind==='prompt'))
+          // Anchor on the displayed prompt, including when the workbench owns
+          // the message and receipt. Desktop and browser timestamps can differ.
+          const prompt = turn.entries.findLast(e=>e.kind==='prompt')
+          if (prompt && turn.activity) {
+            const id = web && original === prompt ? web.id : prompt.id
+            if (saveActivity.run(projectId,turn.id,id,JSON.stringify(turn.activity)).changes) changed = true
+          }
           for (const entry of turn.entries) {
             // Additional prompts typed in Desktop can share a web-initiated turn.
             if (web && (entry === original || entry.kind === 'reply')) continue
@@ -456,7 +482,7 @@ export function openWorkbench(home: string) {
             CASE WHEN d.message_id IS NOT NULL THEN 'prompt' WHEN r.reply_id IS NOT NULL THEN 'reply' ELSE m.kind END AS kind,
             d.delivery, d.error, coalesce(d.session_name,r.session_name) AS sessionName
           FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id LEFT JOIN deliveries r ON r.reply_id=m.id ORDER BY m.rowid
-        `).all() as (Omit<Message,'images'> & {projectId: string})[]
+        `).all() as (Omit<Message,'images'|'activity'> & {projectId: string})[]
         for (const {projectId, ...thread} of threads) byId.get(projectId)?.threads.push(thread)
         for (const {projectId, ...message} of messages) byId.get(projectId)?.messages.push(message)
         const desktop = db.prepare(`
@@ -466,7 +492,19 @@ export function openWorkbench(home: string) {
         for (const {projectId,images,...item} of desktop) {
           byId.get(projectId)?.messages.push({...item,threadId:null,source:'desktop',images:JSON.parse(images)})
         }
-        for (const project of projects) project.messages.sort((a,b) => a.createdAt-b.createdAt)
+        const activity = new Map<string,Activity>()
+        for (const row of db.prepare('SELECT prompt_id,data FROM desktop_activity').all()) {
+          const data:Activity = JSON.parse(row.data as string)
+          if (data.steps.length || data.status === 'running') activity.set(row.prompt_id as string,data)
+        }
+        for (const project of projects) {
+          project.messages.sort((a,b) => a.createdAt-b.createdAt)
+          project.messages = project.messages.flatMap((m):Message[] => {
+            const detail = activity.get(m.id)
+            return detail ? [m,{id:'activity-'+m.id,threadId:null,kind:'activity',text:'执行过程',
+              source:'desktop',createdAt:m.createdAt,activity:detail}] : [m]
+          })
+        }
         return {version, projects}
       }, 'BEGIN')
       return {version, projects: projects.map(project => ({...project, branch: getBranch(project.path)}))}

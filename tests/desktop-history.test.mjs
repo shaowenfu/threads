@@ -89,3 +89,131 @@ test('media only accepts referenced project images and rejects traversal, links 
   media.invalidate()
   await assert.rejects(media.read(links['sample.png']),{status:404})
 })
+
+test('activity backfills an existing binding, follows a live turn and collapses without duplicate items', async t => {
+  const home = temp(t)
+  let db = openWorkbench(home)
+  t.after(()=>db.close())
+  const {id:projectId,path} = db.state().projects[0]
+  const sessionId = randomUUID()
+  const bind = id => db.action(readRequest({requestId:randomUUID(),type:'bindCoordinator',projectId,sessionId:id}),
+    {path,session:{id,name:'Codex'}})
+  bind(sessionId)
+  const active = {id:'active',startedAt:200,status:'interrupted',completedAt:null,items:[prompt]}
+  const prior = {id:'prior',startedAt:100,status:'completed',durationMs:17900,items:[prompt,reply]}
+  let items = [
+    {id:'progress',type:'agentMessage',phase:'commentary',text:'正在检查 **界面**'},
+    {id:'private',type:'reasoning',summary:'HIDDEN',content:'HIDDEN'},
+    {id:'command',type:'commandExecution',command:'HIDDEN',aggregatedOutput:'HIDDEN',commandActions:[
+      {type:'read',path:'HIDDEN'},{type:'read',path:'HIDDEN'},{type:'search',query:'HIDDEN'}]},
+    {id:'command2',type:'commandExecution',command:'HIDDEN'},
+    {id:'mcp',type:'mcpToolCall',appContext:{appName:'GitHub'},arguments:'HIDDEN',result:'HIDDEN'},
+    {id:'files',type:'fileChange',changes:[{path:'HIDDEN',diff:'HIDDEN'}]},
+    {id:'agent',type:'subAgentActivity',kind:'completed',agentPath:'/root/code_check'},
+    {id:'context',type:'contextCompaction'},
+    {id:'answer',type:'agentMessage',phase:'final_answer',text:'HIDDEN'}
+  ]
+  let backfills = 0, reads = 0
+  const rpc = async (method,params) => {
+    assert.equal(params.threadId,sessionId)
+    if (method==='thread/turns/list') return {data:[active,prior]}
+    assert.equal(method,'thread/items/list')
+    assert.equal(params.deferImages,true)
+    assert.equal(params.deferOutput.commandExecution,true)
+    const {turnId,cursor} = params
+    if (turnId==='prior') {
+      backfills++
+      return {data:[{turnId,item:{id:'prior-action',type:'webSearch'}}]}
+    }
+    reads++
+    const rows = items.map(item=>({turnId,item}))
+    if (!cursor) return {data:rows.slice(0,4),nextCursor:'next'}
+    return {data:[...rows.slice(3),{turnId:'foreign',item:{...items[0],id:'other',text:'HIDDEN'}}]}
+  }
+  // Simulate a database with a message cursor but no activity table entries yet.
+  db.sync(db.bindings()[0],{latest:'active',turns:[]})
+  async function sync() {
+    const [b] = db.bindings()
+    const snapshot = await history(rpc,b,id=>db.activity(b,id))
+    assert.equal(JSON.stringify(snapshot).includes('HIDDEN'),false)
+    return db.sync(b,snapshot)
+  }
+  assert.equal(await sync(),true)
+  const messages = () => db.state().projects[0].messages
+  assert.deepEqual(messages().map(m=>m.kind),['prompt','activity','reply','prompt','activity'])
+  const live = messages().at(-1)
+  assert.equal(live.activity.status,'running')
+  assert.equal(live.activity.completedAt,null)
+  assert.deepEqual(live.activity.steps.map(s=>s.kind),['commentary','tool','agent','context'])
+  assert.equal(live.activity.steps[1].text,'使用了 GitHub，编辑了 1 个文件，读取了 1 个文件，搜索文件 1 次，运行了 1 条命令')
+  assert.equal(await sync(),false)
+  items.push({id:'new',type:'agentMessage',phase:'commentary',text:'检查结束'})
+  assert.equal(await sync(),true)
+  assert.equal(messages().at(-1).id,live.id)
+  assert.equal(messages().at(-1).activity.steps.at(-1).text,'检查结束')
+  Object.assign(active,{status:'completed',completedAt:238,durationMs:38100,items:[prompt,reply]})
+  assert.equal(await sync(),true)
+  assert.deepEqual(messages().slice(-3).map(m=>m.kind),['prompt','activity','reply'])
+  const finished = messages().at(-2).activity
+  assert.equal(finished.status,'completed')
+  assert.equal(finished.completedAt-finished.startedAt,38100)
+  assert.equal(backfills,1)
+  const before = reads
+  db.close()
+  db = openWorkbench(home)
+  assert.equal(await sync(),false)
+  assert.equal(reads,before)
+  assert.equal(backfills,1)
+  bind(null)
+  assert.equal(messages().length,0)
+  bind(sessionId)
+  assert.equal(db.activity(db.bindings()[0],'active'),undefined)
+})
+
+test('activity reads fail independently of final replies and never reopen a stopped turn', async () => {
+  const binding = {sessionId:'s',projectId:'p',lastTurn:null}
+  const turn = {id:'last',startedAt:2,completedAt:9,status:'failed',items:[prompt,reply]}
+  const rpc = async method => {
+    if (method==='thread/turns/list') return {data:[turn]}
+    throw Error('HIDDEN')
+  }
+  const previous = {status:'running',startedAt:2000,completedAt:null,steps:[{kind:'command',text:'运行了 1 条命令'}]}
+  const {turns} = await history(rpc,binding,()=>previous)
+  assert.equal(turns[0].entries.at(-1).text,reply.text)
+  assert.equal(turns[0].activity.status,'failed')
+  assert.equal(turns[0].activity.completedAt,9000)
+  assert.deepEqual(turns[0].activity.steps,previous.steps)
+  turn.status='interrupted'
+  assert.equal((await history(rpc,binding,()=>previous)).turns[0].activity.status,'interrupted')
+})
+
+test('image previews require an explicit view event and hide paths outside the project', async t => {
+  const home = temp(t)
+  const path = join(home,'project')
+  mkdirSync(path)
+  const png = Buffer.from('iVBORw0KGgo=','base64')
+  const screenshot = join(home,'snapshot.png')
+  writeFileSync(screenshot,png,{mode:0o600})
+  const media = createMedia()
+  const activity = {steps:[{kind:'image',text:'查看了图片',imagePath:screenshot},
+    {kind:'image',text:'查看了图片',imagePath:'/outside-project/private.png'}]}
+  const project = {id:'p',path,coordinator:{id:'s'},messages:[
+    {id:'q',text:'![preview]('+screenshot+')'},
+    {id:'a',text:'执行过程',activity}]}
+  const [prompt,details] = media.present({version:1,projects:[project]}).projects[0].messages
+  assert.equal(prompt.media,undefined)
+  assert.equal(JSON.stringify(details).includes('imagePath'),false)
+  assert.equal(details.activity.steps[1].url,undefined)
+  assert.deepEqual(await media.read(details.activity.steps[0].url),{mime:'image/png',bytes:png})
+})
+
+test('mixed input images use Desktop positions without following foreign item references', async () => {
+  const content = [{type:'text',text:'附件'}, {type:'image'},
+    {type:'image',imageRef:{turnId:'turn',itemId:'prompt',index:4}},
+    {type:'image',imageRef:{turnId:'other',itemId:'private',index:90}}]
+  const result = await history(async()=>({data:[{id:'turn',items:[{...prompt,content}]}]}),
+    {projectId:'p',sessionId:'s',lastTurn:null})
+  const images = result.turns[0].entries[0].attachments
+  assert.deepEqual(images.map(a=>a.index),[1,4,3])
+  assert.ok(images.every(a=>a.turnId==='turn' && a.itemId==='prompt'))
+})

@@ -68,23 +68,31 @@ test('Desktop binding scopes each queue entry and reply to an existing conversat
       assert.equal(params.threadId,sessionId)
       assert.equal(params.deferImages,true)
       result={data:current ? [
-        {id:'match',items:[
+        {id:'match',status:'completed',startedAt:10,durationMs:12000,items:[
           {id:'u',type:'userMessage',clientId:current.clientUserMessageId,content:[{type:'text',text:send.text}]},
           {id:'a',type:'agentMessage',phase:'final_answer',text:'对应的回复'}
         ]},
         {id:'native',startedAt:1,items:[
-          {id:'p',type:'userMessage',content:[{type:'text',text:'来自桌面'},{type:'image'}]},
+          {id:'p',type:'userMessage',content:[{type:'text',text:'来自桌面'},
+            {type:'image',imageRef:{turnId:'native',itemId:'p',index:1}}]},
           {id:'r',type:'agentMessage',phase:'final_answer',text:'**桌面回复**'}
         ]}
       ] : []}
     } else if (method==='thread/images/read') {
-      assert.deepEqual(params,{threadId:sessionId,turnId:'native',itemId:'p',index:0})
+      assert.deepEqual(params,{threadId:sessionId,turnId:'native',itemId:'p',index:1})
       result={url:'data:image/png;base64,iVBORw0KGgo='}
     } else if (method==='thread/turns/list') {
       assert.equal(params.itemsView,'notLoaded')
       result={data:[{id:'other',status:'completed'},{id:'match',status:'completed'}]}
     } else if (method==='thread/items/list') {
       const turnId = params.turnId
+      if (params.limit===100) {
+        assert.equal(turnId,'match')
+        return peer.send(JSON.stringify({id,result:{data:[
+          {turnId,item:{type:'agentMessage',id:'comment',phase:'commentary',text:'处理中'}},
+          {turnId,item:{type:'commandExecution',id:'exec',command:'PRIVATE'}}
+        ]}}))
+      }
       const match = turnId==='match'
       const item = params.sortDirection==='asc'
         ? {type:'userMessage', clientId:match ? current.clientUserMessageId : 'unrelated'}
@@ -128,11 +136,14 @@ test('Desktop binding scopes each queue entry and reply to an existing conversat
   assert.equal((await project()).coordinator.id,sessionId)
   for (let i=0;i<60 && !(await project()).messages.some(m=>m.source==='desktop');i++) await wait(100)
   const restored=await project()
-  assert.equal(restored.messages.at(-2).delivery,'answered')
+  assert.equal(restored.messages.at(-3).delivery,'answered')
+  assert.equal(restored.messages.at(-2).kind,'activity')
+  assert.equal(restored.messages.at(-2).activity.steps[0].text,'处理中')
+  assert.equal(restored.messages.at(-2).activity.status,'completed')
   assert.equal(restored.messages.at(-1).kind,'reply')
   assert.equal(restored.messages.at(-1).text,'对应的回复')
   assert.equal(restored.messages.filter(m=>m.text==='对应的回复').length,1)
-  const native = restored.messages.filter(m=>m.source==='desktop')
+  const native = restored.messages.filter(m=>m.source==='desktop' && m.kind!=='activity')
   assert.deepEqual(native.map(m=>m.text),['来自桌面','**桌面回复**'])
   const imagePath = native[0].attachments[0].url
   assert.match(imagePath,/^\/api\/media\/[0-9a-f]{64}$/u)

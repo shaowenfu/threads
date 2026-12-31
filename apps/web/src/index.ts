@@ -134,7 +134,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         for (const binding of bindings) {
           if (closed) return
           try {
-            const snapshot = await history(rpc,binding)
+            const snapshot = await history(rpc,binding,id => closed ? undefined : store.activity(binding,id))
             if (!closed && snapshot && store.sync(binding,snapshot)) changed()
           } catch {
             // One unavailable conversation must not stop the remaining projects.
