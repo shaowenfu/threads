@@ -319,6 +319,14 @@ dialog .error { color: #df5955 }
 .brief-details dt { color: var(--low); font-size: 12px; font-weight: 600; margin-bottom: 2px }
 .brief-details dd, .brief-details .brief-letter { white-space: pre-wrap }
 .brief-details .brief-letter { margin: 0; color: var(--ink) }
+.brief-contexts { margin-top: 12px }
+.brief-context-list { margin: 0; list-style: none; overflow-wrap: anywhere }
+.brief-context-list li + li { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line) }
+.brief-context-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px }
+.brief-context-heading span { color: var(--low); font-size: 12px }
+.brief-context-list p { margin: 3px 0 0; color: var(--ink) }
+.brief-context-list p:empty { display: none }
+.brief-context-reference dd { overflow-wrap: anywhere }
 .brief-footer { display: flex; gap: 5px 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 10px }
 .brief-footer button { padding: 4px 5px; color: var(--accent); gap: 4px; font-size: 12px }
 .brief-footer button[hidden] { display: none }

@@ -5,6 +5,7 @@ import {AgyFailure,runAgy,type RunAgy} from '../../../packages/adapters/src/agy-
 import {buildAgyArgs,isValidAgyConversationId,type AgyEffort} from '../../../packages/adapters/src/agy-cli.ts'
 import {WorkbenchError, readId, readText} from './workbench-store.ts'
 import type {Activity} from './desktop-activity.ts'
+import {contextRef} from './shared-context.ts'
 import {retrySpec,type projectBrief} from './project-brief.ts'
 
 export type CliProvider = 'claude-cli'|'agy-cli'
@@ -123,10 +124,11 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
         const launch = op==='start' ? settings(p.model,p.effort,p.provider) : null
         const resolution = op==='resolve' ? readId(p.messageId,'派发编号') : null
         const account = !!resolution && p.reason==='account'
-        const retry=retrySpec(p)
+        const retry=retrySpec(p), ref=contextRef(p.context)
+        if (ref && !text) throw new WorkbenchError(400,'只能在派发任务时指定资料。')
         if (retry && op!=='follow') throw new WorkbenchError(400,'请使用 follow 重派。')
         const fingerprint = createHash('sha256').update(JSON.stringify(['cli',coordinator,projectId,op,id,text,title,launch,
-          ...(agy?['agy-cli']:[]),...(retry?[retry]:[]),...(resolution?[resolution,account]:[])])).digest('hex')
+          ...(ref?[ref]:[]),...(agy?['agy-cli']:[]),...(retry?[retry]:[]),...(resolution?[resolution,account]:[])])).digest('hex')
         const prior = db.prepare('SELECT fingerprint,result_id FROM receipts WHERE request_id=?').get(requestId)
         if (prior) {
           if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
@@ -152,7 +154,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
           db.prepare(`INSERT INTO deliveries(message_id,session_id,session_name,delivery,provider)
             VALUES (?,?,?,'running',?)`).run(messageId,m.sessionId,[m.model==='default'?'默认模型':m.model,m.effort==='default'?'默认等级':m.effort].join(' · '),m.provider)
           db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(messageId,coordinator)
-          const prompt=brief.attach(projectId,coordinator,threadId,messageId,text,retry,title)
+          const prompt=brief.attach(projectId,coordinator,threadId,messageId,text,retry,title,ref)
           db.prepare("INSERT INTO child_activity(message_id,status,started_at) VALUES (?,'running',?)").run(messageId,Date.now())
           task = {provider:m.provider,threadId,messageId,projectId,path,text:prompt,sessionId:m.sessionId,model:m.model,effort:m.effort,resume:!launch}
         } else if (op==='resolve') {

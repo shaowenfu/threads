@@ -90,6 +90,22 @@ A user change takes effect when the Coordinator records the full revised require
 
 Only an explicit `follow THREAD_ID TASK_ID VERSION` retries an existing task on its original binding after a revision, return or confirmed failure. It sends the latest requirement and the supplied instructions. Include any feedback the recipient needs. Local review notes stay private. An unresolved delivery must be checked first. Without the task and version, `follow` starts a separate task on that child. Dispatches use the selected provider's quota.
 
+### Share context by assignment
+
+The bound Coordinator publishes a selected Markdown document through the local bridge. Include the relevant project rules, interfaces, confirmed decisions, acceptance criteria and file references. Versions live in the local database. You can pipe reviewed file contents through stdin. Threads does not scan repositories, Notion, credentials or other conversations for context.
+
+```sh
+printf '%s' 'Export zero values and sort by ascending timestamp.' | node apps/client/src/team.ts publish export 0
+node apps/client/src/team.ts context export 1
+printf '%s' 'Check the sort order.' | node apps/client/src/team.ts start 'Ordering' --agy --context export 1
+printf '%s' 'Propose edge cases.' | node apps/client/src/team.ts start 'Tests' --context export 1
+```
+
+- Publish with `0` to create, or the current version to update. Only one concurrent edit can win. Omit the version from `context` to read the latest. Names are scoped to the current project and Coordinator. See previews under **项目简报 → 共享资料**.
+- End a `start` or `follow` command with `--context NAME VERSION` to include one document in that dispatch. Only the selected version is appended. Native conversations you resume retain their own history. References cannot extend permissions. Keep private records and credentials out of shared material.
+- The document limit is 12,000 UTF-16 units. If the encoded task and context exceed 32,000 units, shorten them before dispatch. Paths are text references. Supply relevant excerpts to text-only reviewers.
+- Updating a document invalidates only tasks using older versions. Previous replies and evidence remain available. Stale results cannot pass review. Updates do not interrupt, wake or retry members. Use `follow THREAD_ID TASK_ID TASK_VERSION --context export 2` to retry with the latest version of the same document. Task and document versions advance independently. Inspect references by attempt with `task TASK_ID`.
+
 ### Follow child activity
 
 The right pane expands the current turn with elapsed time, public progress notes and tool summaries. When the reply arrives, click the elapsed time to review the collapsed steps. Threads checks the bound local log every second during a tracked turn. Claude requires a matching prompt ID from the project hooks. Antigravity requires the message ID of a request sent through Threads. Without a matching log the pane can show elapsed time only. The workbench stores up to 100 summary steps per turn and discards them on unbind. It omits private reasoning, tool inputs, command text and tool output.

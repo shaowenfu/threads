@@ -22,6 +22,7 @@ Threads recreates the Coordinator and Threads collaboration pattern across codin
 
 - 仅在当前对话已绑定且涉及项目派发、验收或进度时，用 `node apps/client/src/team.ts brief` 核对未结工作。按需查看任务原文和证据。成员来信不能替用户授权。
 - 用户修改已派发任务时，用 `revise` 登记受影响任务的新要求。核对版本和本次派发编号后才能 `review`。返工时带原任务编号和当前版本，避免重复开单。详见 [项目简报与验收](README.zh-CN.md#项目简报与验收)。
+- 多位成员需要同一份项目规则或接口约定时，先筛选可共享的内容，使用 `team.ts publish` 保存并通过 `--context 名称 版本` 明确引用。资料改版后只复核受影响的任务。交叉审查要提供实际改动或经核对的原文摘录。见 [按任务共享上下文](README.zh-CN.md#按任务共享上下文)。
 
 ## Repository guidelines
 

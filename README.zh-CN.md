@@ -90,6 +90,22 @@ printf '%s' 'Verified the second fixture on the requested revision.' | node apps
 
 修订、退回或确认失败后，明确执行 `follow THREAD_ID TASK_ID VERSION` 才会沿用原任务和原绑定重派。对方将收到当前要求和本次补充说明。需要对方知道的反馈请写进补充说明，本机验收记录不会自动转发。结果不明须先核对。省略任务编号和版本时，`follow` 在同一成员下另开任务。实际派发会消耗服务商额度。
 
+### 按任务共享上下文
+
+只有绑定当前项目的 Coordinator 能通过本机桥接发布和引用资料。选取必要的规则、接口、已确认的决定、验收条件和文件引用，写成一份 Markdown。工作台将其版本保存在本机数据库。可从标准输入读入已核对的文件内容，工作台不会扫描仓库、Notion、凭据或其他会话。
+
+```sh
+printf '%s' '导出接口保留零值，并按时间升序排列。' | node apps/client/src/team.ts publish export 0
+node apps/client/src/team.ts context export 1
+printf '%s' '检查排序规则。' | node apps/client/src/team.ts start '排序评审' --agy --context export 1
+printf '%s' '设计边界用例。' | node apps/client/src/team.ts start '用例评审' --context export 1
+```
+
+- 首次发布填 `0`，更新时填当前版本。相同版本并发修改只能有一个成功。省略 `context` 后的版本号读取最新版。名称在当前项目及 Coordinator 内有效。打开「项目简报 → 共享资料」可查看节选。
+- `--context 名称 版本` 放在 `start` 或 `follow` 末尾，明确给本次派发附上一份资料。工作台仅发送指定版本的正文，不自动附加其他会话或未选资料。复用原生会话时，该会话仍保有自己的历史。资料不能扩大权限。请勿发布凭据或私人记录。
+- 资料最多 12000 个 UTF-16 单元。任务和资料编码后合计最多 32000 个单元，超出则派发失败，需先精简。引用路径只作为文字，不能代替需要提供给只读成员的内容。
+- 资料更新只影响引用旧版的任务。旧回信和验收依据保留，禁止按旧版验收。工作台不会打断、唤醒或重派。用 `follow THREAD_ID TASK_ID TASK_VERSION --context export 2` 指定同一份资料的最新版。任务版本和资料版本各自独立。用 `task TASK_ID` 查看各次引用。
+
 ### 查看子会话执行过程
 
 右栏在执行时自动展开计时、公开的进度说明和工具操作摘要。收到回复后自动收起，点击用时可回看。工作台在有任务执行时每秒检查已绑定会话的本机记录。Claude 按项目钩子提供的提问编号匹配，Antigravity 按从 Threads 发出的消息编号匹配。没有匹配记录时只能显示计时。每轮最多保存最近 100 条摘要，解除绑定时清除。不保存内部推理、工具参数、命令原文或工具输出。

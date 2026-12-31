@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
+import {installContext,sharedContext,type ContextRef} from './shared-context.ts'
 import {readId,readText,WorkbenchError} from './workbench-store.ts'
 
 type Params = Record<string,unknown>
@@ -61,17 +62,23 @@ export function installBrief(db:DatabaseSync) {
     CREATE INDEX IF NOT EXISTS events_by_owner ON project_events(project_id,coordinator_id,seq);
     CREATE INDEX IF NOT EXISTS events_by_task ON project_events(task_id,seq);
 
+  `)
+  installContext(db)
+  // Reinstall once when upgrading an existing pre-context workbench.
+  db.exec(`
+    DROP TRIGGER IF EXISTS record_project_delivery;
     -- Capture every provider's terminal transition in the same transaction as
     -- the reply, including crash recovery. No transcript or streaming text here.
-    CREATE TRIGGER IF NOT EXISTS record_project_delivery AFTER UPDATE OF delivery ON deliveries
+    CREATE TRIGGER IF NOT EXISTS record_project_delivery_v2 AFTER UPDATE OF delivery ON deliveries
     WHEN OLD.delivery<>NEW.delivery
     BEGIN
       INSERT INTO project_events(project_id,coordinator_id,task_id,version,message_id,kind,created_at)
       SELECT t.project_id,t.coordinator_id,t.id,a.version,a.message_id,
-        CASE WHEN a.version<>t.version OR a.attempt<>t.attempt THEN 'stale'
+        CASE WHEN a.version<>t.version OR a.attempt<>t.attempt OR ctx.version IS NOT ctx.latest THEN 'stale'
              WHEN NEW.delivery='answered' THEN 'review' ELSE NEW.delivery END,
         CAST(unixepoch('subsec')*1000 AS INTEGER)
-      FROM task_attempts a JOIN project_tasks t ON t.id=a.task_id WHERE a.message_id=NEW.message_id;
+      FROM task_attempts a JOIN project_tasks t ON t.id=a.task_id
+        LEFT JOIN task_context ctx ON ctx.message_id=a.message_id WHERE a.message_id=NEW.message_id;
       INSERT INTO project_events(project_id,coordinator_id,message_id,kind,created_at)
       SELECT m.project_id,NEW.session_id,m.id,'notice.'||NEW.delivery,CAST(unixepoch('subsec')*1000 AS INTEGER)
       FROM child_reports r JOIN messages m ON m.id=r.message_id WHERE r.message_id=NEW.message_id;
@@ -90,19 +97,26 @@ const current = `FROM project_tasks t
   JOIN task_attempts a ON a.task_id=t.id AND a.attempt=t.attempt
   JOIN deliveries d ON d.message_id=a.message_id
   LEFT JOIN messages r ON r.id=d.reply_id
+  LEFT JOIN task_context ctx ON ctx.message_id=a.message_id
   LEFT JOIN child_bindings b ON b.thread_id=t.thread_id`
 const status = `CASE
-  WHEN t.version<>a.version OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider THEN 'stale'
+  WHEN t.version<>a.version OR ctx.version IS NOT ctx.latest OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider THEN 'stale'
   WHEN a.verdict IS NOT NULL THEN a.verdict
   WHEN d.delivery='answered' AND r.id IS NOT NULL THEN 'review'
   WHEN d.delivery IN ('sending','sent','running','queued','scheduled') THEN 'running'
   ELSE 'blocked' END`
+
+const contextFields='ctx.name AS contextName,ctx.version AS inputVersion,ctx.latest AS latestVersion'
+function withContext({contextName:name,inputVersion:version,latestVersion:latest,...row}:Record<string,unknown>) {
+  return name ? {...row,context:{name,version,latest}} : row
+}
 
 // Keep the read-only briefing short. The task record and original delivery
 // retain the full requirements, verification notes and reply separately.
 const preview=(column:string)=>`CASE WHEN length(${column})>600 THEN substr(${column},1,600)||'…（节选）' ELSE ${column} END`
 
 export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BEGIN')=>T) {
+  const contexts=sharedContext(db)
   const projects = db.prepare('SELECT project_id AS id FROM coordinators WHERE session_id=?')
   function scope(value:unknown) {
     const coordinator=readId(value,'Coordinator')
@@ -110,12 +124,12 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
     if (rows.length!==1) throw new WorkbenchError(403,'需要唯一、已绑定的项目。')
     return {projectId:String(rows[0].id),coordinator}
   }
-  const task = db.prepare(`SELECT t.*,a.message_id,d.delivery,q.text,${status} AS status ${current}
+  const task = db.prepare(`SELECT t.*,a.message_id,d.delivery,q.text,${contextFields},${status} AS status ${current}
     WHERE t.id=? AND t.project_id=? AND t.coordinator_id=?`)
   const event = db.prepare(`INSERT INTO project_events(project_id,coordinator_id,task_id,version,message_id,kind,created_at)
     VALUES (?,?,?,?,?,?,?)`)
   const list = db.prepare(`SELECT t.id,t.title,t.owner,t.thread_id AS threadId,t.version,t.attempt,
-    a.message_id AS messageId,a.version AS runVersion,${status} AS status,d.delivery,
+    a.message_id AS messageId,a.version AS runVersion,${contextFields},${status} AS status,d.delivery,
     ${preview('q.text')} AS requirement,${preview("coalesce(r.text,d.error,'')")} AS summary,
     ${preview('a.evidence')} AS evidence,
     (SELECT created_at FROM project_events WHERE task_id=t.id ORDER BY seq DESC LIMIT 1) AS updatedAt
@@ -130,11 +144,15 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
   const changes = db.prepare(`SELECT seq,task_id AS taskId,version,message_id AS messageId,kind,created_at AS createdAt
     FROM project_events WHERE project_id=? AND coordinator_id=? AND seq>? ORDER BY seq LIMIT 101`)
   function snapshot(projectId:string,coordinator:string) {
-    return {seq:Number(latest.get(projectId,coordinator)!.seq),tasks:list.all(projectId,coordinator),
+    const docs=contexts.list(projectId,coordinator)
+    return {seq:Number(latest.get(projectId,coordinator)!.seq),tasks:list.all(projectId,coordinator).map(withContext),
+      ...(docs.length?{contexts:docs}:{}),
       inbox:inbox.all(projectId,coordinator)}
   }
   return {
     snapshot,
+    publish(p:Params) { return transaction(()=>contexts.publish(scope(p.coordinatorId),p)) },
+    context(p:Params) { return transaction(()=>contexts.read(scope(p.coordinatorId),p),'BEGIN') },
     details(p:Params) {
       return transaction(()=>{
         const {projectId,coordinator}=scope(p.coordinatorId)
@@ -143,11 +161,13 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
         if (!info) throw new WorkbenchError(403,'任务不属于当前 Coordinator。')
         const requirements=db.prepare('SELECT version,text FROM task_requirements WHERE task_id=? ORDER BY version').all(id)
         const attempts=db.prepare(`SELECT a.attempt,a.version,a.message_id AS messageId,d.delivery,
-          a.verdict,a.evidence,m.created_at AS startedAt FROM task_attempts a
+          a.verdict,a.evidence,m.created_at AS startedAt,${contextFields} FROM task_attempts a
+          LEFT JOIN task_context ctx ON ctx.message_id=a.message_id
           JOIN deliveries d ON d.message_id=a.message_id JOIN messages m ON m.id=d.message_id
           WHERE task_id=? ORDER BY attempt`).all(id)
         return {id,title:info.title,owner:info.owner,threadId:info.thread_id,version:info.version,
-          status:info.status,requirements,attempts}
+          status:info.status,requirements,attempts:attempts.map(withContext),
+          ...(info.contextName?{context:{name:info.contextName,version:info.inputVersion,latest:info.latestVersion}}:{})}
       },'BEGIN')
     },
     // Called by binding changes within the same transaction. Historical
@@ -172,13 +192,14 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
     // Called inside the same write transaction as creation of the delivery.
     // Revisions never dispatch work. A deliberate retry includes the current
     // requirements even if the original conversation still contains old ones.
-    attach(projectId:string,coordinator:string,threadId:string,messageId:string,text:string,retry?:Retry,title?:string) {
+    attach(projectId:string,coordinator:string,threadId:string,messageId:string,text:string,retry?:Retry,title?:string,ref?:ContextRef) {
       const id=retry?.taskId ?? randomUUID()
       const version=retry?.version ?? 1
       let attempt=1
       if (retry) {
         const row=task.get(id,projectId,coordinator)
         if (!row || row.thread_id!==threadId || row.version!==version) throw new WorkbenchError(409,'请核对任务、负责人和最新版本。')
+        if (row.contextName && row.contextName!==ref?.name) throw new WorkbenchError(409,'请沿用原共享资料并指定最新版本。')
         if (!['answered','failed','cancelled','withdrawn'].includes(String(row.delivery)) ||
             !['stale','returned','blocked'].includes(String(row.status))) {
           throw new WorkbenchError(409,'请先核对上次执行结果，退回或修订后再派。')
@@ -201,7 +222,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
       db.prepare('INSERT INTO task_attempts(task_id,attempt,version,message_id) VALUES (?,?,?,?)')
         .run(id,attempt,version,messageId)
       event.run(projectId,coordinator,id,version,messageId,'assigned',Date.now())
-      return text
+      return ref ? contexts.attach({projectId,coordinator},messageId,ref,text) : text
     },
     decide(op:'revise'|'review',p:Params) {
       return transaction(()=>{

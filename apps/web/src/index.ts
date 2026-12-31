@@ -1,5 +1,6 @@
 import type {RunAgy} from '../../../packages/adapters/src/agy-run.ts'
 import {createCliRunner,isCliProvider} from './cli-tasks.ts'
+import {contextRef,type ContextRef} from './shared-context.ts'
 import {retrySpec,type Retry} from './project-brief.ts'
 import {runClaude} from '../../../packages/adapters/src/claude-cli.ts'
 import {constants} from 'node:fs'
@@ -173,6 +174,12 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
+    if (method==='threads/context') return store.brief.context(params)
+    if (method==='team/publish') {
+      const result=store.brief.publish(params)
+      changed()
+      return result
+    }
     if (method === 'threads/brief') return store.brief.read(params)
     if (method === 'threads/task') return store.brief.details(params)
     if (method === 'team/revise' || method === 'team/review') {
@@ -197,7 +204,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       return {status:status ?? 'unknown'}
     }
     if (method !== 'threads/sendToThread') throw new WorkbenchError(400,'未知操作。')
-    const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId,retrySpec(params))
+    const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId,retrySpec(params),contextRef(params.context))
     if (result.changed) changed()
     return {messageId:result.id}
   },changed,()=>{ store.cli.recover(); changed() })
@@ -333,9 +340,10 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   const monitor = setInterval(reconcile, 3000)
   monitor.unref()
 
-  async function act(value:unknown, coordinatorId?:string,retry?:Retry) {
+  async function act(value:unknown, coordinatorId?:string,retry?:Retry,context?:ContextRef) {
     const request = readRequest(value)
     const {action} = request
+    if (context && coordinatorId && action.type==='sendThread') action.context=context
     if (retry && coordinatorId && action.type==='sendThread') action.retry=retry
     const prior = store.receipt(request,coordinatorId)
     if (prior.id) return {id:prior.id,changed:false}

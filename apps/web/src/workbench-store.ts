@@ -1,4 +1,5 @@
 import {cliTasks,settings,type CliProvider} from './cli-tasks.ts'
+import {formatShared,type ContextRef} from './shared-context.ts'
 import {installBrief,projectBrief,type Retry} from './project-brief.ts'
 import {execFileSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
@@ -42,7 +43,7 @@ type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;
   | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
   | {type:'bindThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
-  | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; pictures?:string[];retry?:Retry}
+  | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; pictures?:string[];retry?:Retry;context?:ContextRef}
   | {type: 'editProject'; projectId: string; project: ProjectDetails}
   | {type: 'createThread'; projectId: string; title: string; text: string}
   | {type: 'split'; projectId: string; titles: string[]}
@@ -572,7 +573,7 @@ export function openWorkbench(home: string) {
         .run(id,sessionId,checked.session.name,provider)
       if (checked.coordinatorId) {
         db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(id,checked.coordinatorId)
-        brief.attach(projectId,checked.coordinatorId,threadId,id,action.text,action.retry)
+        brief.attach(projectId,checked.coordinatorId,threadId,id,action.text,action.retry,undefined,action.context)
       }
       return {id,changed:true}
     }
@@ -580,6 +581,9 @@ export function openWorkbench(home: string) {
       const {name, path, environment} = action.project
       checkProjectDirectory(path)
       if (path !== pathNow) {
+        if (db.prepare('SELECT 1 FROM shared_context WHERE project_id=?').get(projectId)) {
+          throw new WorkbenchError(409,'此项目已有共享资料，更换工作目录请另建项目。')
+        }
         if (db.prepare('SELECT 1 FROM cli_members x JOIN threads t ON t.id=x.thread_id WHERE t.project_id=?').get(projectId)) {
           throw new WorkbenchError(409,'此项目有固定工作目录的 CLI 会话，请另建项目。')
         }
@@ -695,7 +699,10 @@ export function openWorkbench(home: string) {
       })
     },
     outgoing(messageId:string) {
-      const text = db.prepare('SELECT text FROM messages WHERE id=?').get(messageId)!.text as string
+      const row=db.prepare(`SELECT m.text,s.name,s.version,s.text AS body FROM messages m
+        LEFT JOIN context_inputs i ON i.message_id=m.id LEFT JOIN shared_context s ON s.id=i.context_id
+        WHERE m.id=?`).get(messageId)!
+      const text=row.name ? formatShared(String(row.name),Number(row.version),String(row.body),String(row.text)) : String(row.text)
       const paths = pictureNames.all(messageId).map(row=>join(home,String(row.name)))
       return paths.length ? [text,'用户粘贴的本机图片，请按需读取：',...paths].filter(Boolean).join('\n') : text
     },
@@ -764,10 +771,11 @@ export function openWorkbench(home: string) {
     waitingReport: (messageId:string) => waitingReport.get(messageId) as {text:string;threadId:string;provider:ChildProvider}|undefined,
     result(coordinatorId:string,messageId:string) {
       const row=db.prepare(`SELECT d.delivery,d.error,r.text AS reply,
-        (a.attempt<>t.attempt OR a.version<>t.version OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
+        (a.attempt<>t.attempt OR a.version<>t.version OR ctx.version IS NOT ctx.latest OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
         FROM coordinator_requests cr
         JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
         JOIN coordinators c ON c.project_id=m.project_id AND c.session_id=cr.coordinator_id
+        LEFT JOIN task_context ctx ON ctx.message_id=cr.message_id
         LEFT JOIN task_attempts a ON a.message_id=cr.message_id LEFT JOIN project_tasks t ON t.id=a.task_id
         LEFT JOIN child_bindings b ON b.thread_id=m.thread_id
         LEFT JOIN messages r ON d.reply_id=r.id WHERE cr.coordinator_id=? AND cr.message_id=?`)
@@ -843,12 +851,13 @@ export function openWorkbench(home: string) {
             coalesce(d.provider,r.provider) AS provider,nullif(coalesce(d.source,r.source),'steer') AS source,
             CASE WHEN cr.message_id IS NOT NULL THEN 'coordinator' ELSE a.provider END AS sender,
             t.title AS senderTitle,x.task_id AS taskId,x.version AS taskVersion,
-            CASE WHEN x.task_id IS NOT NULL THEN x.version<>p.version OR x.attempt<>p.attempt
+            CASE WHEN x.task_id IS NOT NULL THEN x.version<>p.version OR x.attempt<>p.attempt OR ctx.version IS NOT ctx.latest
               OR b.session_id IS NOT r.session_id OR b.provider IS NOT r.provider END AS stale,
             CASE WHEN d.source IS NOT 'desktop' THEN d.delivery END AS delivery, d.error, coalesce(d.session_name,r.session_name) AS sessionName
           FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id LEFT JOIN deliveries r ON r.reply_id=m.id
             LEFT JOIN coordinator_requests cr ON cr.message_id=m.id LEFT JOIN child_reports a ON a.message_id=m.id
             LEFT JOIN threads t ON t.id=a.thread_id
+            LEFT JOIN task_context ctx ON ctx.message_id=r.message_id
             LEFT JOIN task_attempts x ON x.message_id=r.message_id LEFT JOIN project_tasks p ON p.id=x.task_id
             LEFT JOIN child_bindings b ON b.thread_id=p.thread_id
           WHERE coalesce(d.source,r.source) IS NOT 'desktop' OR EXISTS (
@@ -872,8 +881,9 @@ export function openWorkbench(home: string) {
         // queues a model turn, and a different coordinator cannot inherit it.
         for (const row of db.prepare(`SELECT m.id,m.project_id,coalesce(r.text,d.error) AS text,
             coalesce(r.created_at,a.completed_at,m.created_at) AS created_at,t.title,d.delivery,d.provider,
-            x.task_id,x.version,(x.version<>p.version OR x.attempt<>p.attempt) AS stale FROM coordinator_requests cr
+            x.task_id,x.version,(x.version<>p.version OR x.attempt<>p.attempt OR ctx.version IS NOT ctx.latest) AS stale FROM coordinator_requests cr
             JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
+            LEFT JOIN task_context ctx ON ctx.message_id=m.id
             LEFT JOIN task_attempts x ON x.message_id=m.id LEFT JOIN project_tasks p ON p.id=x.task_id
             LEFT JOIN messages r ON r.id=d.reply_id LEFT JOIN child_activity a ON a.message_id=m.id
             JOIN threads t ON t.id=m.thread_id JOIN coordinators c ON c.project_id=t.project_id

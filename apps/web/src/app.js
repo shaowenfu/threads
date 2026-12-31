@@ -655,6 +655,10 @@ function showBrief() {
     <button type="button" data-action="brief-section" data-id="brief-inbox-title">成员来信</button>
   </nav><div class="brief-scroll">
     <p class="brief-project"></p>
+    <details class="brief-item brief-contexts" hidden>
+      <summary><span class="brief-identity"><strong>共享资料</strong></span><span class="count"></span>${icon('down')}</summary>
+      <ul class="brief-details brief-context-list"></ul>
+    </details>
     <div class="brief-grid">
       <section aria-labelledby="brief-task-title">
         <h3 tabindex="-1" id="brief-task-title">任务清单 <span class="count"></span></h3>
@@ -685,6 +689,7 @@ function briefItem(task) {
     <div class="brief-details">
       ${task ? `<dl>
         <div class="brief-requirement"><dt>当前要求</dt><dd></dd></div>
+        <div class="brief-context-reference" hidden><dt>引用的共享资料</dt><dd></dd></div>
         <div class="brief-result"><dt></dt><dd></dd></div>
         <div class="brief-evidence"><dt></dt><dd></dd></div>
       </dl>` : '<p class="brief-letter"></p>'}
@@ -709,6 +714,14 @@ function updateBriefItem(row, entry, task, threads) {
     const outdated = (entry.summary || entry.evidence) && (entry.status === 'stale' || (entry.runVersion && entry.runVersion !== entry.version))
     const run = entry.runVersion > 0 ? ` · 派发时要求 v${entry.runVersion}` : ''
     briefText(row, '.brief-requirement dd', entry.requirement || '未记录要求。')
+    const reference = row.querySelector('.brief-context-reference')
+    reference.hidden = !entry.context
+    if (entry.context) {
+      const {name, version, latest} = entry.context
+      const update = Number.isFinite(latest) && latest !== version
+        ? ` · 最新 v${latest}，请按最新版重新核对。` : ''
+      briefText(reference, 'dd', `「${name}」v${version}${update}`)
+    }
     briefText(row, '.brief-result dt', (outdated ? '过期结果 · 仅供参考' : '结果摘要') + run)
     briefText(row, '.brief-result dd', entry.summary || '暂无结果。')
     briefText(row, '.brief-evidence dt', outdated ? '过期结果的证据' : '验收证据')
@@ -752,6 +765,29 @@ function syncBriefItems(id, entries, task, threads) {
   for (const row of remaining.values()) row.remove()
   $(id + '-empty').hidden = entries.length > 0
 }
+function syncBriefContexts(contexts) {
+  const section = modal.querySelector('.brief-contexts')
+  const list = section.querySelector('.brief-context-list')
+  section.hidden = contexts.length === 0
+  briefText(section, '.count', String(contexts.length))
+  const remaining = new Map([...list.children].map(row => [row.dataset.name, row]))
+  let cursor = list.firstElementChild
+  for (const {name, version, preview} of contexts) {
+    let row = remaining.get(name)
+    if (!row) {
+      row = document.createElement('li')
+      row.dataset.name = name
+      row.innerHTML = '<div class="brief-context-heading"><strong></strong><span></span></div><p></p>'
+    }
+    briefText(row, 'strong', name)
+    briefText(row, 'span', `v${version}`)
+    briefText(row, 'p', preview)
+    if (row !== cursor) list.insertBefore(row, cursor)
+    cursor = row.nextElementSibling
+    remaining.delete(name)
+  }
+  for (const row of remaining.values()) row.remove()
+}
 function renderBrief() {
   const tasks = project.brief?.tasks || []
   const attention = tasks.filter(task => taskAttention.has(task.status)).length
@@ -767,11 +803,13 @@ function renderBrief() {
   briefText(modal, '.brief-project', project.name)
   briefText(modal, '#brief-task-title .count', String(tasks.length))
   briefText(modal, '#brief-inbox-title .count', String(inbox.length))
+  syncBriefContexts(project.brief?.contexts || [])
   syncBriefItems('#brief-tasks', tasks, true, threads)
   syncBriefItems('#brief-inbox', inbox, false, threads)
-  if (focused && (focused !== document.activeElement || focused.hidden)) {
+  if (focused && (focused !== document.activeElement || focused.closest('[hidden]'))) {
     const fallback = focused.closest('details')?.querySelector('summary')
-    const restore = focused.isConnected && (focused.hidden ? fallback : focused)
+    const candidate = focused.hidden ? fallback : focused
+    const restore = candidate?.isConnected && !candidate.closest('[hidden]') && candidate
     const nextFocus = restore || modal.querySelector('header button')
     nextFocus.focus({preventScroll: true})
   }
