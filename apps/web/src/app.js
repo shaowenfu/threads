@@ -23,24 +23,26 @@ const taskAttention = new Set(['review', 'stale', 'blocked', 'returned'])
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
 const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
-const childProviders = {antigravity: 'Antigravity', claude: 'Claude Desktop'}
-const isCli = thread => thread?.provider === 'claude-cli'
+const childProviders = {antigravity: 'Antigravity Desktop', claude: 'Claude Desktop'}
+const cliProviders = {'claude-cli': 'Claude Code CLI', 'agy-cli': 'Antigravity CLI'}
+const cliChoice = t => [t.model==='default'?'默认模型':t.model, t.effort==='default'?'默认等级':t.effort].join(' · ')
+const isCli = thread => Object.hasOwn(cliProviders, thread?.provider)
 const externalProvider = thread => isCli(thread) || Object.hasOwn(childProviders, thread?.provider) ? thread.provider : ''
 const externalSession = thread => externalProvider(thread) ? thread.sessionId : ''
-const antigravityStatus = (connected, waiting = false) => !connected ? 'Antigravity 未连接'
-  : waiting ? 'Antigravity 处理中' : 'Antigravity 已连接'
+const antigravityStatus = (connected, waiting = false) => childProviders.antigravity +
+  (!connected ? ' 未连接' : waiting ? ' 处理中' : ' 已连接')
 const pendingDeliveries = new Set(['sending', 'queued', 'running'])
 const claudePendingDeliveries = new Set([...pendingDeliveries, 'held', 'sent'])
 const waitingThreads = new Set()
 const runningChildren = new Map()
 function childConnection(thread) {
-  if (!externalSession(thread)) return null
+  if (!isCli(thread) && !externalSession(thread)) return null
   if (isCli(thread)) {
     const busy = thread.lastDelivery === 'running'
     const state = thread.status === 'done' ? '已归档' : busy ? '执行中'
       : thread.lastDelivery === 'unknown' ? '中断 · 待核对' : thread.lastDelivery === 'failed' ? '执行失败'
       : thread.lastDelivery === 'cancelled' ? '已核对结束' : thread.lastDelivery==='answered' ? '已回报' : '等待确认'
-    return {online:busy || state==='已回报', busy, label:'Claude Code CLI · ' + state}
+    return {online:busy || state==='已回报', busy, label:cliProviders[thread.provider] + ' · ' + state}
   }
   const waiting = waitingThreads.has(thread.id)
   if (thread.provider === 'antigravity') {
@@ -339,18 +341,20 @@ function feedEntry(m) {
     const prompt = m.kind === 'prompt'
     const reply = m.kind === 'reply' || m.kind === 'report'
     const desktop = m.source === 'desktop'
-    const providerId = m.threadId ? externalProvider(m) : ''
-    const provider = isCli(m) ? 'Claude Code CLI' : childProviders[providerId] || 'Codex Desktop'
+    const providerId = m.threadId || m.reportStatus ? externalProvider(m) : ''
+    const provider = cliProviders[providerId] || childProviders[providerId] ||
+      (m.reportStatus ? cliProviders['claude-cli'] : 'Codex Desktop')
     const inbound = prompt && Object.hasOwn(childProviders, m.sender)
     const session = m.sessionName ? provider + ' · ' + m.sessionName : provider
-    const author = m.reportStatus ? 'Claude Code CLI · ' + m.sessionName + (m.reportStatus==='answered' ? ' · 任务回报' : ' · 状态通知') : reply ? (providerId ? provider : 'Codex')
+    const author = m.reportStatus ? session +
+      (m.reportStatus === 'answered' ? ' · 任务回报' : ' · 状态通知') : reply ? (providerId ? provider : 'Codex')
       : inbound ? [childProviders[m.sender] + ' 主动来信', m.senderTitle].filter(Boolean).join(' · ')
       : prompt && m.sender === 'coordinator' ? 'Coordinator'
       : prompt && desktop ? (providerId ? '我 · ' + provider : '我 · Desktop') : '我'
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
     const deliveryLabel = isCli(m) && delivery==='running' ? '执行中' : providerId && delivery === 'running' ? provider + ' 处理中'
       : providerId && delivery === 'cancelled' ? '已取消'
-      : providerId === 'antigravity' && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]
+      : providerId === 'antigravity' && delivery === 'queued' ? '等待 Antigravity Desktop 会话' : deliveryLabels[delivery]
     const sent = prompt && (!desktop || m.delivery)
     const reportTag = m.stale ? '过期回报 · 仅供参考' : m.reportStatus && !m.taskId ? '旧版回报 · 未关联任务'
       : m.taskId && m.taskVersion != null ? `任务要求 v${m.taskVersion}` : ''
@@ -538,7 +542,7 @@ function renderWorkers() {
       </div>`}`
     return
   }
-  const key = [projectId, active.id, active.status,active.model,active.effort,active.lastDelivery].join(':')
+  const key = JSON.stringify([projectId, active.id, active.status, active.provider, active.model, active.effort, active.lastDelivery])
   const done = active.status === 'done'
   if (pane.dataset.view !== key) {
     const log = pane.querySelector('.timeline')
@@ -548,8 +552,10 @@ function renderWorkers() {
       ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
       <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
       </header><div class="detail-head"><h2>${esc(active.title)}</h2>
-      <div class="line">${status(active)}${isCli(active) ? (done ? '已归档' : 'Coordinator 派发') : (done ? '已完成' : '待处理')}
-        ${isCli(active) ? `<button class="secondary cli-choice" data-action="cli-settings" ${done?'disabled':''}>${active.lastDelivery==='running'?'下轮 · ':''}${esc(active.model)} · ${esc(active.effort)}</button>` :
+      <div class="line">${status(active)}${isCli(active) ? (done ? '已归档' : '已派发') : (done ? '已完成' : '待处理')}
+        ${isCli(active) ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
+          title="${esc(cliChoice(active))}" ${done?'disabled':''}>
+          ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>` :
           `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`}
       </div>
       <div class="thread-connection">
@@ -568,7 +574,7 @@ function renderWorkers() {
   if (connection) {
     binding.dataset.connected = connection.online
     binding.dataset.waiting = Boolean(connection.online && (connection.waiting || connection.busy))
-    const name = active.sessionName ? active.sessionName + ' · ' + sessionId : sessionId
+    const name = [active.sessionName,sessionId].filter(Boolean).join(' · ')
     binding.title = !connection.online && active.provider === 'claude'
       ? '未找到正在运行的原会话。请在 Claude Desktop 中打开它，空闲后将自动按顺序发送。\n' + name : name
     if (binding.textContent !== connection.label) binding.textContent = connection.label
@@ -774,7 +780,7 @@ function mention() {
   const threads = project.threads.filter(t => t.status === 'open' && !isCli(t))
   dialog('指定子会话', `<p>${project.coordinator
     ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
-    : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity 或 Claude Desktop，请使用右侧子会话的输入框。</p>
+    : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity Desktop 或 Claude Desktop，请使用右侧子会话的输入框。</p>
     <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${status(t)}${text(t.title)}</button>`).join('')}
     </div>`)
 }
@@ -846,7 +852,7 @@ async function threadSessions(id) {
           </section>`).join('')}
       </div>
       <form class="manual-thread-binding" hidden>
-        <label>Antigravity 会话 UUID<input name="sessionId" maxlength="36" required autocapitalize="off" spellcheck="false"
+        <label>Antigravity Desktop 会话 UUID<input name="sessionId" maxlength="36" required autocapitalize="off" spellcheck="false"
           pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"></label>
         <button class="primary" type="submit">绑定会话</button>
       </form>
@@ -1005,11 +1011,20 @@ async function handle(action, el) {
     case 'cli-settings': {
       const member = active, project = projectId
       if (!isCli(member) || member.status!=='open') break
-      const options = (choices,selected)=>choices.map(x=>`<option ${x===selected?'selected':''}>${x}</option>`).join('')
-      dialog('Claude Code CLI',`
+      const options = (choices, selected) => choices.map(value =>
+        `<option value="${value}" ${value === selected ? 'selected' : ''}>${value}</option>`).join('')
+      const agy = member.provider === 'agy-cli'
+      const model = agy
+        ? `<input name="model" value="${esc(member.model ?? 'default')}" maxlength="128" required
+            pattern="[A-Za-z0-9][A-Za-z0-9._:\\x2F\\x2D]{0,127}" autocapitalize="off" spellcheck="false"
+            title="输入 default 或有效的 Antigravity CLI 模型标识">`
+        : `<select name="model">${options(['haiku','sonnet','opus'],member.model)}</select>`
+      const efforts = agy ? ['default','none','low','medium','high','xhigh','max'] : ['low','medium','high']
+      dialog(cliProviders[member.provider],`
         <p>Agent 已固定。调整从下一轮开始生效，不打断当前任务。</p>
-        <label>模型<select name="model">${options(['haiku','sonnet','opus'],member.model)}</select></label>
-        <label>推理等级<select name="effort">${options(['low','medium','high'],member.effort)}</select></label>`,
+        <label>模型${model}</label>
+        <label>推理等级<select name="effort">${options(efforts,member.effort)}</select></label>
+        ${agy ? '<p>使用 default 时，沿用 Antigravity CLI 的默认设置。</p>' : ''}`,
         '保存',data=>change('cliSettings',{threadId:member.id,...data},project))
       break
     }

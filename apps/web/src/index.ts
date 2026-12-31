@@ -1,4 +1,5 @@
-import {createCliRunner} from './cli-tasks.ts'
+import type {RunAgy} from '../../../packages/adapters/src/agy-run.ts'
+import {createCliRunner,isCliProvider} from './cli-tasks.ts'
 import {retrySpec,type Retry} from './project-brief.ts'
 import {runClaude} from '../../../packages/adapters/src/claude-cli.ts'
 import {constants} from 'node:fs'
@@ -109,7 +110,7 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
 }
 
 export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
-  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots, run=runClaude) {
+  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots, run=runClaude,agy?:RunAgy) {
   const store = openWorkbench(home)
   const media = createMedia(socketPath,home)
   const subscribers = new Set<ServerResponse>()
@@ -123,7 +124,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     notifySubscribers('data: change\n\n')
   }
   let closed = false
-  const cli = createCliRunner(store.cli,run,changed)
+  const cli = createCliRunner(store.cli,run,changed,agy)
   const claude = createClaudeDesktop(store,changed,claudeRegistry)
   const readProgress = createChildActivityReader(activityRoots)
   function captureProgress() {
@@ -181,7 +182,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     }
     if (method==='team/follow') {
       const target=store.target(coordinatorId,String(params.threadId ?? ''))
-      if (target && target.provider!=='claude-cli') method='threads/sendToThread'
+      if (target && !isCliProvider(target.provider)) method='threads/sendToThread'
     }
     if (method.startsWith('team/')) return cli.request(method.slice(5),params)
     if (method === 'threads/list') return {threads:store.children(coordinatorId)}
@@ -189,7 +190,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     const threadId = String(params.threadId ?? '')
     const target = store.target(coordinatorId,threadId)
     if (!target) throw new WorkbenchError(403,'未找到本会话绑定的子会话。')
-    if (target.provider==='claude-cli') throw new WorkbenchError(400,'请使用 team.ts follow。')
+    if (isCliProvider(target.provider)) throw new WorkbenchError(400,'请使用 team.ts follow。')
     if (method === 'threads/status') {
       const status = target.provider === 'claude' ? claude.session(store.location(target.projectId),target.sessionId)?.status
         : (await antigravity.session(target.sessionId))?.status
@@ -269,7 +270,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       seen.add(d.sessionId)
       return !inFlight.has(d.messageId)
     })
-    const overdue = all.filter(d=>d.threadId && !inFlight.has(d.messageId) && d.provider!=='claude-cli' && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
+    const overdue = all.filter(d=>d.threadId && !inFlight.has(d.messageId) && !isCliProvider(d.provider) && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
     const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
     if (!pending.length && !bindings.length && !overdue.length) return
     checking = true

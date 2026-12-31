@@ -57,11 +57,23 @@ Replace the IDs with the returned `threadId` and `messageId`. Each distinct requ
 
 The right pane streams public text, then folds the steps when a result arrives. The user can change the model alias and effort for the next turn, subject to account support. The agent stays fixed. Archive preserves the native session ID. Restore reopens the record. Follow-up resumes that exact session in the original working directory. Keep its local session file. A restart does not replay interrupted work. After checking the outcome, the Coordinator can run `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` to close an uncertain request without a retry. This does not approve a result. A workbench restart requires the service to be started again. Windows login startup is not installed.
 
-The Antigravity CLI adapter currently covers argument construction and event parsing only. The existing Antigravity App integration remains separate.
+### Start an Antigravity CLI member
+
+Install [Antigravity CLI](https://antigravity.google/docs/cli/headless/) as the same WSL user running the workbench. Use `agy login` and check `agy login --status`. An existing desktop binding remains independent and does not confirm CLI sign-in.
+
+```sh
+printf '%s' 'Review these two constraints.' | node apps/client/src/team.ts start 'Review' --agy
+node apps/client/src/team.ts result MESSAGE_ID
+printf '%s' 'What is the first constraint?' | node apps/client/src/team.ts follow THREAD_ID
+```
+
+Optionally supply a model and effort after `--agy`. Omit them or use `default` for the CLI defaults. Change next-turn settings in the right pane. The first launch waits for a native conversation ID. Follow-ups resume that exact ID. Use the archive, restore and resolve commands above. Archiving closes the record in Threads only. Without a confirmed ID, the thread cannot resume. Check uncertain deliveries before retrying. Threads never resends them automatically.
+
+Currently limited to text reviews with prompts sent on standard input. Use trusted local environments. Existing hooks and extensions remain under the native clients' control. Codex Desktop acts as Coordinator. Starting a Codex CLI member from the workbench is not supported yet.
 
 ### Project briefing and task review
 
-Open **项目简报** in the center header to see tasks and incoming reports for the current Coordinator. Its badge counts tasks needing attention. Each new dispatch by the bound Coordinator to Claude Code CLI or a connected desktop member starts a task. Each task tracks the owner, requirement version, attempt and original delivery. Existing history stays in place. Old messages and ordinary user chats are not converted to tasks.
+Open **项目简报** in the center header to see tasks and incoming reports for the current Coordinator. Its badge counts tasks needing attention. Each new dispatch by the bound Coordinator to Claude Code CLI, Antigravity CLI or a connected desktop member starts a task. Each task tracks the owner, requirement version, attempt and original delivery. Existing history stays in place. Old messages and ordinary user chats are not converted to tasks.
 
 The commands below are for the bound Coordinator. Reading the brief does not run a model. `brief` shows open tasks, counts, recent acceptances and outstanding notices. `brief AFTER` also returns changes since a sequence number. Start at 0 for history. While `more` is true, use `next` for the next page. Previews show up to 600 characters. Use `task` for the requirements and review history and `result` for the original reply.
 

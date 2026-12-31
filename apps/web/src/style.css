@@ -429,4 +429,5 @@ dialog .error { color: #df5955 }
 #workers [data-activity-status="running"] .activity-steps:empty::before { content: '等待会话返回执行步骤…' }
 
 .detail-head .cli-choice { font-variant: tabular-nums; text-transform: capitalize; color: var(--accent) }
+.detail-head .cli-choice[data-provider="agy-cli"] { min-width: 0; text-transform: none }
 #dialog-form select { background: var(--surface,transparent); color: inherit; font: inherit; padding: 8px; border: 1px solid var(--edge); border-radius: 8px; text-transform: capitalize }

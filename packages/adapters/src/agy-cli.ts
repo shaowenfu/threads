@@ -7,6 +7,7 @@ export type AgyPermissionMode = 'plan' | 'accept-edits' | 'auto'
 
 export type AgyRunOptions = {
   prompt: string
+  inputFormat?: 'stream-json'
   conversationId?: string
   model?: string
   effort?: AgyEffort
@@ -29,6 +30,8 @@ export type AgyUsage = {
   outputTokens?: number
   totalTokens?: number
 }
+
+export type AgyRejection = 'authentication' | 'configuration' | 'rejected'
 
 export type AgyParsedEvent =
   | {
@@ -66,6 +69,7 @@ export type AgyParsedEvent =
       durationMs?: number
       numTurns?: number
       usage?: AgyUsage
+      rejection?: AgyRejection
       error?: string
     }
 
@@ -104,6 +108,17 @@ export function stripTerminalControl(text: string): string {
   return text.replace(ansiPattern, '').replace(controlPattern, '')
 }
 
+export function classifyAgyRejection(value: unknown): Exclude<AgyRejection, 'rejected'> | undefined {
+  if (typeof value !== 'string') return undefined
+  const message = stripTerminalControl(value)
+  if (/^(?:error:\s*)?(?:not (?:signed in|logged into Antigravity|authenticated)|please (?:sign|log) in|authentication (?:required|failed)|unauthenticated)\b/imu.test(message)) {
+    return 'authentication'
+  }
+  if (/^(?:error:\s*)?(?:(?:invalid|unknown|unsupported) (?:model|effort|conversation|flag)|failed to (?:resolve model|load conversation|parse settings)|(?:unknown flag|flag provided but not defined)|workspace (?:requires trust|is not trusted))\b/imu.test(message)) {
+    return 'configuration'
+  }
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -131,11 +146,12 @@ export function buildAgyArgs(options: AgyRunOptions): string[] {
     throw new Error('提示词格式无效。')
   }
   const prompt = options.prompt.trim()
-  if (!prompt || prompt.length > maxPromptChars) {
+  if (!prompt || (options.inputFormat ? options.prompt.length : prompt.length) > maxPromptChars) {
     throw new Error(`提示词不能为空，且最多允许 ${maxPromptChars} 个字符。`)
   }
 
   const args: string[] = ['--output-format', 'stream-json']
+  if (options.inputFormat === 'stream-json') args.push('--input-format', 'stream-json')
 
   if (options.conversationId !== undefined) {
     if (!isValidAgyConversationId(options.conversationId)) {
@@ -173,7 +189,7 @@ export function buildAgyArgs(options: AgyRunOptions): string[] {
     args.push('--disable-slash-commands')
   }
 
-  args.push('-p', prompt)
+  if (!options.inputFormat) args.push('-p', prompt)
   return args
 }
 
@@ -231,18 +247,20 @@ export function classifyAgyTool(name: unknown): {kind: AgyToolCategory; summary:
   }
 }
 
+function conversationIds(outer: Record<string, unknown>, payload: Record<string, unknown>) {
+  return [outer.conversation_id, outer.conversationId, payload.conversation_id, payload.conversationId]
+}
+
 function readConversationId(outer: Record<string, unknown>, payload: Record<string, unknown>): {id?: string; conflict: boolean} {
-  const rawOuter = outer.conversation_id ?? outer.conversationId
-  const rawInner = payload.conversation_id ?? payload.conversationId
-  const outerId = isValidAgyConversationId(rawOuter) ? rawOuter.toLowerCase() : undefined
-  const innerId = isValidAgyConversationId(rawInner) ? rawInner.toLowerCase() : undefined
-  if ((rawOuter !== undefined && !outerId) || (rawInner !== undefined && !innerId)) {
-    return {conflict: true}
+  let id: string | undefined
+  for (const raw of conversationIds(outer, payload)) {
+    if (raw === undefined) continue
+    if (!isValidAgyConversationId(raw)) return {conflict: true}
+    const next = raw.toLowerCase()
+    if (id && id !== next) return {conflict: true}
+    id = next
   }
-  if (outerId && innerId && outerId !== innerId) {
-    return {conflict: true}
-  }
-  return {id: innerId ?? outerId, conflict: false}
+  return {id, conflict: false}
 }
 
 function readStepState(state: unknown): 'active' | 'done' {
@@ -280,7 +298,7 @@ function readToolName(payload: Record<string, unknown>): unknown {
   return toolInfo?.name ?? toolInfo?.tool_name ?? payload.tool_name ?? toolObj?.name
 }
 
-export function createAgyStreamParser(expectedConversationId?: string) {
+export function createAgyStreamParser(expectedConversationId?: string, strictIdentity = false) {
   let pinnedId: string | null = expectedConversationId && isValidAgyConversationId(expectedConversationId)
     ? expectedConversationId.toLowerCase()
     : null
@@ -292,17 +310,20 @@ export function createAgyStreamParser(expectedConversationId?: string) {
   let usage: AgyUsage | null = null
   let invalidLines = 0
   let mismatchedConversation = false
+  let initialized = false
   let resultReceived = false
   let buffer = ''
 
   const stepText = new Map<number, string>()
+  const blockedTextSteps = new Set<number>()
   const steps = new Map<number, AgyTimelineStep>()
   let streamedText = ''
   let confirmedReply = ''
 
-  function verifyIdentity(outer: Record<string, unknown>, payload: Record<string, unknown>): boolean {
+  function verifyIdentity(outer: Record<string, unknown>, payload: Record<string, unknown>, eventName: string): boolean {
     const {id: frameId, conflict} = readConversationId(outer, payload)
-    if (conflict) {
+    if (strictIdentity && mismatchedConversation) return false
+    if (conflict || (strictIdentity && (!frameId || resultReceived || (eventName === 'init' ? initialized : !initialized)))) {
       mismatchedConversation = true
       return false
     }
@@ -324,7 +345,7 @@ export function createAgyStreamParser(expectedConversationId?: string) {
       invalidLines++
       return []
     }
-    if (resultReceived) return []
+    if (resultReceived && !strictIdentity) return []
 
     // 官方格式为 {event: "init"|"step_update"|"result", <event>: {...}}
     const eventName = typeof frame.event === 'string' ? frame.event : ''
@@ -337,9 +358,21 @@ export function createAgyStreamParser(expectedConversationId?: string) {
       invalidLines++
       return []
     }
-    if (!verifyIdentity(frame, payload)) return []
+    // Agy can report an authentication failure before creating or opening a session.
+    if (strictIdentity && !initialized && !resultReceived && !mismatchedConversation &&
+        eventName === 'result' && payload.status === 'ERROR' &&
+        conversationIds(frame, payload).every(id => id === undefined || id === '')) {
+      const rejection = classifyAgyRejection(payload.error)
+      if (rejection) {
+        resultReceived = true
+        status = 'failed'
+        return [{type: 'result', status: 'failed', deduplicated: false, rejection}]
+      }
+    }
+    if (!verifyIdentity(frame, payload, eventName)) return []
 
     if (eventName === 'init') {
+      initialized = true
       status = 'running'
       if (typeof payload.model === 'string' && payload.model.trim()) model = stripTerminalControl(payload.model).trim()
       if (typeof payload.effort === 'string' && payload.effort.trim()) effort = stripTerminalControl(payload.effort).trim()
@@ -363,7 +396,8 @@ export function createAgyStreamParser(expectedConversationId?: string) {
       const stepType = typeof payload.step_type === 'string' ? payload.step_type : ''
 
       if (stepType === 'tool') {
-        const {kind, summary} = classifyAgyTool(readToolName(payload))
+        const tool = readToolName(payload)
+        const {kind, summary} = classifyAgyTool(tool ?? (payload.subagent_info ? 'invoke_subagent' : undefined))
         steps.set(stepIndex, {stepIndex, kind, text: summary, state: stepState})
         return [{type: 'tool', stepIndex, kind, summary, state: stepState}]
       }
@@ -374,9 +408,17 @@ export function createAgyStreamParser(expectedConversationId?: string) {
       }
 
       if (stepType === 'agent_response') {
+        if (blockedTextSteps.has(stepIndex)) return []
         const prev = stepText.get(stepIndex) ?? ''
+        const deltaText = typeof payload.text_delta === 'string' ? stripTerminalControl(payload.text_delta) : ''
+        const fullText = payload.text ?? payload.content
+        if (reasoningTagPattern.test(prev + deltaText) ||
+            (typeof fullText === 'string' && reasoningTagPattern.test(stripTerminalControl(fullText)))) {
+          blockedTextSteps.add(stepIndex)
+          return []
+        }
         const deltaRaw = normalizeText(payload.text_delta)
-        const fullRaw = normalizeText(payload.text ?? payload.content)
+        const fullRaw = normalizeText(fullText)
         let next = prev
         let delta = ''
         if (deltaRaw) {
@@ -409,6 +451,9 @@ export function createAgyStreamParser(expectedConversationId?: string) {
     const hasError = Boolean(payload.error) || payload.is_error === true
     const isSuccess = rawStatus === 'SUCCESS' && !hasError && !mismatchedConversation && Boolean(pinnedId)
     const isCancelled = rawStatus === 'CANCELLED' || rawStatus === 'CANCELED' || rawStatus === 'USER_CANCELED'
+    const rejection = rawStatus === 'ERROR' || rawStatus === 'FAILED'
+      ? classifyAgyRejection(payload.error) ?? 'rejected'
+      : undefined
     const normalizedStatus: 'completed' | 'failed' | 'cancelled' = isSuccess
       ? 'completed'
       : isCancelled
@@ -461,6 +506,7 @@ export function createAgyStreamParser(expectedConversationId?: string) {
       ...(durationMs !== undefined ? {durationMs} : {}),
       ...(numTurns !== undefined ? {numTurns} : {}),
       ...(parsedUsage ? {usage: parsedUsage} : {}),
+      ...(rejection ? {rejection} : {}),
       ...(error ? {error} : {}),
     }]
   }
@@ -483,6 +529,7 @@ export function createAgyStreamParser(expectedConversationId?: string) {
   }
 
   return {
+    get mismatchedConversation() { return mismatchedConversation },
     parseLine,
     push(chunk: string): AgyParsedEvent[] {
       buffer += chunk

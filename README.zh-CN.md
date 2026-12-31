@@ -57,11 +57,23 @@ printf '%s' 'Which item needs clarification?' | node apps/client/src/team.ts fol
 
 右栏实时显示公开文字，结束时自动折叠过程。Agent 固定，用户可修改下一轮的模型和推理等级，实际可用选项取决于账号。归档保留原编号。恢复仅重新打开记录，下一次追问才按原编号继续。请保留原工作目录和 Claude 的本地会话文件。重启不重发执行结果不明的任务。核实后，Coordinator 可用 `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` 结束待核对的派单，不会将其标为成功。电脑重启后需启动工作台服务，本版不设置 Windows 登录启动。
 
-Antigravity CLI 适配目前覆盖参数构造和事件解析，桌面应用沿用原接入方式。
+### 由 Coordinator 新建 Antigravity CLI 会话
+
+在工作台所在的 WSL 用户下安装 [Antigravity CLI](https://antigravity.google/docs/cli/headless/)，用 `agy login` 登录，`agy login --status` 核对。已绑定的桌面会话独立保留，不能据此判断 CLI 登录状态。
+
+```sh
+printf '%s' 'Review these two constraints.' | node apps/client/src/team.ts start 'Review' --agy
+node apps/client/src/team.ts result MESSAGE_ID
+printf '%s' 'What is the first constraint?' | node apps/client/src/team.ts follow THREAD_ID
+```
+
+`--agy` 后可选模型和推理等级，省略或使用 `default` 时沿用 CLI 默认值。右栏可改下一轮设置。首次执行时等待 CLI 报告原生会话编号，追问只按完整编号续接。归档、恢复和中断核对沿用上方命令。归档只关闭 Threads 中的记录。未确认编号时不能续聊，结果不明时须先核对，不自动重发。
+
+当前仅派发文字评审，任务通过标准输入提交。请使用可信的本机环境，现有本机扩展和钩子仍由各自的客户端管理。Codex Desktop 目前担任 Coordinator，尚不支持由工作台新建 Codex CLI 子会话。
 
 ### 项目简报与验收
 
-点击中栏顶部的**项目简报**，查看当前 Coordinator 的任务和成员来信。数字表示需要关注的任务数。由 Coordinator 向 Claude Code CLI 或已接入的桌面成员派发的新任务，都会记录负责人、要求版本、执行次数和原始回执。历史消息和普通用户对话保留原样。
+点击中栏顶部的**项目简报**，查看当前 Coordinator 的任务和成员来信。数字表示需要关注的任务数。由 Coordinator 向 Claude Code CLI、Antigravity CLI 或已接入的桌面成员派发的新任务，都会记录负责人、要求版本、执行次数和原始回执。历史消息和普通用户对话保留原样。
 
 下面的命令供已绑定的 Coordinator 使用。只读查询不调用模型。`brief` 返回未结任务、各状态数量、最近验收结果和未完成的主动来信。`brief AFTER` 另附指定序号以后的变化。从 0 开始可查历史，若 `more` 为真，下一页使用 `next`。简报正文最多预览 600 字，可用 `task` 核对完整要求和验收记录，用 `result` 查询原回信。
 

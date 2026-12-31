@@ -193,7 +193,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
         db.prepare('UPDATE project_tasks SET attempt=? WHERE id=?').run(attempt,id)
       } else {
         db.prepare(`INSERT INTO project_tasks(id,project_id,coordinator_id,thread_id,title,owner,version,attempt)
-          SELECT ?,?,?,t.id,?,CASE WHEN b.provider='claude-cli' THEN 'Claude Code CLI' ELSE t.title END,1,1
+          SELECT ?,?,?,t.id,?,CASE WHEN b.provider IN ('claude-cli','agy-cli') THEN b.session_name ELSE t.title END,1,1
           FROM threads t JOIN child_bindings b ON b.thread_id=t.id WHERE t.id=?`)
           .run(id,projectId,coordinator,title || text.split('\n',1)[0].slice(0,100).toWellFormed(),threadId)
         db.prepare('INSERT INTO task_requirements VALUES (?,?,?)').run(id,version,text)

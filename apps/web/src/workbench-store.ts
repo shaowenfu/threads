@@ -1,4 +1,4 @@
-import {cliTasks,settings} from './cli-tasks.ts'
+import {cliTasks,settings,type CliProvider} from './cli-tasks.ts'
 import {installBrief,projectBrief,type Retry} from './project-brief.ts'
 import {execFileSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
@@ -19,7 +19,7 @@ type Coordinator = {id:string; name:string}
 type Check = {path:string; session:Coordinator; coordinatorId?:string; steerTurn?:string}
 export type Delivery = {
   messageId:string; projectId:string; threadId:string|null; sessionId:string; createdAt:number
-  provider?:ChildProvider|'claude-cli'; delivery:'withdrawn'|'scheduled'|'steering'|'steered'|'native'|'held'|'sent'|'waiting'|'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
+  provider?:ChildProvider|CliProvider; delivery:'withdrawn'|'scheduled'|'steering'|'steered'|'native'|'held'|'sent'|'waiting'|'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
   queueId:string|null; turnId:string|null
 }
 export type DeliveryUpdate = {
@@ -27,11 +27,11 @@ export type DeliveryUpdate = {
 }
 
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number;
-  provider?:ChildProvider|'claude-cli'; sessionId?:string; sessionName?:string; sessionStatus?:string}
+  provider?:ChildProvider|CliProvider; sessionId?:string; sessionName?:string; sessionStatus?:string}
 export type Message = {
   id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
   taskId?:string; taskVersion?:number; stale?:boolean
-  source?:'desktop'; reportStatus?:string; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
+  source?:'desktop'; provider?:ChildProvider|CliProvider; reportStatus?:string; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
 }
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
@@ -120,7 +120,7 @@ function readAction(input: Record<string, unknown>): Action {
     throw new WorkbenchError(400,'此会话不支持这种发送方式。')
   }
   if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
-    threadId:readId(input.threadId,'会话编号'),...settings(input.model,input.effort)}
+    threadId:readId(input.threadId,'会话编号'),model:readText(input.model,'模型',128),effort:readText(input.effort,'推理等级',16)}
   if (type === 'bindCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     sessionId:input.sessionId === null ? null : readId(input.sessionId,'Codex 会话编号')}
   if (type === 'sendCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
@@ -400,7 +400,7 @@ export function openWorkbench(home: string) {
       AND d.delivery IN ('sending','running','unknown')`)
   const boundChildren = `FROM child_bindings b JOIN threads t ON t.id=b.thread_id
     JOIN coordinators c ON c.project_id=t.project_id WHERE c.session_id=?
-    AND (b.provider<>'claude-cli' OR EXISTS (SELECT 1 FROM cli_members x
+    AND (b.provider NOT IN ('claude-cli','agy-cli') OR EXISTS (SELECT 1 FROM cli_members x
       WHERE x.thread_id=t.id AND x.coordinator_id=c.session_id))`
   const listChildren = db.prepare(`SELECT t.id AS threadId,t.title,t.status ${boundChildren} ORDER BY t.rowid`)
   const findTarget = db.prepare(`SELECT t.project_id AS projectId,b.session_id AS sessionId,b.provider ${boundChildren} AND t.id=?`)
@@ -436,7 +436,7 @@ export function openWorkbench(home: string) {
       AND b.session_id=d.session_id AND b.provider=d.provider`
   const activeChildren = db.prepare(`SELECT d.provider,d.session_id AS sessionId,d.message_id AS messageId,d.turn_id AS turnId,
     p.path,a.started_at AS startedAt,d.delivery ${boundActivity}
-    JOIN projects p ON p.id=m.project_id WHERE a.status='running' AND d.provider!='claude-cli'`)
+    JOIN projects p ON p.id=m.project_id WHERE a.status='running' AND d.provider NOT IN ('claude-cli','agy-cli')`)
   const saveSteps = db.prepare(`UPDATE child_activity SET steps=? WHERE message_id=? AND status='running' AND steps<>?
     AND EXISTS (SELECT 1 ${boundActivity} WHERE a.message_id=? AND d.session_id=? AND d.turn_id IS ?)`)
   const claudeTurn = db.prepare(deliveryQuery + `
@@ -483,6 +483,8 @@ export function openWorkbench(home: string) {
     if ('threadId' in action && action.threadId && db.prepare('SELECT 1 FROM cli_members WHERE thread_id=?').get(action.threadId)) {
       const thread = requireThread(projectId,action.threadId)
       if (action.type!=='cliSettings' || thread.status!=='open') throw new WorkbenchError(403,'CLI 子会话由 Coordinator 管理。')
+      const binding=findChild.get(action.threadId)
+      settings(action.model,action.effort,binding?.provider)
       db.prepare('UPDATE cli_members SET model=?,effort=? WHERE thread_id=?').run(action.model,action.effort,action.threadId)
       return {id:action.threadId,changed:true}
     }
@@ -743,7 +745,7 @@ export function openWorkbench(home: string) {
     childDelivery: (sessionId:string) => latestChildDelivery.get(sessionId) as Delivery|undefined,
     children: (coordinatorId:string) => listChildren.all(coordinatorId),
     target(coordinatorId:string, threadId:string) {
-      return findTarget.get(coordinatorId,threadId) as {projectId:string;sessionId:string;provider:ChildProvider|'claude-cli'}|undefined
+      return findTarget.get(coordinatorId,threadId) as {projectId:string;sessionId:string;provider:ChildProvider|CliProvider}|undefined
     },
     // Only the private child connection can provide a reporter. The HTTP
     // request parser deliberately accepts neither reporter nor a target override.
@@ -855,7 +857,7 @@ export function openWorkbench(home: string) {
           ORDER BY m.rowid
         `).all() as (Omit<Message,'images'|'activity'|'pictures'|'stale'> & {projectId:string;stale:number|null})[]
         for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
-          byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery}:{})} : thread)
+          byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId:provider==='agy-cli' && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery}:{})} : thread)
         }
         const pictures = new Map<string,string[]>()
         for (const row of db.prepare('SELECT message_id,name FROM pasted_images ORDER BY rowid').all()) {
@@ -869,14 +871,14 @@ export function openWorkbench(home: string) {
         // Mirror one durable answer to the originating coordinator. This never
         // queues a model turn, and a different coordinator cannot inherit it.
         for (const row of db.prepare(`SELECT m.id,m.project_id,coalesce(r.text,d.error) AS text,
-            coalesce(r.created_at,a.completed_at,m.created_at) AS created_at,t.title,d.delivery,
+            coalesce(r.created_at,a.completed_at,m.created_at) AS created_at,t.title,d.delivery,d.provider,
             x.task_id,x.version,(x.version<>p.version OR x.attempt<>p.attempt) AS stale FROM coordinator_requests cr
             JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
             LEFT JOIN task_attempts x ON x.message_id=m.id LEFT JOIN project_tasks p ON p.id=x.task_id
             LEFT JOIN messages r ON r.id=d.reply_id LEFT JOIN child_activity a ON a.message_id=m.id
             JOIN threads t ON t.id=m.thread_id JOIN coordinators c ON c.project_id=t.project_id
-            WHERE d.provider='claude-cli' AND c.session_id=cr.coordinator_id AND (r.id IS NOT NULL OR d.error IS NOT NULL)`).all()) {
-          byId.get(String(row.project_id))?.messages.push({id:'report-'+row.id,threadId:null,kind:'report',
+            WHERE d.provider IN ('claude-cli','agy-cli') AND c.session_id=cr.coordinator_id AND (r.id IS NOT NULL OR d.error IS NOT NULL)`).all()) {
+          byId.get(String(row.project_id))?.messages.push({id:'report-'+row.id,threadId:null,kind:'report',provider:row.provider as CliProvider,
             text:String(row.text),createdAt:Number(row.created_at),sessionName:String(row.title),reportStatus:String(row.delivery),
             ...(row.task_id?{taskId:String(row.task_id),taskVersion:Number(row.version),stale:!!row.stale}:{})})
         }
