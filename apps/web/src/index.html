@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Threads</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar" aria-label="工作区">
+      <header class="brand"><img src="/icon.svg" width="28" height="28" alt=""><strong>Threads</strong>
+        <button class="icon" data-action="left" title="收起侧栏" aria-label="收起侧栏"><svg><use href="/icons.svg#panel"/></svg></button>
+      </header>
+      <nav class="nav" aria-label="常用操作">
+        <button data-action="search"><svg><use href="/icons.svg#search"/></svg>搜索<kbd>Ctrl K</kbd></button>
+        <button data-action="board"><svg><use href="/icons.svg#board"/></svg>任务看板</button>
+      </nav>
+      <div class="sidebar-body">
+        <div class="section-title">项目<button class="icon" data-action="project-new" title="新建项目" aria-label="新建项目"><svg><use href="/icons.svg#plus"/></svg></button></div>
+        <nav id="projects" aria-label="项目列表"></nav>
+        <div class="section-title env-title">环境</div>
+        <nav id="environments" aria-label="环境列表"></nav>
+      </div>
+      <footer class="sidebar-foot">
+        <button data-action="settings"><svg><use href="/icons.svg#gear"/></svg>设置</button>
+        <button class="icon" id="theme" data-action="theme" aria-label="切换外观" title="切换外观"></button>
+      </footer>
+    </aside>
+    <button class="shade" aria-label="关闭导航" data-action="dismiss"></button>
+    <main>
+      <header class="topbar">
+        <button class="icon show-left" data-action="left" title="项目与环境" aria-label="项目与环境"><svg><use href="/icons.svg#panel"/></svg></button>
+        <div id="breadcrumb"></div>
+        <div class="spacer"></div>
+        <button class="icon" data-action="history" title="项目动态" aria-label="项目动态"><svg><use href="/icons.svg#history"/></svg></button>
+        <button class="icon" data-action="right" title="子会话面板" aria-label="子会话面板"><svg><use href="/icons.svg#right"/></svg></button>
+      </header>
+      <div id="center" class="empty">
+        <div class="welcome">
+          <img src="/art.svg" alt="" width="416" height="158">
+          <h1>今天想推进什么？</h1>
+          <div id="context"></div>
+        </div>
+        <section id="timeline" class="timeline" aria-label="Coordinator 记录" aria-live="polite"></section>
+        <div id="write"></div>
+      </div>
+    </main>
+    <aside id="workers" aria-label="子会话面板"></aside>
+  </div>
+  <dialog id="modal" aria-labelledby="dialog-title"></dialog>
+  <div role="status" id="toast" hidden></div>
+</body>
+</html>

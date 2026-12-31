@@ -1,0 +1,472 @@
+const $ = selector => document.querySelector(selector)
+const app = $('#app'), modal = $('#modal')
+const icon = name => `<svg aria-hidden="true"><use href="/icons.svg#${name}"/></svg>`
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+})[c])
+const button = (action, symbol, label, id = '') =>
+  `<button type="button" class="icon" title="${label}" aria-label="${label}" data-action="${action}" data-id="${id}">${icon(symbol)}</button>`
+const text = value => `<span class="truncate">${esc(value)}</span>`
+const status = t => `<span class="status ${t.status}">${icon(t.status)}</span>`
+const isMobile = () => matchMedia('(max-width: 900px)').matches
+const verbs = {created: '创建了子会话', done: '标记为已完成', reopened: '重新打开了子会话'}
+const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
+function stamp(time) {
+  const d = new Date(time), label = dateTime.format(d)
+  return `<time title="${label}">${d.toDateString() === new Date().toDateString() ? label.slice(-5) : label}</time>`
+}
+
+let state, project, active = null, target = null, filter = 'all', timer, connected = false
+let projectId = sessionStorage.getItem('project')
+let threadId = sessionStorage.getItem('thread')
+const draftKey = (id = '') => 'draft:' + projectId + ':' + id
+const theme = () => document.documentElement.dataset.theme
+function setTheme(value) {
+  document.documentElement.dataset.theme = value
+  $('#theme').innerHTML = icon(value === 'dark' ? 'sun' : 'moon')
+  localStorage.setItem('theme', value)
+}
+setTheme(localStorage.getItem('theme') === 'dark' ? 'dark' : 'light')
+function notify(message) {
+  const toast = $('#toast')
+  toast.textContent = message
+  toast.hidden = false
+  clearTimeout(timer)
+  timer = setTimeout(() => toast.hidden = true, 3300)
+}
+function connection(ok) {
+  connected = ok
+  app.classList.toggle('offline', !ok)
+  document.querySelectorAll('.connection').forEach(el => {
+    el.title = ok ? '工作台服务已连接' : '工作台断开，正在重新连接'
+    el.setAttribute('aria-label', el.title)
+  })
+}
+async function refresh() {
+  const response = await fetch('/api/state', {cache:'no-store'})
+  if (!response.ok) throw Error('无法加载工作台')
+  const next = await response.json()
+  if (state && next.version <= state.version) return
+  state = next
+  render()
+}
+const pending = new Map()
+async function change(type, details) {
+  const key = JSON.stringify({type, projectId, ...details})
+  const requestId = pending.get(key) || crypto.randomUUID()
+  pending.set(key, requestId)
+  const response = await fetch('/api/action', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({type, projectId, ...details, requestId})
+  })
+  const result = await response.json()
+  if (!response.ok) throw Error(result.error || '操作失败')
+  await refresh()
+  pending.delete(key)
+  return result.id
+}
+function select(id, child = null, reveal = false) {
+  const switched = projectId !== id
+  if (switched) {
+    target = null
+    filter = 'all'
+  }
+  projectId = id
+  threadId = child
+  app.classList.remove('show-nav', 'expanded', 'show-workers')
+  if (child || reveal) {
+    app.classList.remove('hide-workers')
+    app.classList.add('show-workers')
+  }
+  if (modal.open) modal.close()
+  render()
+}
+function render() {
+  project = state.projects.find(p => p.id === projectId) || state.projects[0]
+  projectId = project.id
+  sessionStorage.setItem('project', projectId)
+  active = project.threads.find(t => t.id === threadId)
+  threadId = active?.id || null
+  if (threadId) sessionStorage.setItem('thread', threadId)
+  else sessionStorage.removeItem('thread')
+  target = sessionStorage.getItem('target:' + projectId)
+  if (!project.threads.some(t => t.id === target)) target = null
+  document.title = project.name === 'Threads' ? 'Threads · Coordinator' : project.name + ' · Threads'
+  $('#projects').innerHTML = state.projects.map(p => `
+    <div class="project-row ${p.id === projectId ? 'selected' : ''}">
+      <button data-action="project" data-id="${p.id}" title="${esc(p.path || p.name)}">${icon('folder')}${text(p.name)}</button>
+      ${button('edit','dots','项目设置',p.id)}
+    </div>`).join('')
+  const envs = new Map(state.projects.map(p => [p.environment, p.id]))
+  $('#environments').innerHTML = [...envs].map(([env,id]) => `
+    <button data-action="environment" data-id="${id}">${icon('terminal')}${text(env)}
+      ${env === project.environment ? '<i class="connection"></i>' : ''}</button>`).join('')
+  $('#breadcrumb').innerHTML = `<button data-action="edit">${icon('folder')}${text(project.name)}</button>
+    <span class="slash">/</span><strong>Coordinator</strong>`
+  $('#context').innerHTML = `<button data-action="edit" title="${esc(project.path || '项目设置')}">${icon('folder')}${text(project.name)}</button>
+    ${project.branch ? `<span>·</span><button data-action="edit">${icon('branch')}${text(project.branch)}</button>` : ''}`
+  const entries = project.messages.filter(m => !m.threadId || m.kind !== 'message')
+  $('#center').classList.toggle('empty', !entries.length)
+  feed($('#timeline'), entries)
+  composer($('#write'))
+  renderWorkers()
+  connection(connected)
+}
+function feed(el, entries) {
+  const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 60 || el.dataset.project !== projectId
+  el.dataset.project = projectId
+  const last = el.lastElementChild?.dataset.entry
+  if (last === entries.at(-1)?.id && el.childElementCount === entries.length) return
+  const start = last && entries[el.childElementCount - 1]?.id === last ? el.childElementCount : 0
+  if (!start) el.replaceChildren()
+  el.insertAdjacentHTML('beforeend', entries.slice(start).map(m => {
+    if (m.kind === 'message') return `
+      <article class="note" data-entry="${m.id}">
+        <div class="line"><strong>我</strong>${stamp(m.createdAt)}${button('copy','copy','复制',m.id)}</div>
+        <div class="bubble">${esc(m.text)}</div>
+      </article>`
+    const t = project.threads.find(t => t.id === m.threadId)
+    return `<article class="event" data-entry="${m.id}">
+      <div class="line"><img src="/icon.svg" width="19" height="19" alt=""><strong>Coordinator</strong>${stamp(m.createdAt)}</div>
+      <button data-action="thread" data-id="${t.id}">${status(t)}<small>${verbs[m.kind]}</small>${text(t.title)}${icon('back')}</button>
+    </article>`
+  }).join(''))
+  if (atEnd) el.scrollTop = el.scrollHeight
+}
+function composer(el, id = '') {
+  const key = draftKey(id)
+  const dest = project.threads.find(t => t.id === target)
+  const main = !id
+  if (el.dataset.key !== key) {
+    el.dataset.key = key
+    el.innerHTML = `
+      <form class="composer" data-thread="${id}">
+        <div class="target"></div>
+        <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}" placeholder="${main ? '记录想法或任务，输入 @ 指定子会话…' : '写给这个子会话…'}"></textarea>
+        <div class="tools">
+          ${main ? button('create','plus','创建子会话') + button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
+          <button type="button" class="mode" data-action="settings">${icon('pc')}本地记录${icon('down')}</button>
+          <button class="send" type="submit" aria-label="保存消息" title="Enter 保存，Shift + Enter 换行">${icon('arrow')}</button>
+        </div>
+      </form>
+      ${main ? `<div class="suggestions">
+        <button data-action="create">${icon('thread')}新建子会话</button>
+        <button data-action="split">${icon('fork')}拆分任务</button>
+        <button data-action="board">${icon('board')}查看看板</button>
+      </div>` : ''}`
+    const area = el.querySelector('textarea')
+    area.value = sessionStorage.getItem(key) || ''
+    updateComposer(area)
+  }
+  if (main) el.querySelector('.target').innerHTML = dest
+    ? `<button type="button" data-action="unmention" title="取消指定子会话">@${text(dest.title)}${icon('x')}</button>` : ''
+}
+function updateComposer(area) {
+  const form = area.form
+  form.querySelector('.send').disabled = !area.value.trim() || form.dataset.busy === 'yes'
+  sessionStorage.setItem(draftKey(form.dataset.thread), area.value)
+}
+function rows(threads) {
+  return threads.map(t => {
+    const latest = project.messages.findLast(m => m.threadId === t.id)
+    return `<button class="thread-row" data-action="thread" data-id="${t.id}">
+      <span class="line">${status(t)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
+      <span class="preview">${esc(latest?.kind === 'message' ? latest.text : (t.status === 'open' ? '待处理' : '已完成'))}</span></button>`
+  }).join('')
+}
+function renderWorkers() {
+  const pane = $('#workers')
+  const threads = [...project.threads].reverse()
+  const close = button('dismiss','x','关闭子会话面板')
+  if (!active) {
+    pane.dataset.view = ''
+    const list = threads.filter(t => filter === 'all' || t.status === filter)
+    pane.innerHTML = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
+      <div class="spacer"></div>${button('create','plus','新建子会话')}<span class="mobile">${close}</span></header>
+      ${threads.length ? `<nav class="tabs">${[['all','全部'],['open','待处理'],['done','已完成']].map(([value,label]) =>
+        `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label}</button>`).join('')}</nav>
+        <div class="thread-list">${rows(list) || '<p class="hint">没有符合条件的子会话</p>'}</div>`
+      : `<div class="worker-empty">
+        <div class="sketch"><i></i><b><em></em></b></div>
+        <strong>还没有子会话</strong>
+        <p>把任务拆开，在这里分别跟进</p>
+        <button class="secondary" data-action="create">${icon('plus')}新建子会话</button>
+      </div>`}`
+    return
+  }
+  const key = active.id + ':' + active.status
+  const done = active.status === 'done'
+  if (pane.dataset.view !== key) {
+    pane.dataset.view = key
+    pane.innerHTML = `<header class="topbar">
+      ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
+      <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
+      </header><div class="detail-head"><h2>${esc(active.title)}</h2>
+      <div class="line">${status(active)}${done ? '已完成' : '待处理'}
+        <button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>
+      </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
+      <div class="child-write"></div>`
+    if (!done) composer(pane.querySelector('.child-write'), active.id)
+  }
+  const notes = project.messages.filter(m => m.kind === 'message' && m.threadId === active.id)
+  const log = pane.querySelector('.timeline')
+  feed(log, notes)
+  log.classList.toggle('no-messages', !notes.length)
+}
+
+function dialog(title, body, submit, action) {
+  modal.className = ''
+  modal.innerHTML = `<header><h2 id="dialog-title">${title}</h2>${button('cancel','x','关闭')}</header>
+    ${submit ? `<form id="dialog-form">${body}<p class="error" role="alert"></p>
+      <footer><button type="button" class="secondary" data-action="cancel">取消</button><button class="primary" type="submit">${submit}</button></footer>
+    </form>` : body}`
+  if (!modal.open) modal.showModal()
+  modal.querySelector('input, textarea')?.focus()
+  if (action) $('#dialog-form').onsubmit = async e => {
+    e.preventDefault()
+    const form = e.currentTarget
+    const submit = form.querySelector('[type=submit]')
+    if (submit.disabled) return
+    submit.disabled = true
+    try {
+      await action(Object.fromEntries(new FormData(form)))
+      if (form.isConnected) modal.close()
+    } catch (error) { form.querySelector('.error').textContent = error.message }
+    finally { submit.disabled = false }
+  }
+}
+function projectForm(p) {
+  dialog(p ? '项目设置' : '新建项目', `
+    <label>项目名称<input name="name" maxlength="200" value="${esc(p?.name)}" required placeholder="项目名称"></label>
+    <label>本机目录<input name="path" maxlength="4096" value="${esc(p?.path)}" placeholder="绝对路径，可留空"></label>
+    <label>环境标签<input name="environment" maxlength="100" value="${esc(p?.environment)}" placeholder="默认使用本机环境"></label>
+    <p>目录用于显示当前 Git 分支，工作台不会修改项目文件。</p>`,
+  p ? '保存' : '创建项目', async fields => {
+    const id = await change(p ? 'editProject' : 'createProject', {...fields, projectId:p?.id})
+    if (!p) select(id)
+  })
+}
+function createThread(initial = '') {
+  dialog('新建子会话', `<label>任务名称<input required name="title" maxlength="200" placeholder="例如，检查页面在窄屏下的布局"></label>
+    <label>任务说明<textarea name="text" rows="4" maxlength="32000" placeholder="补充目标和要求（可选）">${esc(initial)}</textarea></label>`,
+  '创建子会话', async fields => {
+    const id = await change('createThread', fields)
+    filter = 'all'
+    if (initial) clearMain()
+    select(projectId, id)
+  })
+}
+function clearMain() {
+  target = null
+  sessionStorage.removeItem('target:' + projectId)
+  const input = $('#write textarea')
+  input.value = ''
+  updateComposer(input)
+  composer($('#write'))
+}
+function splitTasks() {
+  const draft = $('#write textarea').value
+  dialog('拆分任务', `<label>每行创建一个子会话，最多 12 个<textarea rows="6" required name="tasks"
+    placeholder="设计工作台布局&#10;验证会话恢复">${esc(draft)}</textarea></label><p>确认后会分别列在右侧，等待你跟进。</p>`,
+  '创建子会话', async ({tasks}) => {
+    const titles = tasks.split('\n').map(s => s.trim()).filter(Boolean)
+    await change('split', {titles})
+    clearMain()
+    filter = 'all'
+    select(projectId, null, true)
+    notify(`已创建 ${titles.length} 个子会话`)
+  })
+}
+function search() {
+  dialog('搜索', '<input id="query" type="search" placeholder="搜索项目、子会话和消息" aria-label="搜索工作台"><div id="results" class="results"></div>')
+  const query = $('#query')
+  query.oninput = () => {
+    const term = query.value.trim().toLocaleLowerCase()
+    const matches = []
+    for (const p of state.projects) {
+      const add = (label, description, id = '', message = '') => {
+        if (matches.length === 60 || !label.toLocaleLowerCase().includes(term)) return
+        matches.push(`<button data-action="result" data-id="${p.id}" data-child="${id}" data-entry="${message}">
+          ${icon(message || id ? 'thread' : 'folder')}<span>${text(label)}<small>${esc(description)}</small></span></button>`)
+      }
+      add(p.name, p.environment)
+      for (const t of p.threads) add(t.title, p.name, t.id)
+      if (term) for (const m of p.messages.toReversed()) {
+        if (m.kind === 'message') add(m.text, p.name + ' / ' + (p.threads.find(t => t.id === m.threadId)?.title || 'Coordinator'), m.threadId || '', m.id)
+      }
+    }
+    $('#results').innerHTML = matches.join('') || '<p class="hint">没有找到相关内容</p>'
+  }
+  query.oninput()
+}
+function board() {
+  dialog('任务看板', `<div class="board">${[['open','待处理'],['done','已完成']].map(([key,label]) => {
+    const list = project.threads.filter(t => t.status === key).reverse()
+    return `<section><div class="line">${label}<span class="count">${list.length}</span></div>
+      ${rows(list) || '<p class="hint">暂无任务</p>'}</section>`
+  }).join('')}</div><footer><button class="primary" data-action="create">${icon('plus')}新建子会话</button></footer>`)
+  modal.className = 'wide'
+}
+function mention() {
+  const threads = project.threads.filter(t => t.status === 'open')
+  dialog('指定子会话', `<p>输入框里的内容将保存到选中的子会话。</p>
+    <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${status(t)}${text(t.title)}</button>`).join('')}
+    <button data-action="create">${icon('plus')}新建子会话</button></div>`)
+}
+function settings() {
+  dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
+    <div class="setting"><span>外观</span><button class="secondary" data-action="theme">${theme() === 'dark' ? '切换到浅色' : '切换到深色'}</button></div>
+    <div class="setting"><span>消息模式</span><span>本地记录</span></div>
+    <p>消息和任务保存在本机。当前未接入 AI，不会自动回复或执行任务。</p>
+    <p>Enter 保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。</p>`)
+}
+function toggleWorkers() {
+  if (isMobile()) app.classList.toggle('show-workers')
+  else {
+    app.classList.remove('expanded')
+    app.classList.toggle('hide-workers')
+  }
+}
+async function handle(action, el) {
+  const {id, child, entry} = el.dataset
+  switch (action) {
+    case 'left': app.classList.toggle(isMobile() ? 'show-nav' : 'hide-nav'); break
+    case 'right': toggleWorkers(); break
+    case 'dismiss':
+      app.classList.remove('show-nav','show-workers','expanded')
+      if (active && el.closest('#workers')) select(projectId)
+      break
+    case 'theme':
+      setTheme(theme() === 'dark' ? 'light' : 'dark')
+      if (modal.open) settings()
+      break
+    case 'cancel': modal.close(); break
+    case 'settings': settings(); break
+    case 'project-new': projectForm(); break
+    case 'edit': projectForm(id ? state.projects.find(p => p.id === id) : project); break
+    case 'project': select(id); break
+    case 'environment': {
+      const env = state.projects.find(p => p.id === id).environment
+      dialog('环境中的项目', `<p>${esc(env)}</p><div class="results">${state.projects.filter(p => p.environment === env).map(p =>
+        `<button data-action="result" data-id="${p.id}">${icon('folder')}${text(p.name)}</button>`).join('')}</div>`)
+      break
+    }
+    case 'board': board(); break
+    case 'search': search(); break
+    case 'history':
+      dialog('项目动态', `<div class="results">${project.messages.toReversed().slice(0,100).map(m => `
+        <button data-action="result" data-id="${projectId}" data-child="${m.threadId || ''}" data-entry="${m.id}">
+          ${icon(m.threadId ? 'thread' : 'layers')}${text((verbs[m.kind] || '') + ' ' + m.text)}${stamp(m.createdAt)}</button>`).join('') || '<p class="hint">还没有项目动态</p>'}</div>`)
+      break
+    case 'result': {
+      select(id, child || null)
+      const item = entry && app.querySelector(`[data-entry="${entry}"]`)
+      if (item) {
+        item.scrollIntoView({block:'center'})
+        item.classList.remove('highlight')
+        requestAnimationFrame(() => item.classList.add('highlight'))
+      }
+      break
+    }
+    case 'create': createThread(el.closest('.composer') ? $('#write textarea').value : ''); break
+    case 'split': splitTasks(); break
+    case 'mention': mention(); break
+    case 'target':
+    case 'unmention':
+      target = id || null
+      if (target) sessionStorage.setItem('target:' + projectId, target)
+      else sessionStorage.removeItem('target:' + projectId)
+      modal.close()
+      composer($('#write'))
+      $('#write textarea').focus()
+      break
+    case 'thread': select(projectId, id); break
+    case 'list': select(projectId, null, true); break
+    case 'filter': filter = id; renderWorkers(); break
+    case 'expand':
+      el.innerHTML = icon(app.classList.toggle('expanded') ? 'shrink' : 'expand')
+      break
+    case 'status':
+      await change('setStatus', {threadId, status: active.status === 'open' ? 'done' : 'open'})
+      break
+    case 'copy':
+      await navigator.clipboard.writeText(project.messages.find(m => m.id === id).text)
+      notify('已复制')
+      break
+  }
+}
+
+document.addEventListener('click', event => {
+  const el = event.target.closest('[data-action]')
+  if (!el || el.disabled) return
+  handle(el.dataset.action, el).catch(error => notify(error.message))
+})
+modal.addEventListener('click', e => {
+  if (e.target !== modal) return
+  const rect = modal.getBoundingClientRect()
+  if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) modal.close()
+})
+document.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !modal.open && state) {
+    e.preventDefault()
+    search()
+  } else if (e.key === 'Escape' && !modal.open) {
+    app.classList.remove('show-nav','show-workers','expanded')
+  } else if (e.target.matches('.composer textarea') && e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault()
+    e.target.form.requestSubmit()
+  }
+})
+app.addEventListener('input', e => {
+  if (!e.target.matches('.composer textarea')) return
+  if (!e.isComposing && e.target.value === '@' && !e.target.form.dataset.thread) {
+    e.target.value = ''
+    mention()
+  }
+  updateComposer(e.target)
+})
+app.addEventListener('submit', async e => {
+  e.preventDefault()
+  const form = e.target, area = form.querySelector('textarea')
+  if (!area.value.trim() || form.dataset.busy === 'yes') return
+  const child = form.dataset.thread || target
+  if (child && project.threads.find(t => t.id === child)?.status === 'done') {
+    notify('子会话已完成。请先重新打开，或取消指定。')
+    return
+  }
+  const savedProject = projectId, key = draftKey(form.dataset.thread)
+  const value = area.value
+  form.dataset.busy = 'yes'
+  updateComposer(area)
+  try {
+    await change('message', {threadId: child, text:value})
+    if (sessionStorage.getItem(key) === value) sessionStorage.removeItem(key)
+    if (!form.isConnected || savedProject !== projectId) return
+    if (area.value === value) area.value = ''
+    if (!form.dataset.thread && child) {
+      target = null
+      sessionStorage.removeItem('target:' + projectId)
+      select(projectId, child)
+    }
+    const log = $(child ? '#workers .timeline' : '#timeline')
+    if (log) log.scrollTop = log.scrollHeight
+  } catch (error) { notify(error.message) }
+  finally {
+    form.dataset.busy = 'no'
+    if (form.isConnected) updateComposer(area)
+  }
+})
+
+const events = new EventSource('/api/events')
+function load() {
+  refresh().catch(() => {
+    connection(false)
+    notify('连接工作台失败，正在重试…')
+    setTimeout(load, 3000)
+  })
+}
+events.onopen = () => { connection(true); load() }
+events.onmessage = load
+events.onerror = () => connection(false)
+load()

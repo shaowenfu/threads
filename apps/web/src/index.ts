@@ -1,2 +1,180 @@
-// 管理界面。显示项目、会话、在线状态和消息，提供人工管理入口。
-export {}
+import {constants} from 'node:fs'
+import {open} from 'node:fs/promises'
+import {createServer} from 'node:http'
+import type {IncomingMessage, ServerResponse} from 'node:http'
+import {homedir} from 'node:os'
+import {join} from 'node:path'
+import {WorkbenchError, openWorkbench} from './workbench-store.ts'
+
+const assets = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/index.html', ['index.html', 'text/html; charset=utf-8']],
+  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+  ['/icon.svg', ['icon.svg', 'image/svg+xml']],
+  ['/icons.svg', ['icons.svg', 'image/svg+xml']],
+  ['/art.svg', ['art.svg', 'image/svg+xml']],
+])
+const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const maxRequestBytes = 256 * 1024
+
+function sendJson(response: ServerResponse, status: number, data: unknown) {
+  response.writeHead(status, {'Content-Type': 'application/json; charset=utf-8'})
+  response.end(JSON.stringify(data))
+}
+
+function checkHost(request: IncomingMessage) {
+  const host = request.headers.host?.toLowerCase()
+  const suffix = request.socket.localPort === 80 ? '' : `:${request.socket.localPort}`
+  if (host !== `localhost${suffix}` && host !== `127.0.0.1${suffix}`) {
+    throw new WorkbenchError(403, '请通过工作台的本机地址访问。')
+  }
+  return `http://${host}`
+}
+
+function checkOrigin(request: IncomingMessage, origin: string) {
+  const sentOrigin = request.headers.origin
+  const site = request.headers['sec-fetch-site']
+  if ((site && site !== 'same-origin' && site !== 'none') ||
+    (sentOrigin !== undefined && sentOrigin !== origin) ||
+    (request.method === 'POST' && sentOrigin !== origin)) {
+    throw new WorkbenchError(403, '此操作只能从工作台页面发起。')
+  }
+}
+
+async function readJson(request: IncomingMessage, response: ServerResponse): Promise<unknown> {
+  if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(request.headers['content-type'] ?? '')) {
+    throw new WorkbenchError(415, '请使用 UTF-8 JSON 提交操作。')
+  }
+  if (Number(request.headers['content-length']) > maxRequestBytes) {
+    response.setHeader('Connection', 'close')
+    throw new WorkbenchError(413, '操作内容过大。')
+  }
+
+  const chunks: Buffer[] = []
+  let bytes = 0
+  for await (const chunk of request.iterator({destroyOnReturn: false}) as AsyncIterable<Buffer>) {
+    bytes += chunk.length
+    if (bytes > maxRequestBytes) {
+      response.setHeader('Connection', 'close')
+      request.resume()
+      throw new WorkbenchError(413, '操作内容过大。')
+    }
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(Buffer.concat(chunks, bytes)))
+  } catch {
+    throw new WorkbenchError(400, '无法读取 JSON 操作。')
+  }
+}
+
+async function serveAsset(response: ServerResponse, method: string | undefined, name: string, contentType: string) {
+  try {
+    const file = await open(new URL(name, import.meta.url), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = await file.stat()
+      if (!info.isFile() || info.nlink !== 1) throw new WorkbenchError(404, '找不到此页面。')
+      const body = method === 'HEAD' ? undefined : await file.readFile()
+      response.writeHead(200, {'Content-Type': contentType, 'Content-Length': body?.length ?? info.size})
+      response.end(body)
+    } finally {
+      await file.close()
+    }
+  } catch (error) {
+    if (['ENOENT', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+      throw new WorkbenchError(404, '找不到此页面。')
+    }
+    throw error
+  }
+}
+
+export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench')) {
+  const store = openWorkbench(home)
+  const subscribers = new Set<ServerResponse>()
+  function notifySubscribers(frame: string) {
+    for (const subscriber of subscribers) {
+      if (!subscriber.write(frame)) subscriber.destroy()
+    }
+  }
+
+  const server = createServer(async (request, response) => {
+    response.setHeader('Content-Security-Policy', contentPolicy)
+    response.setHeader('X-Content-Type-Options', 'nosniff')
+    response.setHeader('Referrer-Policy', 'no-referrer')
+    response.setHeader('Cache-Control', 'no-store')
+    try {
+      const origin = checkHost(request)
+      const path = request.url?.split('?', 1)[0] ?? ''
+      if (path === '/api/state' || path === '/api/action' || path === '/api/events') {
+        checkOrigin(request, origin)
+      }
+      if (request.method === 'GET' && path === '/api/state') {
+        sendJson(response, 200, store.state())
+        return
+      }
+      if (request.method === 'POST' && path === '/api/action') {
+        const action = await readJson(request, response)
+        const {id, changed} = store.action(action)
+        sendJson(response, 200, {id})
+        if (changed) notifySubscribers('data: change\n\n')
+        return
+      }
+      if (request.method === 'GET' && path === '/api/events') {
+        response.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8'})
+        response.on('close', () => subscribers.delete(response))
+        subscribers.add(response)
+        response.write(': connected\n\n')
+        return
+      }
+      const asset = assets.get(path)
+      if (asset && (request.method === 'GET' || request.method === 'HEAD')) {
+        await serveAsset(response, request.method, asset[0], asset[1])
+        return
+      }
+      throw new WorkbenchError(404, '找不到此页面。')
+    } catch (error) {
+      if (response.destroyed || response.headersSent) return
+      if (error instanceof WorkbenchError) sendJson(response, error.status, {error: error.message})
+      else sendJson(response, 500, {error: '工作台暂时无法处理此操作。'})
+    }
+  })
+
+  const heartbeat = setInterval(() => notifySubscribers(': keepalive\n\n'), 20_000)
+  heartbeat.unref()
+  server.once('close', () => {
+    clearInterval(heartbeat)
+    store.close()
+  })
+
+  return {
+    server,
+    close() {
+      for (const subscriber of subscribers) subscriber.end()
+      server.close()
+    },
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const port = Number(process.env.PORT ?? 4317)
+    if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('PORT 必须是有效端口。')
+    const {server, close} = createWorkbenchServer()
+    server.once('error', error => {
+      const code = (error as NodeJS.ErrnoException).code
+      console.error(code === 'EADDRINUSE' ? `端口 ${port} 已被占用。` : '无法启动工作台。')
+      process.exitCode = 1
+      close()
+    })
+    server.listen(port, '127.0.0.1', () => {
+      const address = server.address()
+      if (address && typeof address !== 'string') console.log(`Threads 工作台 http://127.0.0.1:${address.port}`)
+    })
+    process.once('SIGINT', close)
+    process.once('SIGTERM', close)
+  } catch (error) {
+    console.error(error instanceof WorkbenchError ? error.message : '无法打开工作台数据或启动服务。')
+    process.exitCode = 1
+  }
+}

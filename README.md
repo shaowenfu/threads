@@ -4,7 +4,20 @@
 
 Threads aims to let people and AI sessions communicate across coding tools. Each conversation needs its own identity, even when several run in the same app.
 
-**Rebuild status** — The repository contains the TypeScript project layout and checks. Registration, messaging, desktop integrations and the web interface are still planned. There is no application to launch yet.
+## Local workbench
+
+Run these commands at the repository root with Node.js 24 and npm.
+
+```sh
+npm ci
+npm start
+```
+
+Open [localhost:4317](http://localhost:4317) or [127.0.0.1:4317](http://127.0.0.1:4317). One process serves the page, local API and live updates. It listens only on IPv4 loopback. Keep it running while you work, or run the same command under your user service manager. Set `PORT` to change the port.
+
+Threads opens its own repository first. Choose a project on the left, enter one task per line in the center and click **拆分任务** to create up to 12 conversations. Open one on the right, save a note, mark it complete or reopen it. Use **@** to direct a note to a specific conversation and **Ctrl+K** to search. Environment labels group projects. They do not connect to remote machines.
+
+The workbench currently saves notes and task changes locally. It does not launch AI agents or send messages to external apps. Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
 
 ## Where the code belongs
 
@@ -17,7 +30,7 @@ Threads aims to let people and AI sessions communicate across coding tools. Each
 | [packages/adapters](packages/adapters) | Handle Codex and Antigravity session details separately |
 | [packages/mcp](packages/mcp) | Expose communication tools to AI sessions |
 | [packages/coordinator](packages/coordinator) | Assign tasks and collect results |
-| [tests](tests) | Verify the workspace layout and local dependencies |
+| [tests](tests) | Verify workspaces and the local workbench |
 
 ## Check the project
 
@@ -28,7 +41,7 @@ npm ci
 npm run check
 ```
 
-The check runs TypeScript and seven workspace tests. It does not start a model or connect to an account.
+The check runs TypeScript and local tests. It does not start a model or connect to an account.
 
 ## Previous version
 
