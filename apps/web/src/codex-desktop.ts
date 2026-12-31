@@ -1,0 +1,155 @@
+// Use only the already running local Codex app server. In particular, never
+// start or resume a thread here: Desktop may own it in a different process.
+import {statSync} from 'node:fs'
+import {homedir} from 'node:os'
+import {join, resolve} from 'node:path'
+import WebSocket from 'ws'
+import {WorkbenchError} from './workbench-store.ts'
+import type {Delivery, DeliveryUpdate} from './workbench-store.ts'
+
+const defaultSocket = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'app-server-control', 'app-server-control.sock')
+const unavailable = () => new WorkbenchError(503, '无法连接本机 Codex。请确认同一环境中的 Codex Desktop 正在运行。')
+const unsupported = () => new WorkbenchError(502, '本机 Codex 暂不支持此操作。请检查 Desktop 版本和会话状态。')
+
+type Call = <T>(method:string, params:object) => Promise<T>
+type Page<T> = {data:T[]; nextCursor?:string | null}
+type Session = {id:string; name?:string; cwd:string; source:string; status?:{type:string}}
+type Item = {type:string; clientId?:string; text?:string; phase?:string}
+type Turn = {id:string; status:string; startedAt?:number; completedAt?:number|null}
+type Submission = {id:string; clientUserMessageId:string}
+
+export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc:Call) => Promise<T>) {
+  const path = socketPath ?? defaultSocket
+  try {
+    const socket = statSync(path)
+    if (!socket.isSocket() || socket.uid !== process.getuid?.() || (socket.mode & 0o077)) throw unavailable()
+  } catch { throw unavailable() }
+
+  const ws = new WebSocket('ws+unix:' + path + ':/', {handshakeTimeout:3500, maxPayload:8 * 1024 * 1024, perMessageDeflate:false})
+  let serial = 0
+  const waiting = new Map<number, (result:unknown, error?:WorkbenchError) => void>()
+  const disconnected = () => {
+    for (const reject of waiting.values()) reject(null, unavailable())
+  }
+  ws.on('error', disconnected)
+  ws.on('close', disconnected)
+  ws.on('message', raw => {
+    try {
+      const frame = JSON.parse(raw.toString())
+      if (frame.method || typeof frame.id !== 'number') return
+      waiting.get(frame.id)?.(frame.result, frame.error ? unsupported() : undefined)
+    } catch { ws.terminate() }
+  })
+  const rpc:Call = <R>(method:string, params:object) => new Promise<R>((accept, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) return reject(unavailable())
+    const id = ++serial
+    const timeout = setTimeout(() => ws.terminate(), 8000)
+    waiting.set(id, (result, error) => {
+      waiting.delete(id)
+      clearTimeout(timeout)
+      if (error) reject(error)
+      else accept(result as R)
+    })
+    ws.send(JSON.stringify({id, method, params}))
+  })
+  try {
+    await new Promise<void>((ok, fail) => {
+      ws.once('open', ok)
+      ws.once('error', () => fail(unavailable()))
+      ws.once('close', () => fail(unavailable()))
+    })
+    await rpc('initialize', {clientInfo:{name:'threads_workbench', title:'Threads', version:'0.1.0'}, capabilities:{experimentalApi:true}})
+    ws.send(JSON.stringify({method:'initialized', params:{}}))
+    return await work(rpc)
+  } finally { ws.close() }
+}
+
+export async function sessions(rpc:Call, cwd:string) {
+  if (!cwd) throw new WorkbenchError(400, '请先在项目设置中填写本机目录。')
+  const result = []
+  let cursor:string | null | undefined
+  do {
+    const page:Page<Session> = await rpc('thread/list', {cwd, archived:false, limit:50, cursor})
+    for (const t of page.data) {
+      // No previews, transcript, file names or client configuration in the browser.
+      if (t.source !== 'vscode' || !t.cwd || resolve(t.cwd) !== cwd) continue
+      const status = t.status?.type
+      result.push({
+        id:t.id, name:t.name?.trim().slice(0,200) || 'Codex · ' + t.id.slice(-8),
+        status:status === 'active' || status === 'idle' || status === 'notLoaded' ? status : 'unknown'
+      })
+    }
+    cursor = page.nextCursor
+  } while (cursor && result.length < 200)
+  return result
+}
+
+export async function submit(rpc:Call, sessionId:string, messageId:string, text:string) {
+  const {queuedSubmission} = await rpc<{queuedSubmission:Submission}>('thread/queue/add', {
+    threadId:sessionId, input:[{type:'text', text, text_elements:[]}], clientUserMessageId:messageId
+  })
+  if (!queuedSubmission?.id || queuedSubmission.clientUserMessageId !== messageId) throw unavailable()
+  return queuedSubmission.id
+}
+
+async function queued(rpc:Call, d:Delivery) {
+  let cursor:string | undefined | null
+  do {
+    const page:Page<Submission> = await rpc('thread/queue/list', {threadId:d.sessionId, limit:50, cursor})
+    const found = page.data.find(q => q.clientUserMessageId === d.messageId)
+    if (found) return found.id
+    cursor = page.nextCursor
+  } while (cursor)
+  return null
+}
+
+export async function withdraw(rpc:Call, d:Delivery) {
+  const id = await queued(rpc, d)
+  if (!id || id !== d.queueId) return false
+  const result = await rpc<{deleted:boolean}>('thread/queue/delete', {threadId:d.sessionId, queuedSubmissionId:id})
+  return result.deleted
+}
+
+async function items(rpc:Call, threadId:string, turnId:string, direction:'asc'|'desc') {
+  const page = await rpc<Page<{turnId:string; item:Item}>>('thread/items/list', {
+    threadId, turnId, sortDirection:direction, limit:8, deferImages:true,
+    deferOutput:{commandExecution:true, mcpToolCall:true}
+  })
+  return page.data.filter(entry => entry.turnId === turnId).map(entry => entry.item)
+}
+
+// Match Codex's user item, never infer a reply from wall clock, a title or prompt text.
+export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpdate | undefined> {
+  if (!d.turnId) {
+    const queuedId = await queued(rpc, d)
+    if (queuedId) return {delivery:'queued', queueId:queuedId}
+  }
+  const {data} = await rpc<Page<Turn>>('thread/turns/list', {
+    threadId:d.sessionId, itemsView:'notLoaded', limit:20, sortDirection:'desc'
+  })
+  for (const turn of data) {
+    if (d.turnId && turn.id !== d.turnId) continue
+    if (!d.turnId) {
+      if (turn.startedAt && turn.startedAt * 1000 < d.createdAt - 3000) break
+      const first = await items(rpc, d.sessionId, turn.id, 'asc')
+      if (!first.some(item => item.type === 'userMessage' && item.clientId === d.messageId)) continue
+    }
+    const turnId = turn.id
+    // A different Desktop process can own a live turn. This read-only server
+    // reports it as interrupted with no completion time until the owner finishes.
+    if (turn.status === 'inProgress' || (turn.status === 'interrupted' && !turn.completedAt)) {
+      return {delivery:'running', turnId}
+    }
+    if (turn.status === 'failed' || turn.status === 'interrupted') {
+      return {delivery:'failed', turnId, error:'Codex 已停止处理，请在原会话查看详情。'}
+    }
+    if (turn.status !== 'completed') continue
+    const last = await items(rpc, d.sessionId, turnId, 'desc')
+    const answer = last.find(item => item.type === 'agentMessage' && (!item.phase || item.phase === 'final_answer'))
+    if (answer?.text?.trim()) return {delivery:'answered', turnId, reply:answer.text}
+    return {delivery:'unknown', turnId, error:'原会话已结束，但未能确认最终回复。请在 Desktop 查看。'}
+  }
+  if (Date.now() - d.createdAt > 120_000 && !d.turnId) {
+    return {delivery:'unknown', error:'未能确认 Codex 是否已接收。请检查原会话，避免重复发送。'}
+  }
+}

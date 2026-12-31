@@ -17,7 +17,15 @@ Open [localhost:4317](http://localhost:4317) or [127.0.0.1:4317](http://127.0.0.
 
 Threads opens its own repository first. Choose a project on the left, enter one task per line in the center and click **拆分任务** to create up to 12 conversations. Open one on the right, save a note, mark it complete or reopen it. Use **@** to direct a note to a specific conversation and **Ctrl+K** to search. Environment labels group projects. They do not connect to remote machines.
 
-The workbench currently saves notes and task changes locally. It does not launch AI agents or send messages to external apps. Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
+### Continue a Codex Desktop conversation
+
+In WSL, click the mode button below the center input and select an existing Codex Desktop conversation for the project directory. Keep the original conversation open. Enter submits to that conversation using its model and quota. Switch back to **本地记录** to keep notes locally. Child threads and manual task splitting remain local.
+
+Threads connects only to the existing Codex [App Server](https://developers.openai.com/codex/app-server/) Unix socket under `CODEX_HOME` (default `~/.codex`). It requires support for the [Codex queue](https://developers.openai.com/codex/cli/reference/#codex-queue) and matching user message IDs. Threads never starts another Codex process or resumes the conversation in a second process. A queued message can be withdrawn while waiting. If it stays queued, open the conversation in Desktop. Delivery to an unloaded conversation and automatic wake-up are not guaranteed.
+
+Threads stores only the selected conversation ID and name, prompts from this workbench and their matched final replies. It does not mirror Desktop history. Project bindings are cleared if the project directory changes. Use the workbench on a trusted local machine.
+
+Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
 
 ## Where the code belongs
 

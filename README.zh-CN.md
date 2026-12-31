@@ -17,7 +17,15 @@ npm start
 
 默认打开 Threads 自己的仓库。左侧切换项目，中间每行输入一个任务，点**拆分任务**可一次创建最多 12 个子会话。右侧点开子会话，可以保存消息、标记完成或重新打开。用 **@** 指定消息归属，用 **Ctrl+K** 搜索。环境标签用于归类项目，暂不连接远程机器。
 
-当前工作台提供本地记录，尚未启动 AI 或向其他软件发送消息。不同标签页会自动同步。项目、消息和任务状态默认保存在 `~/.threads-local/workbench/workbench.sqlite`，重启后仍保留。可通过 `THREADS_HOME` 指定其他私有目录的绝对路径。输入中的草稿只保留在当前浏览器标签页。
+### 连接已有的 Codex Desktop 对话
+
+在 WSL 中，点击中间输入框下方的模式按钮，选择同一项目目录中的已有对话。保持原会话打开。按 Enter 会把消息交给该会话，使用它的模型和额度。切回「本地记录」即可只在网页中保存。右侧子会话和手动拆分任务仍在本地处理。
+
+Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App Server](https://developers.openai.com/codex/app-server/) 本机接口。需要支持 [Codex 消息队列](https://developers.openai.com/codex/cli/reference/#codex-queue)和消息编号。Threads 不启动第二个 Codex 进程，也不会在另一进程中恢复同一会话。消息还在排队时可以撤回。若一直排队，请在 Desktop 中打开原会话，未加载的会话不保证自动唤醒。
+
+工作台只保存绑定的会话编号、标题、从网页发出的消息和匹配的最终回复，不同步 Desktop 历史。修改项目目录会解除绑定。请在可信的本机环境使用。
+
+不同标签页会自动同步。项目、消息和任务状态默认保存在 `~/.threads-local/workbench/workbench.sqlite`，重启后仍保留。可通过 `THREADS_HOME` 指定其他私有目录的绝对路径。输入中的草稿只保留在当前浏览器标签页。
 
 ## 代码放在哪里
 

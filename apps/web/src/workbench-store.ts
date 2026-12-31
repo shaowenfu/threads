@@ -7,13 +7,26 @@ import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 
 type ThreadStatus = 'open' | 'done'
-type MessageKind = 'message' | 'created' | 'done' | 'reopened'
+type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply'
+type Coordinator = {id:string; name:string}
+type Check = {path:string; session:Coordinator}
+export type Delivery = {
+  messageId:string; projectId:string; sessionId:string; createdAt:number
+  delivery:'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
+  queueId:string|null; turnId:string|null
+}
+export type DeliveryUpdate = {
+  delivery:Delivery['delivery']; queueId?:string; turnId?:string; reply?:string; error?:string
+}
 
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number}
 type Message = {id: string; threadId: string | null; kind: MessageKind; text: string; createdAt: number}
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Action = {type: 'createProject'; project: ProjectDetails}
+  | {type: 'bindCoordinator'; projectId:string; sessionId:string|null}
+  | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string}
+  | {type: 'cancelCoordinator'; projectId:string; messageId:string}
   | {type: 'editProject'; projectId: string; project: ProjectDetails}
   | {type: 'createThread'; projectId: string; title: string; text: string}
   | {type: 'split'; projectId: string; titles: string[]}
@@ -66,7 +79,7 @@ function readId(value: unknown, label: string) {
   return value.toLowerCase()
 }
 
-function readRequest(value: unknown) {
+export function readRequest(value: unknown) {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new WorkbenchError(400, '操作必须是 JSON 对象。')
   }
@@ -77,6 +90,12 @@ function readRequest(value: unknown) {
 
 function readAction(input: Record<string, unknown>): Action {
   const type = input.type
+  if (type === 'bindCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
+    sessionId:input.sessionId === null ? null : readId(input.sessionId,'Codex 会话编号')}
+  if (type === 'sendCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
+    sessionId:readId(input.sessionId,'Codex 会话编号'), text:readText(input.text,'消息',32_000)}
+  if (type === 'cancelCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
+    messageId:readId(input.messageId,'消息编号')}
   if (type === 'createProject' || type === 'editProject') {
     const name = readText(input.name, '项目名称', 200)
     const path = readText(input.path, '项目目录', 4096, true)
@@ -201,6 +220,23 @@ export function openWorkbench(home: string) {
           fingerprint TEXT NOT NULL,
           result_id TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS coordinators (
+          project_id TEXT PRIMARY KEY REFERENCES projects(id),
+          session_id TEXT NOT NULL,
+          name TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS deliveries (
+          message_id TEXT PRIMARY KEY REFERENCES messages(id),
+          session_id TEXT NOT NULL,
+          session_name TEXT NOT NULL,
+          delivery TEXT NOT NULL,
+          queue_id TEXT,
+          turn_id TEXT,
+          reply_id TEXT UNIQUE REFERENCES messages(id),
+          error TEXT
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS one_pending_per_session ON deliveries(session_id)
+          WHERE delivery IN ('sending','queued','running');
       `)
       const initialized = db.prepare('INSERT OR IGNORE INTO state (id, version) VALUES (1, 0)').run()
       if (initialized.changes) {
@@ -212,7 +248,13 @@ export function openWorkbench(home: string) {
     throw error
   }
 
-  const findProject = db.prepare('SELECT id FROM projects WHERE id = ?')
+  const findProject = db.prepare('SELECT path FROM projects WHERE id = ?')
+  const findCoordinator = db.prepare('SELECT session_id AS id, name FROM coordinators WHERE project_id=?')
+  const pending = db.prepare(`
+    SELECT d.message_id AS messageId, m.project_id AS projectId, d.session_id AS sessionId,
+      m.created_at AS createdAt, d.delivery, d.queue_id AS queueId, d.turn_id AS turnId
+    FROM deliveries d JOIN messages m ON m.id=d.message_id
+    WHERE d.delivery IN ('sending','queued','running')`)
   const findThread = db.prepare('SELECT id, title, status FROM threads WHERE project_id = ? AND id = ?')
   const findReceipt = db.prepare('SELECT fingerprint, result_id AS id FROM receipts WHERE request_id = ?')
   const addMessage = db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)')
@@ -236,7 +278,13 @@ export function openWorkbench(home: string) {
     return id
   }
 
-  function applyAction(action: Action) {
+  function location(id:string) {
+    const row = findProject.get(readId(id,'项目编号'))
+    if (!row) throw new WorkbenchError(404, '找不到此项目。')
+    return row.path as string
+  }
+
+  function applyAction(action: Action, checked?:Check) {
     if (action.type === 'createProject') {
       const {name, path, environment} = action.project
       checkProjectDirectory(path)
@@ -245,10 +293,41 @@ export function openWorkbench(home: string) {
       return {id, changed: true}
     }
     const projectId = action.projectId
-    if (!findProject.get(projectId)) throw new WorkbenchError(404, '找不到此项目。')
+    const pathNow = location(projectId)
+    if (action.type === 'bindCoordinator' || action.type === 'sendCoordinator') {
+      const {sessionId} = action
+      if (sessionId === null) {
+        db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
+        return {id:projectId, changed:true}
+      }
+      if (!checked || checked.path !== pathNow || sessionId !== checked.session.id) {
+        throw new WorkbenchError(409,'项目目录或 Codex 会话已变化，请重新选择')
+      }
+      if (action.type === 'bindCoordinator') {
+        db.prepare('INSERT OR REPLACE INTO coordinators VALUES (?, ?, ?)').run(projectId,sessionId,checked.session.name)
+        return {id:projectId, changed:true}
+      }
+      if (findCoordinator.get(projectId)?.id !== sessionId) {
+        throw new WorkbenchError(409,'Coordinator 已切换，请确认接收会话')
+      }
+      if (pending.all().some(row => row.sessionId === sessionId)) {
+        throw new WorkbenchError(409,'上一条网页消息还在等待处理')
+      }
+      const id = record(projectId,null,'message',action.text)
+      db.prepare("INSERT INTO deliveries(message_id,session_id,session_name,delivery) VALUES (?,?,?,'sending')")
+        .run(id,sessionId,checked.session.name)
+      return {id,changed:true}
+    }
+    if (action.type === 'cancelCoordinator') {
+      const {changes} = db.prepare(`UPDATE deliveries SET delivery='cancelled' WHERE message_id=? AND delivery='queued'
+        AND message_id IN (SELECT id FROM messages WHERE project_id=?)`).run(action.messageId,projectId)
+      if (!changes) throw new WorkbenchError(409,'此消息已离开队列')
+      return {id:action.messageId,changed:true}
+    }
     if (action.type === 'editProject') {
       const {name, path, environment} = action.project
       checkProjectDirectory(path)
+      if (path !== pathNow) db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
       const result = db.prepare(`
         UPDATE projects SET name = ?, path = ?, environment = ?
         WHERE id = ? AND (name != ? OR path != ? OR environment != ?)
@@ -278,17 +357,35 @@ export function openWorkbench(home: string) {
     return {id: record(projectId, action.threadId, 'message', action.text), changed: true}
   }
 
+  function receipt({requestId,action}:ReturnType<typeof readRequest>) {
+    const fingerprint = createHash('sha256').update(JSON.stringify(action)).digest('hex')
+    const found = findReceipt.get(requestId)
+    if (found && found.fingerprint !== fingerprint) throw new WorkbenchError(409, '该请求编号已用于其他操作。')
+    return {fingerprint,id:found?.id as string|undefined}
+  }
+
   return {
-    action(input: unknown) {
-      const {requestId, action} = readRequest(input)
-      const fingerprint = createHash('sha256').update(JSON.stringify(action)).digest('hex')
+    location,
+    receipt,
+    pending: () => pending.all() as Delivery[],
+    update(d:Delivery, change:DeliveryUpdate) {
       return transaction(() => {
-        const receipt = findReceipt.get(requestId) as {id: string; fingerprint: string} | undefined
-        if (receipt) {
-          if (receipt.fingerprint !== fingerprint) throw new WorkbenchError(409, '该请求编号已用于其他操作。')
-          return {id: receipt.id, changed: false}
-        }
-        const result = applyAction(action)
+        const current = db.prepare('SELECT delivery FROM deliveries WHERE message_id=?').get(d.messageId)
+        if (current?.delivery !== d.delivery || change.delivery === d.delivery) return false
+        const reply = change.reply ? record(d.projectId,null,'message',change.reply) : null
+        db.prepare(`UPDATE deliveries SET delivery=?,queue_id=coalesce(?,queue_id),
+          turn_id=coalesce(?,turn_id),error=?,reply_id=? WHERE message_id=?`).run(
+          change.delivery,change.queueId ?? null,change.turnId ?? null,change.error ?? null,reply,d.messageId)
+        db.exec('UPDATE state SET version=version+1')
+        return true
+      })
+    },
+    action(request:ReturnType<typeof readRequest>, checked?:Check) {
+      const {requestId,action} = request
+      return transaction(() => {
+        const {fingerprint,id} = receipt(request)
+        if (id) return {id, changed:false}
+        const result = applyAction(action,checked)
         db.prepare('INSERT INTO receipts VALUES (?, ?, ?)').run(requestId, fingerprint, result.id)
         if (result.changed) db.exec('UPDATE state SET version = version + 1 WHERE id = 1')
         return result
@@ -298,13 +395,16 @@ export function openWorkbench(home: string) {
       const {version, projects} = transaction(() => {
         const {version} = db.prepare('SELECT version FROM state').get() as {version: number}
         const projects = (db.prepare('SELECT id, name, path, environment FROM projects ORDER BY rowid').all() as Project[])
-          .map(project => ({...project, threads: [] as Thread[], messages: [] as Message[]}))
+          .map(project => ({...project, coordinator:findCoordinator.get(project.id) ?? null, threads: [] as Thread[], messages: [] as Message[]}))
         const byId = new Map(projects.map(project => [project.id, project]))
         const threads = db.prepare(`
           SELECT id, project_id AS projectId, title, status, created_at AS createdAt FROM threads ORDER BY rowid
         `).all() as (Thread & {projectId: string})[]
         const messages = db.prepare(`
-          SELECT id, project_id AS projectId, thread_id AS threadId, kind, text, created_at AS createdAt FROM messages ORDER BY rowid
+          SELECT m.id, m.project_id AS projectId, m.thread_id AS threadId, m.text, m.created_at AS createdAt,
+            CASE WHEN d.message_id IS NOT NULL THEN 'prompt' WHEN r.reply_id IS NOT NULL THEN 'reply' ELSE m.kind END AS kind,
+            d.delivery, d.error, coalesce(d.session_name,r.session_name) AS sessionName
+          FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id LEFT JOIN deliveries r ON r.reply_id=m.id ORDER BY m.rowid
         `).all() as (Message & {projectId: string})[]
         for (const {projectId, ...thread} of threads) byId.get(projectId)?.threads.push(thread)
         for (const {projectId, ...message} of messages) byId.get(projectId)?.messages.push(message)

@@ -5,11 +5,18 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 })[c])
 const button = (action, symbol, label, id = '') =>
-  `<button type="button" class="icon" title="${label}" aria-label="${label}" data-action="${action}" data-id="${id}">${icon(symbol)}</button>`
+  `<button type="button" class="icon" title="${label}" aria-label="${label}" data-action="${action}" data-id="${esc(id)}">${icon(symbol)}</button>`
 const text = value => `<span class="truncate">${esc(value)}</span>`
 const status = t => `<span class="status ${t.status}">${icon(t.status)}</span>`
 const isMobile = () => matchMedia('(max-width: 900px)').matches
 const verbs = {created: '创建了子会话', done: '标记为已完成', reopened: '重新打开了子会话'}
+const deliveryLabels = {
+  sending: '发送中', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
+  answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
+}
+const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
+const coordinatorScope = '工作台仅显示从网页发出的消息及其对应回复。'
+const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 function stamp(time) {
   const d = new Date(time), label = dateTime.format(d)
@@ -20,6 +27,7 @@ let state, project, active = null, target = null, filter = 'all', timer, connect
 let projectId = sessionStorage.getItem('project')
 let threadId = sessionStorage.getItem('thread')
 const draftKey = (id = '') => 'draft:' + projectId + ':' + id
+const sendingDrafts = new Set()
 const theme = () => document.documentElement.dataset.theme
 function setTheme(value) {
   document.documentElement.dataset.theme = value
@@ -60,7 +68,11 @@ async function change(type, details) {
     body: JSON.stringify({type, projectId, ...details, requestId})
   })
   const result = await response.json()
-  if (!response.ok) throw Error(result.error || '操作失败')
+  if (!response.ok) {
+    const error = Error(result.error || '操作失败')
+    error.status = response.status
+    throw error
+  }
   await refresh()
   pending.delete(key)
   return result.id
@@ -112,41 +124,72 @@ function render() {
   renderWorkers()
   connection(connected)
 }
-function feed(el, entries) {
-  const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 60 || el.dataset.project !== projectId
-  el.dataset.project = projectId
-  const last = el.lastElementChild?.dataset.entry
-  if (last === entries.at(-1)?.id && el.childElementCount === entries.length) return
-  const start = last && entries[el.childElementCount - 1]?.id === last ? el.childElementCount : 0
-  if (!start) el.replaceChildren()
-  el.insertAdjacentHTML('beforeend', entries.slice(start).map(m => {
-    if (m.kind === 'message') return `
-      <article class="note" data-entry="${m.id}">
-        <div class="line"><strong>我</strong>${stamp(m.createdAt)}${button('copy','copy','复制',m.id)}</div>
-        <div class="bubble">${esc(m.text)}</div>
-      </article>`
-    const t = project.threads.find(t => t.id === m.threadId)
-    return `<article class="event" data-entry="${m.id}">
-      <div class="line"><img src="/icon.svg" width="19" height="19" alt=""><strong>Coordinator</strong>${stamp(m.createdAt)}</div>
-      <button data-action="thread" data-id="${t.id}">${status(t)}<small>${verbs[m.kind]}</small>${text(t.title)}${icon('back')}</button>
+function feedEntry(m) {
+  if (m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply') {
+    const prompt = m.kind === 'prompt'
+    const reply = m.kind === 'reply'
+    const session = m.sessionName ? 'Codex Desktop · ' + m.sessionName : 'Codex Desktop'
+    const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
+    return `<article class="note${reply ? ' reply' : ''}" data-entry="${esc(m.id)}">
+      <div class="line"><strong class="truncate">${esc(reply ? session : '我')}</strong>${stamp(m.createdAt)}${button('copy','copy','复制',m.id)}</div>
+      <div class="bubble">${esc(m.text)}</div>
+      ${prompt ? `<div class="delivery" data-delivery="${delivery}">
+        <span class="truncate" title="${esc(session)}">${esc(session)}</span>
+        <span>${deliveryLabels[delivery]}</span>
+        ${delivery === 'queued' ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
+      </div>` : ''}
+      ${prompt && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
-  }).join(''))
+  }
+  const t = project.threads.find(t => t.id === m.threadId)
+  return `<article class="event" data-entry="${esc(m.id)}">
+    <div class="line"><img src="/icon.svg" width="19" height="19" alt=""><strong>Coordinator</strong>${stamp(m.createdAt)}</div>
+    <button data-action="thread" data-id="${t.id}">${status(t)}<small>${verbs[m.kind]}</small>${text(t.title)}${icon('back')}</button>
+  </article>`
+}
+const feedEntries = new WeakMap()
+function feed(el, entries) {
+  const sameProject = el.dataset.project === projectId
+  const atEnd = !sameProject || el.scrollHeight - el.scrollTop - el.clientHeight < 60
+  const previous = feedEntries.get(el) || []
+  const append = sameProject && previous.length <= entries.length &&
+    previous.every((message, i) => message.id === entries[i].id)
+  const start = append ? previous.length : 0
+  el.dataset.project = projectId
+  feedEntries.set(el, entries)
+  if (append) {
+    for (let i = 0; i < start; i++) {
+      const m = entries[i], before = previous[i]
+      if (m.kind !== 'prompt' && m.kind !== 'reply') continue
+      if (m.delivery !== before.delivery || m.error !== before.error ||
+          m.sessionName !== before.sessionName || m.text !== before.text) {
+        el.children[i].outerHTML = feedEntry(m)
+      }
+    }
+  } else {
+    el.replaceChildren()
+  }
+  if (entries.length > start) el.insertAdjacentHTML('beforeend', entries.slice(start).map(feedEntry).join(''))
   if (atEnd) el.scrollTop = el.scrollHeight
 }
 function composer(el, id = '') {
-  const key = draftKey(id)
   const dest = project.threads.find(t => t.id === target)
   const main = !id
+  const coordinator = main && !dest ? project.coordinator : null
+  const key = main && project.coordinator
+    ? draftKey(dest ? 'target:' + dest.id : 'coordinator:' + coordinator.id)
+    : draftKey(id)
   if (el.dataset.key !== key) {
     el.dataset.key = key
     el.innerHTML = `
       <form class="composer" data-thread="${id}">
         <div class="target"></div>
-        <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}" placeholder="${main ? '记录想法或任务，输入 @ 指定子会话…' : '写给这个子会话…'}"></textarea>
+        <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
         <div class="tools">
           ${main ? button('create','plus','创建子会话') + button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
-          <button type="button" class="mode" data-action="settings">${icon('pc')}本地记录${icon('down')}</button>
-          <button class="send" type="submit" aria-label="保存消息" title="Enter 保存，Shift + Enter 换行">${icon('arrow')}</button>
+          ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
+            : `<span class="mode local-mode">${icon('pc')}本地记录</span>`}
+          <button class="send" type="submit">${icon('arrow')}</button>
         </div>
       </form>
       ${main ? `<div class="suggestions">
@@ -154,17 +197,33 @@ function composer(el, id = '') {
         <button data-action="split">${icon('fork')}拆分任务</button>
         <button data-action="board">${icon('board')}查看看板</button>
       </div>` : ''}`
-    const area = el.querySelector('textarea')
-    area.value = sessionStorage.getItem(key) || ''
-    updateComposer(area)
+    el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
   }
-  if (main) el.querySelector('.target').innerHTML = dest
+  const area = el.querySelector('textarea')
+  area.placeholder = main && coordinator ? '发给 Codex Desktop，输入 @ 指定本地子会话…'
+    : main && !dest ? '记录想法或任务，输入 @ 指定子会话…' : '写给这个子会话…'
+  const form = area.form
+  form.dataset.draft = key
+  form.dataset.coordinator = coordinator?.id || ''
+  const send = form.querySelector('.send')
+  send.setAttribute('aria-label', coordinator ? '发给 Codex Desktop' : '保存消息')
+  send.title = coordinator ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
+  send.disabled = !area.value.trim() || sendingDrafts.has(key)
+  if (!main) return
+  const mode = form.querySelector('.mode')
+  const label = coordinator ? 'Codex Desktop · ' + coordinator.name : '本地记录'
+  if (mode.title !== label) {
+    mode.title = label
+    mode.innerHTML = `${icon('pc')}${text(label)}${icon('down')}`
+  }
+  mode.classList.toggle('bound', Boolean(coordinator))
+  el.querySelector('.target').innerHTML = dest
     ? `<button type="button" data-action="unmention" title="取消指定子会话">@${text(dest.title)}${icon('x')}</button>` : ''
 }
 function updateComposer(area) {
   const form = area.form
-  form.querySelector('.send').disabled = !area.value.trim() || form.dataset.busy === 'yes'
-  sessionStorage.setItem(draftKey(form.dataset.thread), area.value)
+  form.querySelector('.send').disabled = !area.value.trim() || sendingDrafts.has(form.dataset.draft)
+  sessionStorage.setItem(form.dataset.draft, area.value)
 }
 function rows(threads) {
   return threads.map(t => {
@@ -292,7 +351,9 @@ function search() {
       add(p.name, p.environment)
       for (const t of p.threads) add(t.title, p.name, t.id)
       if (term) for (const m of p.messages.toReversed()) {
-        if (m.kind === 'message') add(m.text, p.name + ' / ' + (p.threads.find(t => t.id === m.threadId)?.title || 'Coordinator'), m.threadId || '', m.id)
+        if (m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply') {
+          add(m.text, p.name + ' / ' + (p.threads.find(t => t.id === m.threadId)?.title || 'Coordinator'), m.threadId || '', m.id)
+        }
       }
     }
     $('#results').innerHTML = matches.join('') || '<p class="hint">没有找到相关内容</p>'
@@ -309,16 +370,47 @@ function board() {
 }
 function mention() {
   const threads = project.threads.filter(t => t.status === 'open')
-  dialog('指定子会话', `<p>输入框里的内容将保存到选中的子会话。</p>
+  dialog('指定子会话', `<p>${project.coordinator
+    ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
+    : '输入框里的内容将保存到选中的子会话。'}</p>
     <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${status(t)}${text(t.title)}</button>`).join('')}
     <button data-action="create">${icon('plus')}新建子会话</button></div>`)
+}
+async function coordinators() {
+  const selectedProject = project
+  const bound = selectedProject.coordinator
+  dialog('选择 Coordinator 会话', `<p>${coordinatorScope} 切换时会保留原有草稿。</p>
+    <p>${coordinatorWake}</p>
+    <div class="results coordinator-options">
+      <button data-action="bind-coordinator" ${bound ? '' : 'disabled'}>
+        ${icon('pc')}<span>本地记录</span>${bound ? '' : '<small>当前使用</small>'}</button>
+      <div class="coordinator-sessions" aria-live="polite"><p>正在查找同一项目的 Codex Desktop 会话…</p></div>
+    </div>
+    <p class="error" role="alert"></p>`)
+  const list = modal.querySelector('.coordinator-sessions')
+  try {
+    const response = await fetch('/api/coordinators?' + new URLSearchParams({projectId: selectedProject.id}), {cache:'no-store'})
+    const result = await response.json()
+    if (!response.ok) throw Error(result.error || '无法加载 Codex Desktop 会话')
+    if (!list.isConnected || !modal.open) return
+    list.innerHTML = result.sessions.map(session => {
+      const selected = bound?.id === session.id
+      const statusLabel = Object.hasOwn(sessionLabels, session.status) ? sessionLabels[session.status] : sessionLabels.unknown
+      return `<button data-action="bind-coordinator" data-id="${esc(session.id)}" title="${esc(session.name)} · ${esc(session.id)}" ${selected ? 'disabled' : ''}>
+        ${icon('chats')}<span>${text(session.name)}<small>${esc(session.id.slice(-8))} · ${statusLabel}</small></span>
+        ${selected ? '<small>已绑定</small>' : ''}</button>`
+    }).join('') || '<p>当前项目没有可选的 Codex Desktop 会话。</p>'
+  } catch (error) {
+    if (list.isConnected && modal.open) list.textContent = error.message
+  }
 }
 function settings() {
   dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
     <div class="setting"><span>外观</span><button class="secondary" data-action="theme">${theme() === 'dark' ? '切换到浅色' : '切换到深色'}</button></div>
-    <div class="setting"><span>消息模式</span><span>本地记录</span></div>
-    <p>消息和任务保存在本机。当前未接入 AI，不会自动回复或执行任务。</p>
-    <p>Enter 保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。</p>`)
+    <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.coordinator ? 'Codex Desktop · ' + project.coordinator.name : '本地记录')}${icon('down')}</button></div>
+    <p>${coordinatorScope} 子会话和拆分的任务保存在本机。</p>
+    <p>${coordinatorWake}</p>
+    <p>Enter 发送或保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。</p>`)
 }
 function toggleWorkers() {
   if (isMobile()) app.classList.toggle('show-workers')
@@ -342,6 +434,37 @@ async function handle(action, el) {
       break
     case 'cancel': modal.close(); break
     case 'settings': settings(); break
+    case 'coordinators': await coordinators(); break
+    case 'bind-coordinator': {
+      const options = modal.querySelector('.coordinator-options')
+      const errorLine = modal.querySelector('.error')
+      if (options.dataset.busy) break
+      options.dataset.busy = 'yes'
+      errorLine.textContent = ''
+      try {
+        await change('bindCoordinator', {sessionId: id || null})
+        if (options.isConnected && modal.open) {
+          modal.close()
+          $('#write textarea').focus()
+        }
+      } catch (error) {
+        if (options.isConnected && modal.open) errorLine.textContent = error.message
+        else notify(error.message)
+      } finally {
+        delete options.dataset.busy
+      }
+      break
+    }
+    case 'cancel-coordinator':
+      el.disabled = true
+      try {
+        await change('cancelCoordinator', {messageId: id})
+      } catch (error) {
+        notify(error.message)
+      } finally {
+        el.disabled = false
+      }
+      break
     case 'project-new': projectForm(); break
     case 'edit': projectForm(id ? state.projects.find(p => p.id === id) : project); break
     case 'project': select(id); break
@@ -429,32 +552,42 @@ app.addEventListener('input', e => {
 app.addEventListener('submit', async e => {
   e.preventDefault()
   const form = e.target, area = form.querySelector('textarea')
-  if (!area.value.trim() || form.dataset.busy === 'yes') return
+  const {draft: key, coordinator} = form.dataset
+  if (!area.value.trim() || sendingDrafts.has(key)) return
   const child = form.dataset.thread || target
   if (child && project.threads.find(t => t.id === child)?.status === 'done') {
     notify('子会话已完成。请先重新打开，或取消指定。')
     return
   }
-  const savedProject = projectId, key = draftKey(form.dataset.thread)
+  const savedProject = projectId
   const value = area.value
-  form.dataset.busy = 'yes'
+  sendingDrafts.add(key)
   updateComposer(area)
   try {
-    await change('message', {threadId: child, text:value})
-    if (sessionStorage.getItem(key) === value) sessionStorage.removeItem(key)
-    if (!form.isConnected || savedProject !== projectId) return
-    if (area.value === value) area.value = ''
-    if (!form.dataset.thread && child) {
+    if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value})
+    else await change('message', {threadId: child, text: value})
+    if (sessionStorage.getItem(key) === value) {
+      sessionStorage.removeItem(key)
+      const current = app.querySelector(`[data-draft="${CSS.escape(key)}"] textarea`)
+      if (current?.value === value) current.value = ''
+    }
+    if (!form.isConnected || savedProject !== projectId || form.dataset.draft !== key) return
+    if (!form.dataset.thread && child && target === child) {
       target = null
       sessionStorage.removeItem('target:' + projectId)
       select(projectId, child)
     }
     const log = $(child ? '#workers .timeline' : '#timeline')
     if (log) log.scrollTop = log.scrollHeight
-  } catch (error) { notify(error.message) }
-  finally {
-    form.dataset.busy = 'no'
-    if (form.isConnected) updateComposer(area)
+  } catch (error) {
+    notify(coordinator && error.status === 409 ? `${error.message}。草稿已保留。` : error.message)
+  } finally {
+    sendingDrafts.delete(key)
+    if (savedProject === projectId) {
+      composer($('#write'))
+      const worker = $('#workers .child-write:not(:empty)')
+      if (worker && active) composer(worker, active.id)
+    }
   }
 })
 

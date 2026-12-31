@@ -4,7 +4,8 @@ import {createServer} from 'node:http'
 import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
-import {WorkbenchError, openWorkbench} from './workbench-store.ts'
+import {WorkbenchError, openWorkbench, readRequest} from './workbench-store.ts'
+import {connectDesktop, inspectDelivery, sessions, submit, withdraw} from './codex-desktop.ts'
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -89,13 +90,74 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
   }
 }
 
-export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench')) {
+export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
+  socketPath?:string) {
   const store = openWorkbench(home)
   const subscribers = new Set<ServerResponse>()
   function notifySubscribers(frame: string) {
     for (const subscriber of subscribers) {
       if (!subscriber.write(frame)) subscriber.destroy()
     }
+  }
+  const changed = () => notifySubscribers('data: change\n\n')
+  let closed = false
+  let checking = false
+  const inFlight = new Set<string>()
+  async function reconcile() {
+    if (closed || checking) return
+    const pending = store.pending().filter(d => !inFlight.has(d.messageId))
+    if (!pending.length) return
+    checking = true
+    try {
+      await connectDesktop(socketPath, async rpc => {
+        for (const d of pending) {
+          if (closed) return
+          const update = await inspectDelivery(rpc,d)
+          if (!closed && update && store.update(d,update)) changed()
+        }
+      })
+    } catch {
+      // Retry observation only. A lost queue receipt must never cause another submission.
+    } finally { checking = false }
+  }
+  const monitor = setInterval(reconcile, 3000)
+  monitor.unref()
+
+  async function act(value:unknown) {
+    const request = readRequest(value)
+    const {action} = request
+    const prior = store.receipt(request)
+    if (prior.id) return {id:prior.id,changed:false}
+    if (action.type === 'cancelCoordinator') {
+      const d = store.pending().find(row => row.messageId === action.messageId && row.projectId === action.projectId)
+      if (!d || d.delivery !== 'queued' || !await connectDesktop(socketPath,rpc => withdraw(rpc,d))) {
+        throw new WorkbenchError(409,'消息已离开队列，无法撤回')
+      }
+      return store.action(request)
+    }
+    if ((action.type !== 'sendCoordinator' && action.type !== 'bindCoordinator') || !action.sessionId) {
+      return store.action(request)
+    }
+    const path = store.location(action.projectId)
+    return connectDesktop(socketPath, async rpc => {
+      const session = (await sessions(rpc,path)).find(item => item.id === action.sessionId)
+      if (!session) throw new WorkbenchError(409,'当前项目中找不到该 Codex Desktop 会话')
+      const result = store.action(request,{path,session})
+      if (action.type !== 'sendCoordinator' || !result.changed) return result
+      const d = store.pending().find(row => row.messageId === result.id)!
+      inFlight.add(d.messageId)
+      changed()
+      try {
+        const queueId = await submit(rpc,session.id,d.messageId,action.text)
+        store.update(d,{delivery:'queued',queueId})
+      } catch (error) {
+        if (error instanceof WorkbenchError && error.status === 502) {
+          store.update(d,{delivery:'failed',error:'Codex 未接受此消息，请检查原会话和版本。'})
+        }
+        // An ambiguous disconnect is reconciled by client ID, even after restart.
+      } finally { inFlight.delete(d.messageId) }
+      return result
+    })
   }
 
   const server = createServer(async (request, response) => {
@@ -106,8 +168,14 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     try {
       const origin = checkHost(request)
       const path = request.url?.split('?', 1)[0] ?? ''
-      if (path === '/api/state' || path === '/api/action' || path === '/api/events') {
+      if (path.startsWith('/api/')) {
         checkOrigin(request, origin)
+      }
+      if (request.method === 'GET' && path === '/api/coordinators') {
+        const id = new URL(request.url!, origin).searchParams.get('projectId') ?? ''
+        const cwd = store.location(id)
+        sendJson(response,200,{sessions:await connectDesktop(socketPath,rpc => sessions(rpc,cwd))})
+        return
       }
       if (request.method === 'GET' && path === '/api/state') {
         sendJson(response, 200, store.state())
@@ -115,7 +183,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       }
       if (request.method === 'POST' && path === '/api/action') {
         const action = await readJson(request, response)
-        const {id, changed} = store.action(action)
+        const {id, changed} = await act(action)
         sendJson(response, 200, {id})
         if (changed) notifySubscribers('data: change\n\n')
         return
@@ -143,6 +211,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   const heartbeat = setInterval(() => notifySubscribers(': keepalive\n\n'), 20_000)
   heartbeat.unref()
   server.once('close', () => {
+    closed = true
+    clearInterval(monitor)
     clearInterval(heartbeat)
     store.close()
   })

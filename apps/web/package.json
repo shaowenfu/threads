@@ -4,6 +4,10 @@
   "type": "module",
   "description": "显示项目、会话、在线状态和消息，提供人工管理入口。",
   "dependencies": {
-    "@threads/protocol": "*"
+    "@threads/protocol": "*",
+    "ws": "8.23.2"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2"
   }
 }
