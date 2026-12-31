@@ -1,0 +1,9 @@
+{
+  "name": "@threads/server",
+  "private": true,
+  "type": "module",
+  "description": "管理会话注册、身份恢复、在线状态和消息转发。",
+  "dependencies": {
+    "@threads/protocol": "*"
+  }
+}

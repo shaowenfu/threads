@@ -1,0 +1,10 @@
+{
+  "name": "@threads/coordinator",
+  "private": true,
+  "type": "module",
+  "description": "组织任务分配、进度跟踪和结果汇总。普通通信不依赖此模块。",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@threads/protocol": "*"
+  }
+}

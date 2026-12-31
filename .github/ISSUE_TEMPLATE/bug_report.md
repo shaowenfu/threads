@@ -14,8 +14,8 @@ title: ""
 ### Environment / 环境
 
 - OS, Node.js version, commit
-- Coordinator executor and worker executor
-- Reproducible in offline demo? / 离线演示可复现吗？
+- Affected app or package / 涉及的应用或模块
+- Command and error output, if relevant / 相关命令与错误信息（如有）
 
 ### Context, if relevant / 涉及上下文时填写
 

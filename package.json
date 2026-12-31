@@ -1,0 +1,19 @@
+{
+  "name": "threads",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "check": "tsc --noEmit && npm test",
+    "test": "node --test test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "@threads/adapters",
+  "private": true,
+  "type": "module",
+  "description": "把各软件提供的会话信息转换为客户端能识别的格式。",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@threads/protocol": "*"
+  }
+}

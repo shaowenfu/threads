@@ -6,19 +6,18 @@ English and Chinese are both welcome. A small, reproducible example of lost cont
 
 ## Starter tasks
 
-[v0.2 tracker](https://github.com/shaowenfu/threads/issues/1) · [Research](docs/claude-projects.md) · [Acceptance scenarios](docs/v0.2.md)
+[Project structure](docs/structure.md) · [Open issues](https://github.com/shaowenfu/threads/issues?q=is%3Aissue+is%3Aopen)
 
-[Browse open issues](https://github.com/shaowenfu/threads/issues?q=is%3Aissue+is%3Aopen) and leave a short note about the change you intend to make. The next experiments are [sharing selected excerpts with a source link](https://github.com/shaowenfu/threads/issues/11) and [testing a second native coding executor](https://github.com/shaowenfu/threads/issues/12). To start small, try a synthetic two-worker scenario and add a regression test for a failure you can reproduce.
+The rebuild currently provides the workspace layout and structure checks. Check which version an issue refers to and describe the intended change before starting.
 
-可以先用模拟数据复现一次跨会话协作，再补一条失败场景的回归测试。参与后续候选功能前，请在对应 Issue 说明打算验证的场景。
+当前重建版只包含项目框架与结构检查。请先确认 Issue 针对的版本，再简述准备做的改动。
 
 ## Working locally
 
-1. Fork and clone the repository. Use Node.js 24. No dependencies to install.
-2. Create a branch and run `node --test test.mjs *.test.mjs` before changing code.
-3. Start `node server.mjs` with a fresh `THREADS_HOME` outside the checkout. Select demo for both coordinator and workers. Try the [parallel example](README.md#try-v02-locally).
-4. Make one focused change. For new adapters, use a fake executable or a loopback HTTP server in tests. Keep live accounts and paid model calls out of the test suite.
-5. Run the tests again. In the pull request describe what changed, how you checked it and what you could not test. Include a screenshot for visible changes using synthetic data.
+1. Fork and clone the repository. Use Node.js 24 and run `npm ci` at the repository root.
+2. Create a branch and run `npm run check` before changing code.
+3. Make one focused change. Keep live accounts and paid model calls out of the test suite.
+4. Run `npm run check` again. In the pull request describe what changed, how you checked it and what you could not test.
 
 For a new provider, storage migration or UI redesign, describe the user scenario in an issue first so contributors can agree on the smallest useful change.
 

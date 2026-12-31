@@ -1,0 +1,11 @@
+{
+  "name": "@threads/client",
+  "private": true,
+  "type": "module",
+  "description": "把本地会话绑定到 Threads 身份，负责连接、收发和断线重连。",
+  "dependencies": {
+    "@threads/protocol": "*",
+    "@threads/adapters": "*",
+    "@threads/mcp": "*"
+  }
+}
