@@ -8,6 +8,7 @@ import {WorkbenchError, openWorkbench, readRequest} from './workbench-store.ts'
 import {connectDesktop, inspectDelivery, sessions, submit, withdraw} from './codex-desktop.ts'
 import {history} from './desktop-history.ts'
 import {createMedia} from './media.ts'
+import {createAntigravityBridge} from './antigravity-bridge.ts'
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -114,16 +115,51 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     notifySubscribers('data: change\n\n')
   }
   let closed = false
+  const antigravitySocketPath = join(home,'antigravity-bridge.sock')
+  const antigravity = createAntigravityBridge(antigravitySocketPath,async (method,params) => {
+    if (closed) throw new WorkbenchError(503,'工作台正在关闭。')
+    if (method === 'antigravity/pendingForSession' || method === 'antigravity/reply') {
+      const d = store.pending().find(d=>d.threadId && d.sessionId === params.sessionId)
+      if (method === 'antigravity/pendingForSession') return d ? {messageId:d.messageId} : null
+      if (!d || params.messageId !== d.messageId) return {updated:false}
+      const reply = typeof params.reply === 'string' ? params.reply.trim() : ''
+      const updated = store.update(d,reply ? {delivery:'answered',reply} :
+        {delivery:'failed',error:'Antigravity 已停止，请在原会话查看详情。'})
+      if (updated) changed()
+      return {updated}
+    }
+    // A Coordinator can address its own bound child and retrieve only the
+    // answer to a message it sent. No implicit project or conversation fallback.
+    const coordinatorId = String(params.coordinatorId ?? '')
+    if (method === 'threads/result') return store.result(coordinatorId,String(params.messageId)) ?? null
+    const threadId = String(params.threadId ?? '')
+    const target = store.target(coordinatorId,threadId)
+    if (!target) throw new WorkbenchError(403,'未找到本会话绑定的子会话。')
+    if (method === 'threads/status') return {status:(await antigravity.session(target.sessionId))?.status ?? 'unknown'}
+    if (method !== 'threads/sendToThread') throw new WorkbenchError(400,'未知操作。')
+    const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId)
+    if (result.changed) changed()
+    return {messageId:result.id}
+  },changed)
   let checking = false
   const inFlight = new Set<string>()
   let lastRead = 0
   async function reconcile() {
     if (closed || checking) return
-    const pending = store.pending().filter(d => !inFlight.has(d.messageId))
+    const all = store.pending().filter(d => !inFlight.has(d.messageId))
+    const pending = all.filter(d=>!d.threadId)
+    const overdue = all.filter(d=>d.threadId && Date.now()-d.createdAt>180_000)
     const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
-    if (!pending.length && !bindings.length) return
+    if (!pending.length && !bindings.length && !overdue.length) return
     checking = true
     try {
+      for (const d of overdue) {
+        if (closed) return
+        const session = await antigravity.session(d.sessionId).catch(()=>null)
+        if (!closed && session?.status === 'idle' && store.update(d,{delivery:'unknown',
+          error:'会话已空闲，未收到对应的回信。请在 Antigravity 中核对。'})) changed()
+      }
+      if (!pending.length && !bindings.length) return
       await connectDesktop(socketPath, async rpc => {
         for (const d of pending) {
           if (closed) return
@@ -148,11 +184,33 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   const monitor = setInterval(reconcile, 3000)
   monitor.unref()
 
-  async function act(value:unknown) {
+  async function act(value:unknown, coordinatorId?:string) {
     const request = readRequest(value)
     const {action} = request
     const prior = store.receipt(request)
     if (prior.id) return {id:prior.id,changed:false}
+    if (action.type === 'bindThread' || action.type === 'sendThread') {
+      if (!action.sessionId) return store.action(request)
+      const path = store.location(action.projectId)
+      const session = await antigravity.session(action.sessionId)
+      if (!session || session.id !== action.sessionId) throw new WorkbenchError(409,'未找到可用的 Antigravity 会话。')
+      if (action.type === 'sendThread' && session.status !== 'idle') {
+        throw new WorkbenchError(409,'尚未确认 Antigravity 已空闲，请稍后再发。')
+      }
+      const result = store.action(request,{path,session,coordinatorId})
+      if (!result.changed || action.type === 'bindThread') return result
+      const d = store.pending().find(d=>d.messageId === result.id)!
+      inFlight.add(d.messageId)
+      changed()
+      try {
+        await antigravity.send(session.id,d.messageId,action.text,coordinatorId ? 'coordinator' : 'user')
+        store.update(d,{delivery:'running'})
+      } catch {
+        // A lost receipt isn't permission to send the prompt a second time.
+        store.update(d,{delivery:'unknown',error:'未确认投递，请在 Antigravity 原会话查看。'})
+      } finally { inFlight.delete(d.messageId) }
+      return result
+    }
     if (action.type === 'cancelCoordinator') {
       const d = store.pending().find(row => row.messageId === action.messageId && row.projectId === action.projectId)
       if (!d || d.delivery !== 'queued' || !await connectDesktop(socketPath,rpc => withdraw(rpc,d))) {
@@ -202,8 +260,14 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         sendJson(response,200,{sessions:await connectDesktop(socketPath,rpc => sessions(rpc,cwd))})
         return
       }
+      if (request.method === 'GET' && path === '/api/antigravity/sessions') {
+        store.location(new URL(request.url!,origin).searchParams.get('projectId') ?? '')
+        const connected = antigravity.connected()
+        sendJson(response,200,{connected,sessions:connected ? await antigravity.sessions() : []})
+        return
+      }
       if (request.method === 'GET' && path === '/api/state') {
-        sendJson(response, 200, media.present(store.state()))
+        sendJson(response, 200, {...media.present(store.state()),antigravityConnected:antigravity.connected()})
         return
       }
       if (request.method === 'GET' && /^\/api\/media\/[0-9a-f]{64}$/u.test(path)) {
@@ -244,6 +308,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   heartbeat.unref()
   server.once('close', () => {
     closed = true
+    antigravity.close()
     clearInterval(monitor)
     clearInterval(heartbeat)
     store.close()
@@ -251,6 +316,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
 
   return {
     server,
+    antigravitySocketPath,
     close() {
       for (const subscriber of subscribers) subscriber.end()
       server.close()

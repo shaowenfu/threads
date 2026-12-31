@@ -93,7 +93,6 @@ h1 { font-size: clamp(25px, 2.1vw, 34px); line-height: 1.45; font-weight: 620; l
 .rule { height: 14px; width: 1px; background: var(--line); margin: 0 6px }
 .mode { font-size: 13px; color: var(--low); gap: 6px; padding: 5px 7px }
 .mode.bound { color: var(--accent); background: var(--chosen) }
-.mode.local-mode { display: inline-flex; align-items: center }
 .mode svg { width: 16px; height: 16px }
 button.mode svg:last-child { width: 12px }
 .send { margin-left: auto; flex: none; width: 35px; height: 35px; border-radius: 12px; background: var(--blue); color: white }
@@ -137,6 +136,15 @@ time { font-size: 12px; color: var(--muted); white-space: nowrap; font-weight: 4
 h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 .detail-head .line { font-size: 12px; color: var(--low); margin-top: 10px }
 .detail-head .secondary { margin-left: auto; font-size: 12px; padding: 4px 9px }
+.thread-connection:has(.antigravity-status:not([hidden]), button) {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px;
+}
+.thread-connection button { margin-left: auto }
+.antigravity-status { color: var(--low); font-size: 12px }
+.antigravity-status::before {
+  content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: #ef924b;
+}
+.antigravity-status[data-connected="true"]::before { background: var(--green) }
 .timeline { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 14px 4px; scroll-padding-block: 14px }
 .timeline > article { margin-bottom: 15px }
 .timeline > article:last-child { margin-bottom: 0 }
@@ -266,6 +274,7 @@ dialog .error { color: #df5955 }
 .coordinator-options small { flex: none; margin-left: auto }
 .coordinator-options button:disabled { background: var(--chosen); color: var(--accent) }
 .coordinator-sessions { margin-top: 4px }
+.manual-thread-binding { margin-top: 12px }
 .wide { width: min(680px,95vw) }
 .board { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px }
 .board section { background: var(--soft); border-radius: 12px; padding: 12px; max-height: 56vh; overflow: auto }

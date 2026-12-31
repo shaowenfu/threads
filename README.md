@@ -19,7 +19,7 @@ Threads opens its own repository first. Choose a project on the left, enter one 
 
 ### Continue a Codex Desktop conversation
 
-In WSL, click the mode button below the center input and select an existing Codex Desktop conversation for the project directory. Keep the original conversation open. Enter submits to that conversation using its model and quota. Switch back to **本地记录** to keep notes locally. Child threads and manual task splitting remain local.
+In WSL, click the mode button below the center input and select an existing Codex Desktop conversation for the project directory. Keep the original conversation open. Enter submits to that conversation using its model and quota. Switch back to **本地记录** to keep notes locally. Child threads start in local mode. Splitting tasks and directing a note with **@** stay local.
 
 Threads connects only to the existing Codex [App Server](https://developers.openai.com/codex/app-server/) Unix socket under `CODEX_HOME` (default `~/.codex`). It requires support for the [Codex queue](https://developers.openai.com/codex/cli/reference/#codex-queue) and matching user message IDs. Threads never starts another Codex process or resumes the conversation in a second process. A queued message can be withdrawn while waiting. If it stays queued, open the conversation in Desktop. Delivery to an unloaded conversation and automatic wake-up are not guaranteed.
 
@@ -32,6 +32,14 @@ Threads stores the binding and synced messages locally. Changing or removing the
 Your messages and local notes display as plain text, preserving line breaks and Markdown characters. Attached images remain available for preview. Assistant replies and progress updates render Markdown tables, lists, quotes, links, math and highlighted code. Copy code, a writing block or the original Markdown. Click a project image or supported Desktop attachment to enlarge it. Image previews support PNG, JPEG, GIF and WebP up to 5 MiB. External images appear as links. All rendering libraries are served locally.
 
 Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
+
+### Connect an existing Antigravity conversation
+
+Keep the same workbench running on port 4317. In the right panel, open a child thread, click **本地记录** below the input and pick an Antigravity conversation. If discovery returns an empty list, paste its conversation ID. Binding alone sends nothing. The right input sends to the selected idle conversation using its account and quota. A busy or disconnected session keeps your draft. Click the mode button to unbind.
+
+For the WSL integration, configure Antigravity to launch Node.js 24 with the absolute path of [the client](apps/client/src/antigravity.ts). The sidecar arguments after the script are `sidecar --project-id=<native-antigravity-project-id>`. The Stop hook arguments are `hook antigravity-stop`. Both must point to the same private workbench directory. Append `--home=<absolute-directory>` to both when overriding the default. The sidecar uses the host-provided connection and `agentapi`. The hook reads the local transcript for a pending request and returns only the matching final response. No global messaging MCP is required.
+
+From the bound Codex Coordinator, run `node apps/client/src/antigravity.ts status <thread-id>` with the Threads child ID. Pipe text to `node apps/client/src/antigravity.ts ask <thread-id>` to send one request and wait for its reply. For a delayed reply, use `node apps/client/src/antigravity.ts result <message-id>` without resending. The right panel keeps the exchange. A reply does not start a new Codex turn. The bridge trusts local processes running under your OS account. The native Antigravity interfaces may vary across versions.
 
 ## Where the code belongs
 

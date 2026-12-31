@@ -19,6 +19,9 @@ const deliveryLabels = {
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
 const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
+const antigravitySession = thread => thread?.provider === 'antigravity' ? thread.sessionId : null
+const antigravityStatus = connected => connected ? 'Antigravity 已连接' : 'Antigravity 未连接'
+const isConversationEntry = m => m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply'
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 function stamp(time) {
   const d = new Date(time), label = dateTime.format(d)
@@ -56,7 +59,8 @@ async function refresh() {
   const response = await fetch('/api/state', {cache:'no-store'})
   if (!response.ok) throw Error('无法加载工作台')
   const next = await response.json()
-  if (state && next.version <= state.version) return
+  if (state && (next.version < state.version ||
+    (next.version === state.version && next.antigravityConnected === state.antigravityConnected))) return
   state = next
   render()
 }
@@ -119,7 +123,7 @@ function render() {
     <span class="slash">/</span><strong>Coordinator</strong>`
   $('#context').innerHTML = `<button data-action="edit" title="${esc(project.path || '项目设置')}">${icon('folder')}${text(project.name)}</button>
     ${project.branch ? `<span>·</span><button data-action="edit">${icon('branch')}${text(project.branch)}</button>` : ''}`
-  const entries = project.messages.filter(m => !m.threadId || m.kind !== 'message')
+  const entries = project.messages.filter(m => !m.threadId || Object.hasOwn(verbs, m.kind))
   $('#center').classList.toggle('empty', !entries.length)
   composer($('#write'))
   const timeline = $('#timeline')
@@ -209,12 +213,16 @@ function feedEntry(m) {
       </details>
     </article>`
     updateActivityEntry(template.content.firstElementChild, m.activity)
-  } else if (m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply') {
+  } else if (isConversationEntry(m)) {
     const prompt = m.kind === 'prompt'
     const reply = m.kind === 'reply'
     const desktop = m.source === 'desktop'
-    const session = m.sessionName ? 'Codex Desktop · ' + m.sessionName : 'Codex Desktop'
-    const author = reply ? 'Codex' : prompt && desktop ? '我 · Desktop' : '我'
+    const antigravity = m.provider === 'antigravity'
+    const provider = antigravity ? 'Antigravity' : 'Codex Desktop'
+    const session = m.sessionName ? provider + ' · ' + m.sessionName : provider
+    const author = reply ? (antigravity ? 'Antigravity' : 'Codex')
+      : prompt && m.sender === 'coordinator' ? 'Coordinator'
+      : prompt && desktop ? '我 · Desktop' : '我'
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
     const sent = prompt && (!desktop || m.delivery)
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
@@ -222,8 +230,9 @@ function feedEntry(m) {
       <div class="bubble rich-message"></div>
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
-        <span>${deliveryLabels[delivery]}</span>
-        ${delivery === 'queued' ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
+        <span>${antigravity && delivery === 'running' ? 'Antigravity 处理中'
+          : antigravity && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]}</span>
+        ${delivery === 'queued' && !antigravity ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
       </div>` : ''}
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
@@ -239,7 +248,8 @@ function feedEntry(m) {
 }
 const feedEntries = new WeakMap()
 function needsUpdate(message, before) {
-  return message.kind !== before.kind || message.source !== before.source || message.createdAt !== before.createdAt ||
+  return message.kind !== before.kind || message.source !== before.source || message.sender !== before.sender ||
+    message.provider !== before.provider || message.createdAt !== before.createdAt ||
     message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
     message.text !== before.text || JSON.stringify(message.attachments) !== JSON.stringify(before.attachments) ||
     JSON.stringify(message.media) !== JSON.stringify(before.media)
@@ -289,9 +299,11 @@ function composer(el, id = '') {
   const dest = project.threads.find(t => t.id === target)
   const main = !id
   const coordinator = main && !dest ? project.coordinator : null
+  const thread = main ? null : project.threads.find(t => t.id === id)
+  const externalSession = antigravitySession(thread)
   const key = main && project.coordinator
     ? draftKey(dest ? 'target:' + dest.id : 'coordinator:' + coordinator.id)
-    : draftKey(id)
+    : draftKey(externalSession ? id + ':antigravity:' + externalSession : id)
   if (el.dataset.key !== key) {
     el.dataset.key = key
     el.innerHTML = `
@@ -301,7 +313,7 @@ function composer(el, id = '') {
         <div class="tools">
           ${main ? button('create','plus','创建子会话') + button('mention','at','指定子会话') + button('split','fork','拆分任务') + '<span class="rule"></span>' : ''}
           ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
-            : `<span class="mode local-mode">${icon('pc')}本地记录</span>`}
+            : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
           <button class="send" type="submit">${icon('arrow')}</button>
         </div>
       </form>
@@ -314,36 +326,43 @@ function composer(el, id = '') {
   }
   const area = el.querySelector('textarea')
   area.placeholder = main && coordinator ? '发给 Codex Desktop，输入 @ 指定本地子会话…'
-    : main && !dest ? '记录想法或任务，输入 @ 指定子会话…' : '写给这个子会话…'
+    : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
+    : externalSession ? '发给 Antigravity 会话…' : '写给这个子会话…'
   const form = area.form
   form.dataset.draft = key
   form.dataset.coordinator = coordinator?.id || ''
+  form.dataset.externalSession = externalSession || ''
   const send = form.querySelector('.send')
-  send.setAttribute('aria-label', coordinator ? '发给 Codex Desktop' : '保存消息')
-  send.title = coordinator ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
-  send.disabled = !area.value.trim() || sendingDrafts.has(key)
-  if (!main) return
+  send.setAttribute('aria-label', coordinator ? '发给 Codex Desktop' : externalSession ? '发给 Antigravity' : '保存消息')
+  send.title = externalSession && !state.antigravityConnected ? 'Antigravity 未连接，草稿会保留'
+    : coordinator || externalSession ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
+  updateSendButton(area)
   const mode = form.querySelector('.mode')
-  const label = coordinator ? 'Codex Desktop · ' + coordinator.name : '本地记录'
+  const label = coordinator ? 'Codex Desktop · ' + coordinator.name
+    : externalSession ? 'Antigravity · ' + (thread.sessionName || externalSession.slice(-8)) : '本地记录'
   if (mode.title !== label) {
     mode.title = label
     mode.innerHTML = `${icon('pc')}${text(label)}${icon('down')}`
   }
-  mode.classList.toggle('bound', Boolean(coordinator))
-  el.querySelector('.target').innerHTML = dest
+  mode.classList.toggle('bound', Boolean(coordinator || externalSession))
+  if (main) el.querySelector('.target').innerHTML = dest
     ? `<button type="button" data-action="unmention" title="取消指定子会话">@${text(dest.title)}${icon('x')}</button>` : ''
 }
-function updateComposer(area) {
+function updateSendButton(area) {
   const form = area.form
-  form.querySelector('.send').disabled = !area.value.trim() || sendingDrafts.has(form.dataset.draft)
-  sessionStorage.setItem(form.dataset.draft, area.value)
+  form.querySelector('.send').disabled = !area.value.trim() || sendingDrafts.has(form.dataset.draft) ||
+    Boolean(form.dataset.externalSession && !state.antigravityConnected)
+}
+function updateComposer(area) {
+  updateSendButton(area)
+  sessionStorage.setItem(area.form.dataset.draft, area.value)
 }
 function rows(threads) {
   return threads.map(t => {
     const latest = project.messages.findLast(m => m.threadId === t.id)
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${status(t)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
-      <span class="preview">${esc(latest?.kind === 'message' ? latest.text : (t.status === 'open' ? '待处理' : '已完成'))}</span></button>`
+      <span class="preview">${esc(latest && isConversationEntry(latest) ? latest.text : (t.status === 'open' ? '待处理' : '已完成'))}</span></button>`
   }).join('')
 }
 function renderWorkers() {
@@ -366,7 +385,7 @@ function renderWorkers() {
       </div>`}`
     return
   }
-  const key = active.id + ':' + active.status
+  const key = projectId + ':' + active.id + ':' + active.status
   const done = active.status === 'done'
   if (pane.dataset.view !== key) {
     pane.dataset.view = key
@@ -376,11 +395,24 @@ function renderWorkers() {
       </header><div class="detail-head"><h2>${esc(active.title)}</h2>
       <div class="line">${status(active)}${done ? '已完成' : '待处理'}
         <button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>
+      </div>
+      <div class="thread-connection">
+        <span class="antigravity-status" role="status" hidden></span>
+        ${done ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
       </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
       <div class="child-write"></div>`
-    if (!done) composer(pane.querySelector('.child-write'), active.id)
   }
-  const notes = project.messages.filter(m => m.kind === 'message' && m.threadId === active.id)
+  if (!done) composer(pane.querySelector('.child-write'), active.id)
+  const binding = pane.querySelector('.antigravity-status')
+  const sessionId = antigravitySession(active)
+  binding.hidden = !sessionId
+  if (sessionId) {
+    binding.dataset.connected = Boolean(state.antigravityConnected)
+    binding.title = active.sessionName ? active.sessionName + ' · ' + sessionId : sessionId
+    const label = antigravityStatus(state.antigravityConnected)
+    if (binding.textContent !== label) binding.textContent = label
+  }
+  const notes = project.messages.filter(m => m.threadId === active.id && isConversationEntry(m))
   const log = pane.querySelector('.timeline')
   feed(log, notes)
   log.classList.toggle('no-messages', !notes.length)
@@ -485,7 +517,7 @@ function mention() {
   const threads = project.threads.filter(t => t.status === 'open')
   dialog('指定子会话', `<p>${project.coordinator
     ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
-    : '输入框里的内容将保存到选中的子会话。'}</p>
+    : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity，请使用右侧子会话的输入框。</p>
     <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${status(t)}${text(t.title)}</button>`).join('')}
     <button data-action="create">${icon('plus')}新建子会话</button></div>`)
 }
@@ -515,6 +547,77 @@ async function coordinators() {
     }).join('') || '<p>当前项目没有可选的 Codex Desktop 会话。</p>'
   } catch (error) {
     if (list.isConnected && modal.open) list.textContent = error.message
+  }
+}
+async function bindThread(options, threadId, sessionId) {
+  if (options.dataset.busy) return
+  const errorLine = modal.querySelector('.error')
+  options.dataset.busy = 'yes'
+  errorLine.textContent = ''
+  try {
+    await change('bindThread', {
+      threadId,
+      provider: sessionId ? 'antigravity' : null,
+      sessionId: sessionId || null,
+    })
+    if (options.isConnected && modal.open) {
+      modal.close()
+      $('#workers .child-write textarea')?.focus()
+    }
+  } catch (error) {
+    if (options.isConnected && modal.open) errorLine.textContent = error.message
+    else notify(error.message)
+  } finally {
+    delete options.dataset.busy
+  }
+}
+async function threadSessions(id) {
+  const thread = project.threads.find(t => t.id === id)
+  if (!thread) return
+  const bound = antigravitySession(thread)
+  dialog('选择子会话接入', `<p>绑定后，右侧输入框会发送到指定的 Antigravity 会话。发送的消息和回复会显示在此子会话中。</p>
+    <p class="antigravity-status" data-connected="${Boolean(state.antigravityConnected)}" role="status">${antigravityStatus(state.antigravityConnected)}</p>
+    <div class="thread-session-options">
+      <div class="results coordinator-options">
+        <button data-action="bind-thread" data-child="${esc(id)}" ${bound ? '' : 'disabled'}>
+          ${icon('pc')}<span>本地记录</span><small>${bound ? '解除绑定' : '当前使用'}</small></button>
+        <div class="coordinator-sessions" aria-live="polite"><p>正在查找本机 Antigravity 会话…</p></div>
+      </div>
+      <form class="manual-thread-binding" hidden>
+        <label>Antigravity 会话 UUID<input name="sessionId" maxlength="36" required autocapitalize="off" spellcheck="false"
+          pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"></label>
+        <button class="primary" type="submit">绑定会话</button>
+      </form>
+    </div>
+    <p class="error" role="alert"></p>`)
+  const options = modal.querySelector('.thread-session-options')
+  const list = options.querySelector('.coordinator-sessions')
+  const manual = options.querySelector('.manual-thread-binding')
+  manual.onsubmit = e => {
+    e.preventDefault()
+    bindThread(options, id, manual.elements.sessionId.value)
+  }
+  try {
+    const response = await fetch('/api/antigravity/sessions?' + new URLSearchParams({projectId}), {cache:'no-store'})
+    const result = await response.json()
+    if (!response.ok) throw Error(result.error || '无法加载 Antigravity 会话')
+    if (!options.isConnected || !modal.open) return
+    const status = modal.querySelector('.antigravity-status')
+    status.dataset.connected = Boolean(result.connected)
+    status.textContent = antigravityStatus(result.connected)
+    list.innerHTML = result.sessions.map(session => {
+      const selected = bound === session.id
+      const statusLabel = Object.hasOwn(sessionLabels, session.status) ? sessionLabels[session.status] : sessionLabels.unknown
+      return `<button data-action="bind-thread" data-id="${esc(session.id)}" data-child="${esc(id)}" title="${esc(session.name)} · ${esc(session.id)}" ${selected ? 'disabled' : ''}>
+        ${icon('chats')}<span>${text(session.name)}<small>${esc(session.id.slice(-8))} · ${statusLabel}</small></span>
+        ${selected ? '<small>已绑定</small>' : ''}</button>`
+    }).join('') || '<p>会话列表为空。可以输入会话 UUID 绑定。</p>'
+    manual.hidden = result.sessions.length > 0
+  } catch (error) {
+    if (options.isConnected && modal.open) {
+      list.textContent = error.message
+      manual.hidden = false
+    }
   }
 }
 function settings() {
@@ -548,6 +651,8 @@ async function handle(action, el) {
     case 'cancel': modal.close(); break
     case 'settings': settings(); break
     case 'coordinators': await coordinators(); break
+    case 'thread-sessions': await threadSessions(id); break
+    case 'bind-thread': await bindThread(el.closest('.thread-session-options'), child, id); break
     case 'bind-coordinator': {
       const options = modal.querySelector('.coordinator-options')
       const errorLine = modal.querySelector('.error')
@@ -684,11 +789,20 @@ app.addEventListener('input', e => {
 app.addEventListener('submit', async e => {
   e.preventDefault()
   const form = e.target, area = form.querySelector('textarea')
-  const {draft: key, coordinator} = form.dataset
+  const {draft: key, coordinator, externalSession, thread: rightThread} = form.dataset
   if (!area.value.trim() || sendingDrafts.has(key)) return
-  const child = form.dataset.thread || target
-  if (child && project.threads.find(t => t.id === child)?.status === 'done') {
+  const child = rightThread || target
+  const childThread = project.threads.find(t => t.id === child)
+  if (childThread?.status === 'done') {
     notify('子会话已完成。请先重新打开，或取消指定。')
+    return
+  }
+  if (rightThread && (antigravitySession(childThread) || '') !== externalSession) {
+    notify('子会话接入已更改。草稿已保留。')
+    return
+  }
+  if (externalSession && !state.antigravityConnected) {
+    notify('Antigravity 未连接，草稿已保留。')
     return
   }
   const savedProject = projectId
@@ -697,6 +811,7 @@ app.addEventListener('submit', async e => {
   updateComposer(area)
   try {
     if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value})
+    else if (externalSession) await change('sendThread', {threadId: rightThread, sessionId: externalSession, text: value})
     else await change('message', {threadId: child, text: value})
     if (sessionStorage.getItem(key) === value) {
       sessionStorage.removeItem(key)
@@ -712,7 +827,7 @@ app.addEventListener('submit', async e => {
     const log = $(child ? '#workers .timeline' : '#timeline')
     if (log) log.scrollTop = log.scrollHeight
   } catch (error) {
-    notify(coordinator && error.status === 409 ? `${error.message}。草稿已保留。` : error.message)
+    notify((coordinator || externalSession) && error.status === 409 ? `${error.message}。草稿已保留。` : error.message)
   } finally {
     sendingDrafts.delete(key)
     if (savedProject === projectId) {

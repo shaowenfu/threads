@@ -19,7 +19,7 @@ npm start
 
 ### 连接已有的 Codex Desktop 对话
 
-在 WSL 中，点击中间输入框下方的模式按钮，选择同一项目目录中的已有对话。保持原会话打开。按 Enter 会把消息交给该会话，使用它的模型和额度。切回「本地记录」即可只在网页中保存。右侧子会话和手动拆分任务仍在本地处理。
+在 WSL 中，点击中间输入框下方的模式按钮，选择同一项目目录中的已有对话。保持原会话打开。按 Enter 会把消息交给该会话，使用它的模型和额度。切回「本地记录」即可只在网页中保存。右侧子会话默认使用本地记录。拆分任务和用 **@** 指定的记录只保存在本地。
 
 Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App Server](https://developers.openai.com/codex/app-server/) 本机接口。需要支持 [Codex 消息队列](https://developers.openai.com/codex/cli/reference/#codex-queue)和消息编号。Threads 不启动第二个 Codex 进程，也不会在另一进程中恢复同一会话。消息还在排队时可以撤回。若一直排队，请在 Desktop 中打开原会话，未加载的会话不保证自动唤醒。
 
@@ -32,6 +32,14 @@ Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App 
 你发的消息和本地记录默认按原文显示，保留换行和 Markdown 符号，图片附件仍可预览。助手回复和进度说明支持 Markdown 表格、列表、引用、链接、公式和代码高亮。可以复制代码、文稿或原始 Markdown。点击项目内的图片或支持的 Desktop 图片附件可放大预览。支持 5 MiB 以内的 PNG、JPEG、GIF 和 WebP。外部图片显示为链接，渲染所需的库全部由本机提供。
 
 不同标签页会自动同步。项目、消息和任务状态默认保存在 `~/.threads-local/workbench/workbench.sqlite`，重启后仍保留。可通过 `THREADS_HOME` 指定其他私有目录的绝对路径。输入中的草稿只保留在当前浏览器标签页。
+
+### 接入已有的 Antigravity 会话
+
+使用同一个 4317 工作台。在右侧点开子会话，点击输入框下方的「本地记录」，选择一个已有的 Antigravity 会话。列表为空时可以粘贴会话编号。绑定本身不会发消息。用右侧输入框发送时，工作台会唤起空闲的目标会话，使用它的账号和额度。对方正忙或连接断开时保留草稿。点击模式按钮可解除绑定。
+
+在 WSL 中，让 Antigravity 用 Node.js 24 启动[客户端脚本](apps/client/src/antigravity.ts)，填写脚本的绝对路径。Sidecar 的脚本参数为 `sidecar --project-id=<Antigravity 原生项目编号>`，Stop 钩子的参数为 `hook antigravity-stop`。两者必须指向同一个工作台私有目录。自定义目录时，分别追加 `--home=<绝对路径>`。Sidecar 使用宿主提供的连接和 `agentapi`。有待处理请求时，钩子在本机读取记录，仅返回与消息编号匹配的最终回复。无需安装全局通信 MCP。
+
+在绑定的 Codex 主会话中，运行 `node apps/client/src/antigravity.ts status <子会话编号>` 查看状态，使用 Threads 的子会话编号。将消息从标准输入传给 `node apps/client/src/antigravity.ts ask <子会话编号>` 即可发送一次并等待回复。回信延迟时，用 `node apps/client/src/antigravity.ts result <消息编号>` 查询，避免重复发信。往来消息保存在右侧，回信不会自动触发新一轮 Codex 对话。此功能信任同一操作系统账号下的本机进程。不同版本的 Antigravity 接口可能有差异。
 
 ## 代码放在哪里
 
