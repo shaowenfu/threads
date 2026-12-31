@@ -17,6 +17,12 @@ Open [localhost:4317](http://localhost:4317) or [127.0.0.1:4317](http://127.0.0.
 
 Threads opens its own repository first. Choose a project on the left, enter one task per line in the center and click **拆分任务** to create up to 12 conversations. Open one on the right, save a note, mark it complete or reopen it. Use **@** to direct a note to a specific conversation and **Ctrl+K** to search. Environment labels group projects. They do not connect to remote machines.
 
+Drag a column divider to resize the workbench. Double-click it or press Home while focused to reset it. Widths adapt to the window and the browser remembers your choices. Narrow screens use slide-out panels.
+
+In a bound conversation, **Enter** queues a message and **Shift+Enter** inserts a line break. Click **撤回** to withdraw a waiting message. In the Codex center pane, **插话** or **Ctrl+Enter** (⌘+Enter on Mac) adds input to the active turn. This requires Desktop support for [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn). A refusal leaves the draft in place. Claude and Antigravity wait for an idle session.
+
+Paste images in the right-hand input, with or without text. Each message can include up to four PNG, JPEG, WebP or GIF images totaling 5 MiB. Unsent images stay in this tab until reload. Submitted images remain in the private workbench directory. A connected child receives local file paths and needs read access to view them.
+
 ### Continue a Codex Desktop conversation
 
 In WSL, click the mode button below the center input and select an existing Codex Desktop conversation for the project directory. Keep the original conversation open. Enter submits to that conversation using its model and quota. Switch back to **本地记录** to keep notes locally. Child threads start in local mode. Splitting tasks and directing a note with **@** stay local.
@@ -33,9 +39,13 @@ Your messages and local notes display as plain text, preserving line breaks and 
 
 Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
 
+### Follow child activity
+
+The right pane expands the current turn with elapsed time, public progress notes and tool summaries. When the reply arrives, click the elapsed time to review the collapsed steps. Threads checks the bound local log every second during a tracked turn. Claude requires a matching prompt ID from the project hooks. Antigravity requires the message ID of a request sent through Threads. Without a matching log the pane can show elapsed time only. The workbench stores up to 100 summary steps per turn and discards them on unbind. It omits private reasoning, tool inputs, command text and tool output.
+
 ### Connect an existing Antigravity conversation
 
-Keep the same workbench running on port 4317. In the right panel, open a child thread, click **本地记录** below the input and pick an Antigravity conversation. If discovery returns an empty list, paste its conversation ID. Binding alone sends nothing. The right input sends to the selected idle conversation using its account and quota. A busy or disconnected session keeps your draft. Click the mode button to unbind.
+Keep the same workbench running on port 4317. In the right panel, open a child thread, click **本地记录** below the input and pick an Antigravity conversation. If discovery returns an empty list, paste its conversation ID. Binding alone sends nothing. The right input sends to the selected idle conversation using its account and quota. While busy or disconnected, messages wait in the workbench queue for the same conversation. Click the mode button to unbind.
 
 For the WSL integration, configure Antigravity to launch Node.js 24 with the absolute path of [the client](apps/client/src/antigravity.ts). The sidecar arguments after the script are `sidecar --project-id=<native-antigravity-project-id>`. The Stop hook arguments are `hook antigravity-stop`. Both must point to the same private workbench directory. Append `--home=<absolute-directory>` to both when overriding the default. The sidecar uses the host-provided connection and `agentapi`. The hook reads the local transcript for a pending request and returns only the matching final response. No global messaging MCP is required.
 
@@ -44,6 +54,8 @@ From the bound Codex Coordinator, run `node apps/client/src/antigravity.ts list`
 ### Connect an existing Claude Desktop conversation
 
 Open the project's Claude Code conversation in the same WSL environment with cross-session messaging enabled. In a right-hand thread, use the session picker to select **Claude Desktop**. Threads lists live sessions in the project's directory. Binding sends nothing and imports no earlier history. Sending a message uses the selected account and quota. Approve held requests in Claude.
+
+If the original process exits, reopen the same conversation in Claude Desktop. Threads keeps the binding and checks for the same session ID in the project every three seconds while a queue is pending. It does not launch Claude. Changing the binding or closing the child withdraws its unsent messages.
 
 For replies and new Desktop turns, configure the project's local Claude hooks for `SessionStart`, `UserPromptSubmit`, `Stop` and `SessionEnd`. Each runs Node.js 24 with the absolute path to [the client](apps/client/src/claude.ts) followed by `hook`. Use the same `THREADS_HOME` as the workbench. Hooks forward new text only for a bound session and match replies by prompt ID. Missing events are not recovered from transcripts.
 

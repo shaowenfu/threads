@@ -3,6 +3,7 @@ import {constants} from 'node:fs'
 import {open, realpath} from 'node:fs/promises'
 import {homedir, tmpdir} from 'node:os'
 import {isAbsolute, join, relative, resolve} from 'node:path'
+import {imageType, maxImageBytes as limit} from './child-images.ts'
 import {marked} from 'marked'
 import {connectDesktop} from './codex-desktop.ts'
 import type {Attachment} from './desktop-history.ts'
@@ -12,7 +13,7 @@ import type {Message} from './workbench-store.ts'
 type Project = {id:string; path:string; coordinator:{id:string}|null; messages:Message[]}
 type Local = {root:string; path:string; viewedTemp?:boolean}
 type Source = Local | {threadId:string; attachment:Attachment}
-const limit = 5 * 1024 * 1024
+
 const missing = () => new WorkbenchError(404,'找不到此图片。')
 const codexHome = process.env.CODEX_HOME || join(homedir(),'.codex')
 
@@ -42,19 +43,16 @@ async function readLocal({root,path,viewedTemp}:Local) {
 
 function image(bytes:Buffer) {
   if (bytes.length > limit) throw missing()
-  const header = bytes.subarray(0,12).toString('hex')
-  if (header.startsWith('89504e470d0a1a0a')) return {mime:'image/png',bytes}
-  if (header.startsWith('ffd8ff')) return {mime:'image/jpeg',bytes}
-  if (/^47494638(37|39)61/u.test(header)) return {mime:'image/gif',bytes}
-  if (/^52494646.{8}57454250/u.test(header)) return {mime:'image/webp',bytes}
+  const type = imageType(bytes)
+  if (type) return {mime:'image/'+type,bytes}
   throw missing()
 }
 
 // Only issue URLs for images actually referenced by messages. The browser
 // cannot supply a file path, a Desktop item ID, or a remote image URL.
-export function createMedia(socketPath?:string) {
+export function createMedia(socketPath?:string, home?:string) {
   const sources = new Map<string,Source>()
-  function presentMessage({images,...message}:Message, project:Project) {
+  function presentMessage({images,pictures,...message}:Message, project:Project) {
     function register(source:Source) {
       const key = createHash('sha256').update(JSON.stringify([project.id,message.id,source])).digest('hex')
       const url = '/api/media/' + key
@@ -85,6 +83,10 @@ export function createMedia(socketPath?:string) {
       } catch { /* Invalid Markdown still displays as text. */ }
     }
     const attachments = []
+    for (const name of pictures ?? []) {
+      if (!home || !/^paste-[a-f0-9-]{36}\.(png|jpeg|gif|webp)$/u.test(name)) continue
+      attachments.push({url:register({root:home,path:join(home,name),viewedTemp:true}),alt:'粘贴的图片'})
+    }
     for (const attachment of images ?? []) {
       if (!project.coordinator) continue
       const path = attachment.localPath

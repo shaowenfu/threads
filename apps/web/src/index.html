@@ -34,6 +34,8 @@
       </footer>
     </aside>
     <button class="shade" aria-label="关闭导航" data-action="dismiss"></button>
+    <div class="splitter" data-side="left" role="separator" tabindex="0" aria-orientation="vertical"
+      aria-label="调整项目栏宽度" aria-controls="sidebar" title="拖动调整项目栏，双击恢复"></div>
     <main>
       <header class="topbar">
         <button class="icon show-left" data-action="left" title="项目与环境" aria-label="项目与环境"><svg><use href="/icons.svg#panel"/></svg></button>
@@ -52,6 +54,8 @@
         <div id="write"></div>
       </div>
     </main>
+    <div class="splitter" data-side="right" role="separator" tabindex="0" aria-orientation="vertical"
+      aria-label="调整子会话宽度" aria-controls="workers" title="拖动调整子会话，双击恢复"></div>
     <aside id="workers" aria-label="子会话面板"></aside>
   </div>
   <dialog id="modal" aria-labelledby="dialog-title"></dialog>

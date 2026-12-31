@@ -5,10 +5,11 @@ import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
 import {WorkbenchError, openWorkbench, readRequest, type Delivery} from './workbench-store.ts'
-import {connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
+import {activeTurn, steer, connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
+import {createChildActivityReader, type ActivityRoots} from '../../../packages/adapters/src/child-activity.ts'
 import {createClaudeDesktop} from './claude-desktop.ts'
 import type {ClaudeRegistryOptions} from '../../../packages/adapters/src/claude.ts'
 import {defaultBridgeSocketPath} from '../../../packages/adapters/src/antigravity-session.ts'
@@ -17,6 +18,7 @@ const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/panes.js', ['panes.js', 'text/javascript; charset=utf-8']],
   ['/rich.js', ['rich.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']],
@@ -29,7 +31,7 @@ for (const [path, location] of [
   ['highlight', import.meta.resolve('@highlightjs/cdn-assets/highlight.min.js')],
   ['katex', new URL('katex.min.js', import.meta.resolve('katex')).href],
 ]) assets.set('/vendor/' + path + '.js', [location, 'text/javascript; charset=utf-8'])
-const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const maxRequestBytes = 256 * 1024
 
 function sendJson(response: ServerResponse, status: number, data: unknown) {
@@ -56,11 +58,11 @@ function checkOrigin(request: IncomingMessage, origin: string) {
   }
 }
 
-async function readJson(request: IncomingMessage, response: ServerResponse): Promise<unknown> {
+async function readJson(request: IncomingMessage, response: ServerResponse, limit = maxRequestBytes): Promise<unknown> {
   if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/iu.test(request.headers['content-type'] ?? '')) {
     throw new WorkbenchError(415, '请使用 UTF-8 JSON 提交操作。')
   }
-  if (Number(request.headers['content-length']) > maxRequestBytes) {
+  if (Number(request.headers['content-length']) > limit) {
     response.setHeader('Connection', 'close')
     throw new WorkbenchError(413, '操作内容过大。')
   }
@@ -69,7 +71,7 @@ async function readJson(request: IncomingMessage, response: ServerResponse): Pro
   let bytes = 0
   for await (const chunk of request.iterator({destroyOnReturn: false}) as AsyncIterable<Buffer>) {
     bytes += chunk.length
-    if (bytes > maxRequestBytes) {
+    if (bytes > limit) {
       response.setHeader('Connection', 'close')
       request.resume()
       throw new WorkbenchError(413, '操作内容过大。')
@@ -104,9 +106,9 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
 }
 
 export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
-  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions) {
+  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots) {
   const store = openWorkbench(home)
-  const media = createMedia(socketPath)
+  const media = createMedia(socketPath,home)
   const subscribers = new Set<ServerResponse>()
   function notifySubscribers(frame: string) {
     for (const subscriber of subscribers) {
@@ -119,9 +121,25 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   }
   let closed = false
   const claude = createClaudeDesktop(store,changed,claudeRegistry)
+  const readProgress = createChildActivityReader(activityRoots)
+  function captureProgress() {
+    if (closed) return
+    const turns = store.activeChildren()
+    let updated = false
+    readProgress(turns,(turn,steps) => {
+      if (store.childSteps(turn,steps)) updated = true
+    })
+    for (const turn of turns) {
+      // Native Desktop turns have no pending web request to time out if Stop is missed.
+      if (turn.delivery === 'native' && Date.now()-turn.startedAt > 180_000 &&
+          claude.session(turn.path,turn.sessionId)?.status !== 'active' && store.pauseActivity(turn.messageId)) updated = true
+    }
+    if (updated) changed()
+  }
   const antigravitySocketPath = defaultBridgeSocketPath(home)
   const antigravity = createAntigravityBridge(antigravitySocketPath,async (method,params) => {
     if (closed) throw new WorkbenchError(503,'工作台正在关闭。')
+    if (method === 'claude/stop' || method === 'antigravity/reply') captureProgress()
     if (method.startsWith('claude/')) return claude.hook(method,params)
     if (method === 'antigravity/pendingForSession' || method === 'antigravity/reply') {
       const d = store.childDelivery(String(params.sessionId ?? ''))
@@ -180,13 +198,54 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       // Ambiguous disconnects are reconciled by client ID, never resubmitted.
     } finally { inFlight.delete(d.messageId) }
   }
+  async function dispatchChild(d:Delivery, sender:string, peer?:ReturnType<typeof claude.session>) {
+    inFlight.add(d.messageId)
+    changed()
+    try {
+      const text = store.outgoing(d.messageId)
+      if (peer) await claude.send(peer,d.messageId,text,sender)
+      else await antigravity.send(d.sessionId,d.messageId,text,sender)
+      if (!closed) store.update(d,{delivery:peer ? 'sent' : 'running'})
+    } catch {
+      const name = peer ? 'Claude Desktop' : 'Antigravity'
+      if (!closed) store.update(d,{delivery:'unknown',error:`未确认投递，请在 ${name} 原会话查看。`})
+    } finally {
+      inFlight.delete(d.messageId)
+      if (!closed) changed()
+    }
+  }
+
+  // Each child has its own FIFO. A disconnected sidecar must not block other
+  // children, Codex history or the HTTP response that accepts the next draft.
+  const polling = new Set<string>()
+  async function drainChild(d:Delivery) {
+    if (polling.has(d.sessionId)) return
+    polling.add(d.sessionId)
+    try {
+      const peer = d.provider === 'claude' ? claude.session(store.location(d.projectId),d.sessionId) : undefined
+      const session = d.provider === 'claude' ? peer : await antigravity.session(d.sessionId).catch(()=>null)
+      if (closed || session?.id !== d.sessionId || session.status !== 'idle') return
+      const claimed = store.claim(d)
+      if (claimed) await dispatchChild(claimed,'user',peer)
+    } finally { polling.delete(d.sessionId) }
+  }
+  function drainChildren() {
+    const seen = new Set<string>()
+    for (const d of store.pending()) {
+      if (!d.threadId || seen.has(d.sessionId)) continue
+      seen.add(d.sessionId)
+      if (d.delivery === 'scheduled') void drainChild(d).catch(()=>{})
+    }
+  }
   let lastRead = 0
   async function reconcile() {
-    if (closed || checking) return
+    if (closed) return
     if (subscribers.size) claude.refreshStatus()
+    drainChildren()
+    if (checking) return
     const all = store.pending().filter(d => !inFlight.has(d.messageId))
     const pending = all.filter(d=>!d.threadId)
-    const overdue = all.filter(d=>d.threadId && Date.now()-d.createdAt>180_000)
+    const overdue = all.filter(d=>d.threadId && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
     const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
     if (!pending.length && !bindings.length && !overdue.length) return
     checking = true
@@ -206,8 +265,16 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       await connectDesktop(socketPath, async rpc => {
         for (const d of pending) {
           if (closed) return
+          if (d.delivery === 'scheduled') {
+            const claimed = store.claim(d)
+            if (claimed) {
+              await submitCoordinator(rpc,claimed,store.outgoing(d.messageId))
+              if (!closed) changed()
+            }
+            continue
+          }
           if (d.delivery === 'waiting') {
-            if (pending.some(other=>other.sessionId === d.sessionId && other.messageId !== d.messageId)) continue
+            if (pending.find(other=>other.sessionId === d.sessionId) !== d) continue
             if (!await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId) || closed) continue
             const report = store.waitingReport(d.messageId)
             // Claim before sending. A withdrawal, rebind or competing process
@@ -237,6 +304,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       // Retry observation only. A lost queue receipt must never cause another submission.
     } finally { checking = false }
   }
+  const activityMonitor = setInterval(captureProgress,1000)
+  activityMonitor.unref()
   const monitor = setInterval(reconcile, 3000)
   monitor.unref()
 
@@ -247,6 +316,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (prior.id) return {id:prior.id,changed:false}
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       if (!action.sessionId) return store.action(request)
+      if (action.type === 'sendThread' && action.mode === 'queue') {
+        const result = store.action(request)
+        if (result.changed) drainChildren()
+        return result
+      }
       const path = store.location(action.projectId)
       const isClaude = action.provider === 'claude'
       const name = isClaude ? 'Claude Desktop' : 'Antigravity'
@@ -259,23 +333,12 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       const result = store.action(request,{path,session,coordinatorId})
       if (!result.changed || action.type === 'bindThread') return result
       const d = store.pending().find(d=>d.messageId === result.id)!
-      inFlight.add(d.messageId)
-      changed()
-      try {
-        const sender = coordinatorId ? 'coordinator' : 'user'
-        if (claudeSession) await claude.send(claudeSession,d.messageId,action.text,sender)
-        else await antigravity.send(session.id,d.messageId,action.text,sender)
-        // A hook or receipt may have advanced this delivery while sending.
-        if (!closed) store.update(d,{delivery:isClaude ? 'sent' : 'running'})
-      } catch {
-        // A lost receipt isn't permission to send the prompt a second time.
-        if (!closed) store.update(d,{delivery:'unknown',error:`未确认投递，请在 ${name} 原会话查看。`})
-      } finally { inFlight.delete(d.messageId) }
+      await dispatchChild(d,coordinatorId ? 'coordinator' : 'user',claudeSession)
       return result
     }
     if (action.type === 'cancelCoordinator') {
       const d = store.pending().find(row => row.messageId === action.messageId && row.projectId === action.projectId)
-      if (d?.delivery === 'waiting') return store.action(request)
+      if (d?.delivery === 'waiting' || d?.delivery === 'scheduled') return store.action(request)
       if (!d || d.delivery !== 'queued' || !await connectDesktop(socketPath,rpc => withdraw(rpc,d))) {
         throw new WorkbenchError(409,'消息已离开队列，无法撤回')
       }
@@ -288,10 +351,28 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     return connectDesktop(socketPath, async rpc => {
       const session = (await sessions(rpc,path)).find(item => item.id === action.sessionId)
       if (!session) throw new WorkbenchError(409,'当前项目中找不到该 Codex Desktop 会话')
-      const result = store.action(request,{path,session})
+      const steerTurn = action.type === 'sendCoordinator' && action.mode === 'steer'
+        ? await activeTurn(rpc,session.id) : undefined
+      const result = store.action(request,{path,session,steerTurn})
       if (action.type !== 'sendCoordinator' || !result.changed) return result
+      if (steerTurn) {
+        // Steer adds an input to the active turn, which retains its one final reply.
+        try {
+          await steer(rpc,session.id,steerTurn,result.id,action.text)
+          if (!closed) store.finishSteer(result.id,'steered')
+        } catch (error) {
+          const refused = error instanceof WorkbenchError && error.status === 502
+          if (!closed) {
+            if (refused) store.finishSteer(result.id,'failed','Codex 未接受插话，请改用排队发送。')
+            else store.finishSteer(result.id,'unknown','无法确认插话结果，请在原会话核实。')
+            changed()
+          }
+          if (refused) throw new WorkbenchError(409,'当前轮已结束或 Desktop 不支持插话，请改用排队发送')
+        }
+        return result
+      }
       const d = store.pending().find(row => row.messageId === result.id)!
-      await submitCoordinator(rpc,d,action.text)
+      if (d.delivery === 'sending') await submitCoordinator(rpc,d,action.text)
       return result
     })
   }
@@ -342,8 +423,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         response.end(image.bytes)
         return
       }
-      if (request.method === 'POST' && path === '/api/action') {
-        const action = await readJson(request, response)
+      if (request.method === 'POST' && (path === '/api/action' || path === '/api/send' || path === '/api/action/images')) {
+        const action = await readJson(request, response, path === '/api/action/images' ? 7*1024*1024 : maxRequestBytes)
         const {id, changed:updated} = await act(action)
         sendJson(response, 200, {id})
         if (updated) changed()
@@ -377,6 +458,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     claude.close()
     antigravity.close()
     clearInterval(monitor)
+    clearInterval(activityMonitor)
     clearInterval(heartbeat)
     store.close()
   })

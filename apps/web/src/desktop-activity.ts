@@ -6,7 +6,7 @@ type Step = {
   imagePath?:string
 }
 export type Activity = {
-  status:'running'|'completed'|'interrupted'|'failed'
+  status:'running'|'completed'|'interrupted'|'failed'|'unconfirmed'
   startedAt:number
   completedAt:number|null
   steps:Step[]

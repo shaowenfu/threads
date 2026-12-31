@@ -33,9 +33,9 @@ svg { display: inline-block; width: 18px; height: 18px; flex: none; fill: none; 
 .mobile, .shade, .show-left { display: none }
 #app { height: 100vh; height: 100dvh; display: flex; isolation: isolate }
 #sidebar, main, #workers { display: flex; flex-direction: column; min-width: 0; background: var(--paper) }
-#sidebar { width: clamp(216px, 17.3vw, 286px); flex: none; background: var(--sidebar); border-right: 1px solid var(--line) }
+#sidebar { width: var(--pane-left, clamp(216px, 17.3vw, 286px)); flex: none; background: var(--sidebar); border-right: 1px solid var(--line) }
 main { flex: 1 }
-#workers { width: clamp(292px, 24vw, 460px); flex: none; border-left: 1px solid var(--line) }
+#workers { width: var(--pane-right, clamp(292px, 24vw, 460px)); flex: none; border-left: 1px solid var(--line) }
 header { display: flex; align-items: center; gap: 10px; min-width: 0 }
 .brand, .topbar { height: 64px; flex: none }
 .brand { padding: 0 15px 0 21px }
@@ -297,13 +297,10 @@ dialog .error { color: #df5955 }
 @media (min-width:901px) {
   .hide-nav #sidebar, .hide-workers #workers { display: none }
   .hide-nav .show-left { display: inline-flex }
-  .expanded #workers { width: min(51%, calc(100% - 586px)); min-width: 315px }
 }
 @media (max-width:1100px) {
   .topbar { padding-inline: 14px }
   #center { padding-inline: 20px }
-  #sidebar { width: 202px }
-  #workers { width: 275px }
   .suggestions { gap: 5px }
   .suggestions button { padding: 6px 9px; font-size: 12px; gap: 4px }
 }
@@ -348,7 +345,8 @@ dialog .error { color: #df5955 }
 #center:not(.empty) textarea { min-height: 29px; margin-bottom: 2px }
 #center:not(.empty) .composer .target button { margin-bottom: 3px }
 #center:not(.empty) .tools .icon { width: 26px; height: 27px }
-#center:not(.empty) .tools .send { width: 30px; height: 30px; border-radius: 9px }
+#center:not(.empty) .tools .send:not(.queue) { width: 30px }
+#center:not(.empty) .tools .send { height: 30px; border-radius: 9px }
 .tools .mode { min-width: 0 }
 @media (max-width: 540px) {
   .timeline { padding-inline: 0; padding-block: 10px }
@@ -359,3 +357,37 @@ dialog .error { color: #df5955 }
   .tools .rule { margin-inline: 3px }
   .code-copy, .note .icon { min-height: 26px; min-width: 26px }
 }
+
+.splitter { display: none }
+@media (min-width:901px) {
+  #app:not(.hide-nav) [data-side="left"], #app:not(.hide-workers) [data-side="right"] {
+    display: block; position: relative; z-index: 1; flex: 0 0 10px; margin-inline: -5px;
+    cursor: col-resize; touch-action: none; outline: none;
+  }
+  .splitter::after { content: ''; position: absolute; inset: 0 4px; transition: background .12s }
+  .splitter:is(:hover,:active,:focus-visible)::after { background: var(--accent) }
+  #app.resizing { cursor: col-resize; user-select: none }
+}
+.tools .steer { flex: none; font-size: 12px; padding: 5px 7px; color: var(--accent); background: var(--chosen) }
+.tools .steer:disabled { background: transparent; color: var(--muted) }
+.tools .send.queue { width: auto; white-space: nowrap; gap: 3px; padding-inline: 8px; font-size: 12px }
+.tools .send.queue svg { width: 15px; height: 15px }
+.tools .steer + .send { margin-left: 1px }
+.tools .steer { margin-left: auto }
+.delivery[data-delivery="scheduled"], .delivery[data-delivery="steering"] { color: var(--accent) }
+.draft-images:not(:empty) { display: flex; gap: 7px; flex-wrap: wrap; padding: 2px 2px 8px }
+.draft-images button { position: relative }
+.draft-images img { width: 50px; height: 50px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line) }
+.draft-images svg { position: absolute; right: -3px; top: -4px; width: 17px; height: 17px; border-radius: 50%; background: var(--ink); color: var(--paper); padding: 2px }
+@media (max-width: 410px) {
+  .tools .send.queue { padding-inline: 6px }
+  #write .tools .send.queue svg, #write .tools .rule { display: none }
+  #write .tools .mode.bound { gap: 2px; padding-inline: 4px }
+}
+#workers .activity-entry { margin: 4px 0 13px; min-width: 0 }
+#workers .activity-summary { font-size: 12px }
+#workers .activity-step { font-size: 12px; line-height: 1.65 }
+#workers .activity-step.rich-message { font-size: 13px }
+#workers [data-activity-status="running"] .activity-state { color: var(--accent) }
+#workers [data-activity-status="running"] .activity-steps:empty { display: block; padding-block: 3px; font-size: 12px }
+#workers [data-activity-status="running"] .activity-steps:empty::before { content: '等待会话返回执行步骤…' }

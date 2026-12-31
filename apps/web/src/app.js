@@ -13,7 +13,7 @@ const status = t => `<span class="status ${t.status}">${icon(t.status)}</span>`
 const isMobile = () => matchMedia('(max-width: 900px)').matches
 const verbs = {created: '创建了子会话', done: '标记为已完成', reopened: '重新打开了子会话'}
 const deliveryLabels = {
-  sending: '发送中', waiting: '等待 Codex 当前轮结束', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
+  scheduled: '排队中', withdrawn: '已撤回', steering: '插话待确认', steered: '已插话', sending: '发送中', waiting: '等待 Codex 当前轮结束', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
   held: '等待在 Claude Desktop 中批准', sent: '已发送，等待 Claude Desktop 接收',
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
@@ -28,6 +28,7 @@ const antigravityStatus = (connected, waiting = false) => !connected ? 'Antigrav
 const pendingDeliveries = new Set(['sending', 'queued', 'running'])
 const claudePendingDeliveries = new Set([...pendingDeliveries, 'held', 'sent'])
 const waitingThreads = new Set()
+const runningChildren = new Map()
 function childConnection(thread) {
   if (!externalSession(thread)) return null
   const waiting = waitingThreads.has(thread.id)
@@ -36,9 +37,11 @@ function childConnection(thread) {
     return {online, waiting, label: antigravityStatus(online, waiting)}
   }
   const online = thread.sessionStatus !== 'offline'
-  const busy = thread.sessionStatus === 'active'
-  const label = !online ? '未连接' : waiting ? '等待回复'
-    : busy ? '处理中 · 可发至下一轮' : thread.sessionStatus === 'idle' ? '空闲' : '状态未知'
+  const executing = runningChildren.has(thread.id)
+  const busy = executing || thread.sessionStatus === 'active'
+  const label = executing ? (online ? '执行中' : '执行中 · 发送通道暂不可用')
+    : !online ? '等待打开原会话 · 可排队' : waiting ? '等待回复'
+    : busy ? '处理中 · 可排队' : thread.sessionStatus === 'idle' ? '空闲' : '状态未知'
   return {online, waiting, busy, label: 'Claude Desktop ' + label}
 }
 const isConversationEntry = m => m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply'
@@ -54,6 +57,54 @@ let projectId = sessionStorage.getItem('project')
 let threadId = sessionStorage.getItem('thread')
 const draftKey = (id = '') => 'draft:' + projectId + ':' + id
 const sendingDrafts = new Set()
+const draftImages = new Map()
+function showPictures(form) {
+  const list = form.querySelector('.draft-images')
+  if (!list) return
+  const images = draftImages.get(form.dataset.draft) || []
+  list.replaceChildren(...images.map(({url},index) => {
+    const remove = document.createElement('button')
+    remove.type = 'button'
+    remove.title = '移除图片 ' + (index+1)
+    remove.setAttribute('aria-label',remove.title)
+    remove.innerHTML = '<img alt="粘贴的图片">' + icon('x')
+    remove.querySelector('img').src = url
+    remove.onclick = () => {
+      if (sendingDrafts.has(form.dataset.draft)) return
+      URL.revokeObjectURL(url)
+      images.splice(index,1)
+      showPictures(form)
+      updateSendButton(form.querySelector('textarea'))
+    }
+    return remove
+  }))
+}
+function encodeImage({file}) {
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result.split(',')[1])
+    reader.onerror = () => reject(Error('无法读取图片，请重新粘贴。'))
+    reader.readAsDataURL(file)
+  })
+}
+app.addEventListener('paste', e => {
+  if (!e.target.matches('.child-write textarea')) return
+  const files = [...e.clipboardData.files].filter(f => f.type.startsWith('image/'))
+  if (!files.length) return
+  e.preventDefault()
+  const form = e.target.form, key = form.dataset.draft
+  if (sendingDrafts.has(key)) return notify('正在发送，请稍后再粘贴。')
+  const images = draftImages.get(key) || []
+  const all = [...images.map(i => i.file), ...files]
+  if (all.length > 4 || all.some(f => !['image/png','image/jpeg','image/webp','image/gif'].includes(f.type))
+      || all.reduce((sum,f) => sum + f.size,0) > 5*1024*1024) {
+    return notify('最多 4 张 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。')
+  }
+  for (const file of files) images.push({file,url:URL.createObjectURL(file)})
+  draftImages.set(key,images)
+  showPictures(form)
+  updateSendButton(e.target)
+})
 const theme = () => document.documentElement.dataset.theme
 function setTheme(value) {
   document.documentElement.dataset.theme = value
@@ -94,16 +145,18 @@ async function refresh() {
   render()
 }
 const pending = new Map()
-async function change(type, details) {
-  const key = JSON.stringify({type, projectId, ...details})
+async function change(type, details, projectIdForSend = projectId, pictureKeys) {
+  const data = {type, projectId:projectIdForSend, ...details}
+  const key = JSON.stringify({...data,pictures:pictureKeys})
   const requestId = pending.get(key) || crypto.randomUUID()
   pending.set(key, requestId)
-  const response = await fetch('/api/action', {
+  const response = await fetch(details.pictures ? '/api/action/images' : details.mode ? '/api/send' : '/api/action', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({type, projectId, ...details, requestId})
+    body: JSON.stringify({...data, requestId})
   })
   const result = await response.json()
   if (!response.ok) {
+    if (response.status < 500) pending.delete(key)
     const error = Error(result.error || '操作失败')
     error.status = response.status
     throw error
@@ -131,7 +184,9 @@ function select(id, child = null, reveal = false) {
 function render() {
   project = state.projects.find(p => p.id === projectId) || state.projects[0]
   waitingThreads.clear()
+  runningChildren.clear()
   for (const m of project.messages) {
+    if (m.threadId && m.activity?.status === 'running') runningChildren.set(m.threadId,m.activity)
     if (m.threadId && m.kind === 'prompt' && m.source !== 'desktop' &&
       ((m.provider === 'antigravity' && pendingDeliveries.has(m.delivery)) ||
         (m.provider === 'claude' && claudePendingDeliveries.has(m.delivery)))) {
@@ -165,11 +220,11 @@ function render() {
   composer($('#write'))
   const timeline = $('#timeline')
   feed(timeline, entries)
-  syncActivityClock(timeline)
   renderWorkers()
+  syncActivityClock(app)
   connection(connected)
 }
-const activityLabels = {running: '执行中', interrupted: '已中断', failed: '执行失败'}
+const activityLabels = {running: '执行中', unconfirmed: '等待确认结果', interrupted: '已中断', failed: '执行失败'}
 const activityIcons = {command:'terminal',files:'pen',tool:'layers',agent:'fork',context:'history',
   image:'image',search:'search',plan:'board'}
 function showActivityElapsed(entry, start, end) {
@@ -291,7 +346,7 @@ function feedEntry(m) {
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
         <span>${deliveryLabel}</span>
-        ${(delivery === 'waiting' || delivery === 'queued') && !m.threadId ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
+        ${delivery === 'scheduled' || ((delivery === 'waiting' || delivery === 'queued') && !m.threadId) ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
       </div>` : ''}
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
@@ -377,12 +432,14 @@ function composer(el, id = '') {
     el.innerHTML = `
       <form class="composer" data-thread="${id}">
         <div class="target"></div>
+        ${main ? '' : '<div class="draft-images"></div>'}
         <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
         <div class="tools">
           ${main ? button('create','plus','创建子会话') + button('mention','at','指定子会话') + button('split','fork','拆分任务') + '<span class="rule"></span>' : ''}
           ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
-          <button class="send" type="submit">${icon('arrow')}</button>
+          ${coordinator ? '<button class="steer" type="submit" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>' : ''}
+          <button class="send${coordinator || sessionId ? ' queue' : ''}" type="submit">${coordinator || sessionId ? '排队' : ''}${icon('arrow')}</button>
         </div>
       </form>
       ${main ? `<div class="suggestions">
@@ -395,14 +452,16 @@ function composer(el, id = '') {
   const area = el.querySelector('textarea')
   area.placeholder = main && coordinator ? '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
-    : sessionId ? `发给 ${providerName} 会话…` : '写给这个子会话…'
+    : sessionId ? `发给 ${providerName}，可粘贴图片…` : '写给这个子会话，可粘贴图片…'
   const form = area.form
+  const newDraft = form.dataset.draft !== key
   form.dataset.draft = key
+  if (newDraft) showPictures(form)
   form.dataset.coordinator = coordinator?.id || ''
   form.dataset.externalSession = sessionId || ''
   form.dataset.externalProvider = provider
   const send = form.querySelector('.send')
-  send.setAttribute('aria-label', coordinator ? '发给 Codex Desktop' : sessionId ? '发给 ' + providerName : '保存消息')
+  send.setAttribute('aria-label', coordinator ? '排队发给 Codex Desktop' : sessionId ? '排队发给 ' + providerName : '保存消息')
   updateSendButton(area)
   const mode = form.querySelector('.mode')
   const label = coordinator ? 'Codex Desktop · ' + coordinator.name
@@ -419,13 +478,12 @@ function updateSendButton(area) {
   const form = area.form
   const {draft, coordinator, externalSession: sessionId, externalProvider: provider, thread} = form.dataset
   const status = sessionId ? childConnection(project.threads.find(t => t.id === thread)) : null
-  const disconnected = status?.online === false
   const send = form.querySelector('.send')
-  send.disabled = !area.value.trim() || sendingDrafts.has(draft) || Boolean(disconnected || status?.waiting)
-  send.title = disconnected ? `${childProviders[provider]} 未连接，草稿会保留`
-    : status?.waiting ? `等待 ${childProviders[provider]} 回复，草稿会保留`
-    : status?.busy ? 'Enter 发送至 Claude Desktop 下一轮，Shift + Enter 换行'
-    : coordinator || sessionId ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
+  send.disabled = (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
+  const steer = form.querySelector('.steer')
+  if (steer) steer.disabled = send.disabled
+  send.title = status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
+    : coordinator || sessionId ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
 }
 function updateComposer(area) {
   updateSendButton(area)
@@ -433,13 +491,16 @@ function updateComposer(area) {
 }
 function rows(threads) {
   return threads.map(t => {
-    const latest = project.messages.findLast(m => m.threadId === t.id)
+    const latest = project.messages.findLast(m => m.threadId === t.id && m.kind !== 'activity')
+    const progress = runningChildren.get(t.id)
+    const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
+      : latest && isConversationEntry(latest) ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : (t.status === 'open' ? '待处理' : '已完成')
     const binding = childConnection(t)
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${status(t)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
       ${binding ? `<span class="thread-session-status${t.provider === 'antigravity' ? ' antigravity-status' : ''}"
         data-connected="${binding.online}" data-waiting="${Boolean(binding.online && (binding.waiting || binding.busy))}">${binding.label}</span>` : ''}
-      <span class="preview">${esc(latest && isConversationEntry(latest) ? latest.text : (t.status === 'open' ? '待处理' : '已完成'))}</span></button>`
+      <span class="preview">${esc(preview)}</span></button>`
   }).join('')
 }
 function renderWorkers() {
@@ -492,10 +553,12 @@ function renderWorkers() {
   if (connection) {
     binding.dataset.connected = connection.online
     binding.dataset.waiting = Boolean(connection.online && (connection.waiting || connection.busy))
-    binding.title = active.sessionName ? active.sessionName + ' · ' + sessionId : sessionId
+    const name = active.sessionName ? active.sessionName + ' · ' + sessionId : sessionId
+    binding.title = !connection.online && active.provider === 'claude'
+      ? '未找到正在运行的原会话。请在 Claude Desktop 中打开它，空闲后将自动按顺序发送。\n' + name : name
     if (binding.textContent !== connection.label) binding.textContent = connection.label
   }
-  const notes = project.messages.filter(m => m.threadId === active.id && isConversationEntry(m))
+  const notes = project.messages.filter(m => m.threadId === active.id && (isConversationEntry(m) || m.kind === 'activity'))
   const log = pane.querySelector('.timeline')
   feed(log, notes)
   log.classList.toggle('no-messages', !notes.length)
@@ -882,7 +945,8 @@ document.addEventListener('keydown', e => {
   } else if (e.target.matches('.composer textarea') && e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     const form = e.target.form
-    if (!form.querySelector('.send').disabled) form.requestSubmit()
+    const submitter = (e.ctrlKey || e.metaKey) && form.querySelector('.steer') || form.querySelector('.send')
+    if (!submitter.disabled) form.requestSubmit(submitter)
   }
 })
 app.addEventListener('input', e => {
@@ -897,7 +961,8 @@ app.addEventListener('submit', async e => {
   e.preventDefault()
   const form = e.target, area = form.querySelector('textarea')
   const {draft: key, coordinator, externalSession: sessionId, externalProvider: provider, thread: rightThread} = form.dataset
-  if (!area.value.trim() || sendingDrafts.has(key)) return
+  const images = draftImages.get(key)
+  if ((!area.value.trim() && !images?.length) || sendingDrafts.has(key)) return
   const child = rightThread || target
   const childThread = project.threads.find(t => t.id === child)
   if (childThread?.status === 'done') {
@@ -908,20 +973,25 @@ app.addEventListener('submit', async e => {
     notify('子会话接入已更改。草稿已保留。')
     return
   }
-  const binding = rightThread ? childConnection(childThread) : null
-  if (binding?.online === false) {
-    notify(`${childProviders[provider]} 未连接，草稿已保留。`)
-    return
-  }
-  if (binding?.waiting) return
+  const mode = e.submitter?.classList.contains('steer') ? 'steer' : 'queue'
   const savedProject = projectId
   const value = area.value
   sendingDrafts.add(key)
   updateComposer(area)
   try {
-    if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value})
-    else if (sessionId) await change('sendThread', {threadId: rightThread, provider, sessionId, text: value})
-    else await change('message', {threadId: child, text: value})
+    if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value, mode})
+    else {
+      const pictures = images?.length ? await Promise.all(images.map(encodeImage)) : undefined
+      const details = {threadId: child, text: value, pictures}
+      await change(sessionId ? 'sendThread' : 'message',
+        sessionId ? {...details,provider,sessionId,mode} : details, savedProject,images?.map(i=>i.url))
+      if (images) {
+        for (const {url} of images) URL.revokeObjectURL(url)
+        draftImages.delete(key)
+        const current = app.querySelector(`[data-draft="${CSS.escape(key)}"]`)
+        if (current) showPictures(current)
+      }
+    }
     if (sessionStorage.getItem(key) === value) {
       sessionStorage.removeItem(key)
       const current = app.querySelector(`[data-draft="${CSS.escape(key)}"] textarea`)
@@ -959,3 +1029,7 @@ events.onopen = () => { connection(true); load() }
 events.onmessage = load
 events.onerror = () => connection(false)
 load()
+
+// Older, still-running workbenches can continue to display the existing page
+// during an upgrade. New send routes fail closed until the service reloads.
+import('/panes.js').then(({setupPanes}) => setupPanes(app)).catch(() => notify('请重启工作台以启用新布局和排队发送。'))

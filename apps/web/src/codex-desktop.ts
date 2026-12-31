@@ -171,3 +171,20 @@ export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpd
     return {delivery:'unknown', error:'未能确认 Codex 是否已接收。请检查原会话，避免重复发送。'}
   }
 }
+
+// A steer belongs to the exact observed turn. Never cancel work, resume the
+// conversation or silently send the message again if the turn changed.
+export async function activeTurn(rpc:Call, threadId:string) {
+  const {data:[last]} = await rpc<Page<Turn>>('thread/turns/list',{
+    threadId,itemsView:'notLoaded',limit:1,sortDirection:'desc'
+  })
+  if (!last || !isRunning(last)) throw new WorkbenchError(409,'当前没有进行中的 Codex 对话，请用 Enter 发送')
+  return last.id
+}
+
+export async function steer(rpc:Call,threadId:string,expectedTurnId:string,clientUserMessageId:string,text:string) {
+  const result = await rpc<{turnId:string}>('turn/steer',{
+    threadId,expectedTurnId,clientUserMessageId,input:[{type:'text',text,text_elements:[]}]
+  })
+  if (result?.turnId !== expectedTurnId) throw unavailable()
+}

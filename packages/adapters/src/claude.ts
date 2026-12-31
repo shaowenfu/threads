@@ -117,6 +117,7 @@ export function listClaudeSessions(cwd: string, options: ClaudeRegistryOptions =
     try {
       const record = readRecord(join(dir, file), 65_536)
       if (!Number.isSafeInteger(pid) || !record || record.pid !== pid || typeof record.sessionId !== 'string' || !uuidPattern.test(record.sessionId) ||
+        (record.entrypoint !== undefined && record.entrypoint !== 'claude-desktop-3p') ||
         record.peerProtocol !== 1 || typeof record.cwd !== 'string' || !isAbsolute(record.cwd) || resolve(record.cwd) !== target ||
         typeof record.messagingSocketPath !== 'string' || !running(pid, typeof record.procStart === 'string' ? record.procStart : undefined)) {
         continue
@@ -127,7 +128,11 @@ export function listClaudeSessions(cwd: string, options: ClaudeRegistryOptions =
       // 记录不完整、进程已退出或 socket 不可用的会话直接跳过。
     }
   }
-  return sessions.sort((a, b) => a.name.localeCompare(b.name) || a.pid - b.pid)
+  // A restart may briefly expose two live processes. Wait for one unambiguous
+  // endpoint rather than selecting by PID, display name or directory alone.
+  const counts = new Map<string,number>()
+  for (const {id} of sessions) counts.set(id,(counts.get(id) ?? 0)+1)
+  return sessions.filter(session=>counts.get(session.id)===1).sort((a, b) => a.name.localeCompare(b.name) || a.pid - b.pid)
 }
 
 export function findClaudeSession(cwd: string, sessionId: string, options: ClaudeRegistryOptions = {}) {
@@ -142,6 +147,7 @@ function deliveryToken(session: ClaudeSession, endpoint: string, options: Claude
   const procStart = typeof record?.procStart === 'string' ? record.procStart : undefined
   if (!record || record.pid !== session.pid || typeof record.sessionId !== 'string' ||
     record.sessionId.toLowerCase() !== session.id.toLowerCase() || record.peerProtocol !== 1 ||
+    (record.entrypoint !== undefined && record.entrypoint !== 'claude-desktop-3p') ||
     typeof record.messagingSocketPath !== 'string' || privateEndpoint(record.messagingSocketPath) !== endpoint ||
     !running(session.pid, procStart)) {
     throw new Error('Claude session is no longer available')

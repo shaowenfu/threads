@@ -2,7 +2,7 @@ import {execFile} from 'node:child_process'
 import assert from 'node:assert/strict'
 import {createHash, randomUUID} from 'node:crypto'
 import {once} from 'node:events'
-import {chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs'
+import {appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {createConnection, createServer} from 'node:net'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -29,6 +29,9 @@ async function fixture(t) {
   const cwd = join(root, 'project')
   const otherCwd = join(root, 'other')
   const procStart = '123456'
+  const activityRoots = {claudeProjects:join(root,'claude-projects'),antigravityBrain:join(root,'brain')}
+  const projectLogs = join(activityRoots.claudeProjects,cwd.replace(/[^a-z0-9]/giu,'-'))
+  mkdirSync(projectLogs,{recursive:true})
   const peers = []
   let service
   let origin
@@ -52,14 +55,15 @@ async function fixture(t) {
     service = createWorkbenchServer(home, join(root, 'absent-codex.sock'), {
       dir: registry,
       isRunning: (pid, start) => start === procStart && [process.pid, process.pid + 1].includes(pid),
-    })
+    },activityRoots)
     service.server.listen(0, '127.0.0.1')
     await once(service.server, 'listening')
     origin = `http://127.0.0.1:${service.server.address().port}`
   }
 
   async function post(action, status = 200) {
-    const response = await fetch(`${origin}/api/action`, {
+    const endpoint = action.pictures ? '/api/action/images' : action.mode ? '/api/send' : '/api/action'
+    const response = await fetch(origin + endpoint, {
       method: 'POST',
       headers: {origin, 'content-type': 'application/json'},
       body: JSON.stringify({requestId: randomUUID(), ...action}),
@@ -85,14 +89,16 @@ async function fixture(t) {
     server.listen(endpoint)
     await once(server, 'listening')
     chmodSync(endpoint, 0o600)
-    writeFileSync(join(registry, `${pid}.json`), JSON.stringify({
+    const register = (fields = {}) => writeFileSync(join(registry, `${pid}.json`), JSON.stringify({
       pid, sessionId: id, name, cwd: path, messagingSocketPath: endpoint, peerProtocol: 1, status: 'idle', procStart,
+      entrypoint: 'claude-desktop-3p', ...fields,
     }), {mode: 0o600})
+    register()
     const hash = createHash('sha256').update(endpoint).digest('hex')
     writeFileSync(join(registry, `${pid}.${hash}.key`), JSON.stringify({peerToken: token, procStart}), {mode: 0o600})
 
     return {
-      id, name, connections,
+      id, name, connections, register,
       async frame(index) {
         const [auth, frame, ...extra] = await eventually(() => connections[index])
         assert.deepEqual(auth, {type: 'auth', token})
@@ -127,7 +133,7 @@ async function fixture(t) {
   }
 
   return {
-    peer, list, state, project, otherCwd, post, threadId, home,
+    peer, list, state, project, otherCwd, post, threadId, home, cwd, projectLogs, media: url => fetch(origin + url),
     bind: sessionId => action('bindThread', sessionId),
     send: (sessionId, text, extra, status) => action('sendThread', sessionId, {text, ...extra}, status),
     rpc: (method, params) => callBridgeRpc(service.antigravitySocketPath, method, params),
@@ -302,4 +308,114 @@ test('a bound Coordinator and Claude child exchange messages through the shared 
 
   const reports = (await workbench.state()).messages.filter(message => message.text === report.text)
   assert.deepEqual(reports.map(({id, threadId, sender}) => [id, threadId, sender]), [[reported.messageId, null, 'claude']])
+})
+
+test('queued child images survive disconnect and only go to the original idle Desktop session', {timeout:15000}, async t => {
+  const w = await fixture(t)
+  const original = await w.peer()
+  const {id} = original
+  await w.bind(id)
+  const projectId = (await w.state()).id
+  const sameName = await w.peer(undefined, process.pid+1)
+  original.register({procStart:'expired'})
+  assert.equal((await w.state()).threads[0].sessionStatus,'offline')
+  const mode = 'queue'
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+  for (const bad of [['/tmp/other.png'], ['PHN2Zy8+'], Array(5).fill(png)]) {
+    await w.send(id,'',{pictures:bad,mode},400)
+  }
+  const request = {requestId:randomUUID(),mode,pictures:[png]}
+  const first = await w.send(id,'',request)
+  assert.equal(await w.send(id,'',request),first)
+  const second = await w.send(id,'later',{mode})
+  const third = await w.send(id,'withdraw before a send',{mode})
+  await w.post({type:'cancelCoordinator',projectId,messageId:third})
+  await w.restart()
+  const read = async id => (await w.state()).messages.find(m=>m.id===id)
+  assert.equal((await read(first)).delivery,'scheduled')
+  assert.equal((await read(third)).delivery,'withdrawn')
+  const image = (await read(first)).attachments[0]
+  assert.match(image.url,/^\/api\/media\/[0-9a-f]{64}$/)
+  assert.equal(Buffer.from(await (await w.media(image.url)).arrayBuffer()).toString('base64'),png)
+  assert.ok(!JSON.stringify(await w.state()).includes(w.home))
+  sameName.register({sessionId:id,entrypoint:'cli'})
+  assert.equal((await w.state()).threads[0].sessionStatus,'offline')
+  original.register({status:'active'})
+  assert.equal((await w.state()).threads[0].sessionStatus,'active')
+  await wait(3250)
+  assert.equal(original.connections.length,0)
+  assert.equal(sameName.connections.length,0)
+  original.register({procStart:'expired'})
+  sameName.register({sessionId:id})
+  await wait(3200)
+  const frame = await sameName.frame(0)
+  assert.equal(frame.msg_id,first)
+  const path = frame.message.content.match(/(\/[^\n]*paste-[a-f0-9-]+\.png)/)[1]
+  assert.ok(path.startsWith(w.home+'/'))
+  assert.equal(readFileSync(path).toString('base64'),png)
+  assert.equal((await read(second)).delivery,'scheduled')
+  const promptId = randomUUID()
+  await w.rpc('claude/prompt',{sessionId:id,promptId,prompt:frame.message.content})
+  await w.rpc('claude/stop',{sessionId:id,promptId,reply:'done'})
+  await wait(3200)
+  assert.equal((await sameName.frame(1)).msg_id,second)
+  assert.equal(sameName.connections.length,2)
+})
+
+test('a queued prompt cannot follow a rebind, project change or closed child', async t => {
+  const w = await fixture(t)
+  const original = await w.peer()
+  const replacement = await w.peer(undefined,process.pid+1)
+  await w.bind(original.id)
+  original.register({status:'active'})
+  const first = await w.send(original.id,'only for original',{mode:'queue'})
+  await w.bind(replacement.id)
+  assert.equal((await w.state()).messages.find(m=>m.id===first).delivery,'withdrawn')
+  await w.send(original.id,'stale',{mode:'queue'},409)
+  replacement.register({status:'active'})
+  const second = await w.send(replacement.id,'only while open',{mode:'queue'})
+  const projectId = (await w.state()).id
+  await w.post({type:'setStatus',projectId,threadId:w.threadId,status:'done'})
+  assert.equal((await w.state()).messages.find(m=>m.id===second).delivery,'withdrawn')
+  assert.equal(replacement.connections.length,0)
+})
+
+test('Claude child activity follows the exact native prompt, survives restart and collapses with its answer', {timeout:12000}, async t => {
+  const w = await fixture(t)
+  const {id:sessionId} = await w.peer()
+  await w.bind(sessionId)
+  const promptId = randomUUID()
+  const turn = {sessionId,promptId}
+  const log = join(w.projectLogs,sessionId+'.jsonl')
+  const row = entry=>JSON.stringify({sessionId,cwd:w.cwd,entrypoint:'claude-desktop-3p',...entry})+'\n'
+  const assistant = content => row({type:'assistant',message:{stop_reason:'tool_use',content}})
+  writeFileSync(log,row({type:'user',promptId:randomUUID()})+assistant([{type:'text',text:'PRIVATE_PAST'}]))
+  await w.rpc('claude/prompt',{...turn,prompt:'Check our draft'})
+  const activity = async () => (await w.state()).messages.find(m=>m.kind==='activity' && m.threadId===w.threadId)?.activity
+  assert.equal((await activity()).status,'running')
+  const partial = assistant([{type:'tool_use',name:'Edit',input:{path:'PRIVATE_PATH'}}])
+  appendFileSync(log,row({type:'user',promptId})+
+    row({type:'assistant',isSidechain:true,message:{stop_reason:'tool_use',content:[{type:'text',text:'PRIVATE_SIDE'}]}})+
+    assistant([{type:'thinking',thinking:'PRIVATE_REASONING'}, {type:'text',text:'Checking the files.'},
+      {type:'tool_use',name:'Read',input:{path:'PRIVATE_PATH'}},{type:'tool_use',name:'Bash',input:{command:'PRIVATE_COMMAND'}}])+
+    row({type:'user',message:{content:[{type:'tool_result',content:'PRIVATE_OUTPUT'}]}})+partial.slice(0,15))
+  await eventually(async () => (await activity())?.steps.length===3)
+  assert.deepEqual((await activity()).steps.map(step=>step.text),['Checking the files.','读取文件','运行命令'])
+  appendFileSync(log,partial.slice(15))
+  await eventually(async () => (await activity())?.steps.length===4)
+  const before = await activity()
+  await w.restart()
+  assert.deepEqual(await activity(),before)
+  appendFileSync(log,row({type:'assistant',message:{stop_reason:'end_turn',content:[{type:'text',text:'PRIVATE_FINAL'}]}})+
+    row({type:'user',promptId:randomUUID()})+assistant([{type:'text',text:'PRIVATE_NEXT'}]))
+  await w.rpc('claude/stop',{...turn,reply:'Finished.'})
+  const state = await w.state()
+  assert.equal(JSON.stringify(state).includes('PRIVATE_'),false)
+  const finished = await activity()
+  assert.equal(finished.status,'completed')
+  assert.ok(finished.completedAt>=finished.startedAt)
+  assert.deepEqual(finished.steps,before.steps)
+  assert.deepEqual(state.messages.slice(-3).map(m=>m.kind),['prompt','activity','reply'])
+  await w.bind(null)
+  assert.equal(await activity(),undefined)
 })
