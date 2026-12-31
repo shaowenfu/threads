@@ -77,7 +77,7 @@ test('media only accepts referenced project images and rejects traversal, links 
   symlinkSync(home,join(path,'link'))
   const media = createMedia()
   const names = ['sample.png','bad.png','link/outside.png','../outside.png','https://example.org/remote.png','.hidden.png','data:image/gif,1']
-  const message = {id:'m',text:names.map(name=>'![图片]('+name+')').join('\n')}
+  const message = {id:'m',kind:'reply',text:names.map(name=>'![图片]('+name+')').join('\n')}
   const project = {id:'p',path,coordinator:null,messages:[message]}
   const state = media.present({version:1,projects:[project]})
   const {media:links} = state.projects[0].messages[0]
@@ -88,6 +88,28 @@ test('media only accepts referenced project images and rejects traversal, links 
   }
   media.invalidate()
   await assert.rejects(media.read(links['sample.png']),{status:404})
+})
+
+test('user text never creates Markdown image previews and explicit attachments still work', async t => {
+  const path = temp(t)
+  const png = Buffer.from('iVBORw0KGgo=','base64')
+  const localPath = join(path,'attached.png')
+  writeFileSync(localPath,png)
+  const text = '# 标题\n  **粗体**\n![原文](attached.png)'
+  const project = {id:'p',path,coordinator:{id:'s'},messages:[
+    {id:'prompt',kind:'prompt',text,images:[{type:'input',localPath}]},
+    {id:'note',kind:'message',text},
+    {id:'reply',kind:'reply',text}
+  ]}
+  const media = createMedia()
+  const [prompt,note,reply] = media.present({version:1,projects:[project]}).projects[0].messages
+  assert.equal(prompt.media,undefined)
+  assert.equal(note.media,undefined)
+  assert.equal(prompt.text,text)
+  assert.equal(note.text,text)
+  assert.equal(prompt.attachments.length,1)
+  assert.deepEqual(await media.read(prompt.attachments[0].url),{mime:'image/png',bytes:png})
+  assert.deepEqual(await media.read(reply.media['attached.png']),{mime:'image/png',bytes:png})
 })
 
 test('activity backfills an existing binding, follows a live turn and collapses without duplicate items', async t => {

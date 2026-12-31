@@ -65,7 +65,7 @@ export function createMedia(socketPath?:string) {
       const steps = message.activity.steps.map(({imagePath,...step}) => {
         if (!project.coordinator || !imagePath || step.kind !== 'image') return step
         // Only a Desktop imageView item can refer to a temporary screenshot.
-        // User Markdown continues to be limited to the project directory.
+        // Only assistant replies may reference images in Markdown.
         const file = local(project.path,imagePath) || local(join(codexHome,'attachments'),imagePath)
         const temp = isAbsolute(imagePath) && local(tmpdir(),imagePath)
         const source = file || (temp && {...temp,viewedTemp:true})
@@ -74,7 +74,7 @@ export function createMedia(socketPath?:string) {
       return {...message,activity:{...message.activity,steps}}
     }
     const media:Record<string,string> = {}
-    if (message.text.includes('![')) {
+    if (message.kind === 'reply' && message.text.includes('![')) {
       try {
         marked.walkTokens(marked.lexer(message.text), token => {
           if (token.type !== 'image') return

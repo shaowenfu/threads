@@ -29,7 +29,7 @@ During a turn, the workbench expands the progress shown in Desktop. It groups fi
 
 Threads stores the binding and synced messages locally. Changing or removing the binding clears the imported messages. Changing the project directory also removes the binding. Web submissions, their replies and local notes stay in the project. Use the workbench on a trusted local machine.
 
-The compact timeline renders Markdown tables, lists, quotes, links, math and highlighted code. Copy code, a writing block or the original Markdown. Click a project image or supported Desktop attachment to enlarge it. Image previews support PNG, JPEG, GIF and WebP up to 5 MiB. External images appear as links. All rendering libraries are served locally.
+Your messages and local notes display as plain text, preserving line breaks and Markdown characters. Attached images remain available for preview. Assistant replies and progress updates render Markdown tables, lists, quotes, links, math and highlighted code. Copy code, a writing block or the original Markdown. Click a project image or supported Desktop attachment to enlarge it. Image previews support PNG, JPEG, GIF and WebP up to 5 MiB. External images appear as links. All rendering libraries are served locally.
 
 Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
 

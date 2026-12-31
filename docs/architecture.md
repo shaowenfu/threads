@@ -74,7 +74,7 @@ A handoff carries reviewed text and references. Provider processes, caches and t
 
 The [cross-app Coordinator study](coordinator-apps.md) explores how Codex and Antigravity App could exchange selected task updates. Its [offline probe](coordinator-probe.mjs) exercises the existing engine with simulated roles.
 
-The optional [real-time transport](realtime.md) is independent of the development engine. [realtime.mjs](../realtime.mjs) relays framed messages over two local, full-duplex socket connections. [realtime-mcp.mjs](../realtime-mcp.mjs) exposes send, receive and connection status over stdio. A pending receive leaves the RPC parser free for other requests. The relay never calls `act`, opens a checkout, invokes a model or persists a message. Client delivery and waking a desktop conversation require separate evidence.
+The [Threads Realtime experiment](realtime.md) was retired. The [current workbench](../README.md#continue-a-codex-desktop-conversation) connects directly to Codex Desktop. It does not require the legacy MCP server.
 
 Run `node --test test.mjs *.test.mjs` with Node.js 24. The tests use synthetic data, simulated adapters and local HTTP fixtures. They do not verify live model behavior.
 

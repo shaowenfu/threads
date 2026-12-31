@@ -106,8 +106,9 @@ function copyButton(action, label) {
 
 export function renderMessage(message) {
   const inBody = new Set()
+  const userText = message.kind === 'prompt' || message.kind === 'message'
   let content
-  if (globalThis.marked?.Marked && globalThis.DOMPurify?.isSupported) {
+  if (!userText && globalThis.marked?.Marked && globalThis.DOMPurify?.isSupported) {
     try {
       content = markdown(message.text, message.media || {}, inBody)
     } catch {

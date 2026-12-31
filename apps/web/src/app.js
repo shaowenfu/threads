@@ -218,7 +218,7 @@ function feedEntry(m) {
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
     const sent = prompt && (!desktop || m.delivery)
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
-      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || desktop ? session : author)}">${author}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原始 Markdown',m.id)}</div>
+      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || desktop ? session : author)}">${author}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}</div>
       <div class="bubble rich-message"></div>
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>

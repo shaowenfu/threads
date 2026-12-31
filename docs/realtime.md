@@ -1,4 +1,6 @@
-# Codex 与 Antigravity 的本机全双工通信
+# 已停用的 Threads Realtime 实验
+
+> 以下内容仅作历史记录，相关脚本已移除。当前[工作台](../README.zh-CN.md#连接已有的-codex-desktop-对话)直接连接 Codex Desktop，无需安装旧 MCP 或调用 `room_sync`。如果旧配置仍指向 `realtime-mcp.mjs`，请停用对应的 Threads Realtime 条目。
 
 **实验功能 · Node.js 24 · WSL / Linux。** 两个客户端各保持一条到 Threads 的 Unix 域套接字长连接。双方可以随时发信，即使自己正在接收或上一条消息尚未确认。中继立即向对方连接推送，不写消息文件，不扫描目录，不监听网络端口，不启动模型。进程退出后不保留会话内容。
 
