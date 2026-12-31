@@ -39,7 +39,20 @@ Keep the same workbench running on port 4317. In the right panel, open a child t
 
 For the WSL integration, configure Antigravity to launch Node.js 24 with the absolute path of [the client](apps/client/src/antigravity.ts). The sidecar arguments after the script are `sidecar --project-id=<native-antigravity-project-id>`. The Stop hook arguments are `hook antigravity-stop`. Both must point to the same private workbench directory. Append `--home=<absolute-directory>` to both when overriding the default. The sidecar uses the host-provided connection and `agentapi`. The hook reads the local transcript for a pending request and returns only the matching final response. No global messaging MCP is required.
 
-From the bound Codex Coordinator, run `node apps/client/src/antigravity.ts list` to find its bound children by title and Threads ID. Use `node apps/client/src/antigravity.ts status <thread-id>` to check the native session. Pipe text to `node apps/client/src/antigravity.ts ask <thread-id>` to send one request and wait for its reply. For a delayed reply, use `node apps/client/src/antigravity.ts result <message-id>` without resending. The right panel shows when a request is pending and lets you draft the next one. If delivery is uncertain, a late reply can still complete the latest request while the same child is bound. Threads never resends on timeout. A reply does not start a new Codex turn. The bridge trusts local processes running under your OS account. The native Antigravity interfaces may vary across versions.
+From the bound Codex Coordinator, run `node apps/client/src/antigravity.ts list` to find its bound children by title and Threads ID. Use `node apps/client/src/antigravity.ts status <thread-id>` to check the native session. Pipe text to `node apps/client/src/antigravity.ts ask <thread-id>` to send one request and wait for its reply. For a delayed reply, use `node apps/client/src/antigravity.ts result <message-id>` without resending. The right panel shows when a request is pending and lets you draft the next one. If delivery is uncertain, a late reply can still complete the latest request while the same child is bound. Threads never resends on timeout. An ordinary reply does not start a new Codex turn. The bridge trusts local processes running under your OS account. The native Antigravity interfaces may vary across versions.
+
+### Send a message from a bound Antigravity child
+
+Run these commands in the original sessions. Use `node apps/client/src/antigravity.ts send <thread-id>` from Codex with the task on standard input to dispatch and return immediately. In Antigravity, send a separate message from the bound conversation.
+
+```sh
+printf '%s' 'The review is complete.' | node apps/client/src/antigravity.ts report
+node apps/client/src/antigravity.ts report-result <message-id>
+```
+
+The client uses the host's `ANTIGRAVITY_CONVERSATION_ID`. The workbench routes only to the Coordinator bound to the same project. The receipt exposes delivery status, never the Coordinator's conversation. If the local connection fails before you receive a message ID, reuse the printed request ID with the same text and `report <request-id>` to prevent duplicates.
+
+The workbench holds one waiting message per Coordinator, including across restarts. You can withdraw it in the center column. Closing the child or changing either binding before dispatch cancels it. Once the current turn finishes and the native queue is empty, Threads submits the message to the existing Desktop queue. `waiting` means held locally, `queued` means accepted by Desktop, and `running` or `answered` requires a matching turn. Keep Desktop open. An unloaded conversation may need to be opened manually. The two clients run under the same trusted OS user. No global MCP server is required.
 
 ## Where the code belongs
 

@@ -14,7 +14,7 @@ type Coordinator = {id:string; name:string}
 type Check = {path:string; session:Coordinator; coordinatorId?:string}
 export type Delivery = {
   messageId:string; projectId:string; threadId:string|null; sessionId:string; createdAt:number
-  delivery:'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
+  delivery:'waiting'|'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
   queueId:string|null; turnId:string|null
 }
 export type DeliveryUpdate = {
@@ -29,9 +29,10 @@ export type Message = {
 }
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
+type Reporter = {threadId:string; sessionId:string}
 type Action = {type: 'createProject'; project: ProjectDetails}
   | {type: 'bindCoordinator'; projectId:string; sessionId:string|null}
-  | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string}
+  | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
   | {type:'bindThread'; projectId:string; threadId:string; sessionId:string|null}
   | {type:'sendThread'; projectId:string; threadId:string; sessionId:string; text:string}
@@ -279,6 +280,12 @@ export function openWorkbench(home: string) {
           session_id TEXT NOT NULL UNIQUE,
           session_name TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS child_reports (
+          message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id),
+          thread_id TEXT NOT NULL REFERENCES threads(id),
+          session_id TEXT NOT NULL,
+          submitted_at INTEGER
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS coordinator_requests (
           message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id),
           coordinator_id TEXT NOT NULL
@@ -314,9 +321,9 @@ export function openWorkbench(home: string) {
     WHERE prompt_id<>excluded.prompt_id OR data<>excluded.data`)
   const deliveryQuery = `
     SELECT d.message_id AS messageId, m.project_id AS projectId, m.thread_id AS threadId, d.session_id AS sessionId,
-      m.created_at AS createdAt, d.delivery, d.queue_id AS queueId, d.turn_id AS turnId
-    FROM deliveries d JOIN messages m ON m.id=d.message_id`
-  const pending = db.prepare(deliveryQuery + " WHERE d.delivery IN ('sending','queued','running')")
+      coalesce(a.submitted_at,m.created_at) AS createdAt, d.delivery, d.queue_id AS queueId, d.turn_id AS turnId
+    FROM deliveries d JOIN messages m ON m.id=d.message_id LEFT JOIN child_reports a ON a.message_id=d.message_id`
+  const pending = db.prepare(deliveryQuery + " WHERE d.delivery IN ('waiting','sending','queued','running')")
   // Consider only the latest send. A newer completed turn must never expose
   // an earlier unconfirmed delivery to an unrelated Stop event.
   const latestChildDelivery = db.prepare(deliveryQuery + `
@@ -327,6 +334,18 @@ export function openWorkbench(home: string) {
     JOIN coordinators c ON c.project_id=t.project_id WHERE c.session_id=?`
   const listChildren = db.prepare(`SELECT t.id AS threadId,t.title,t.status ${boundChildren} ORDER BY t.rowid`)
   const findTarget = db.prepare(`SELECT t.project_id AS projectId,b.session_id AS sessionId ${boundChildren} AND t.id=?`)
+  const reportTarget = db.prepare(`SELECT t.id AS threadId,t.project_id AS projectId,c.session_id AS id,c.name
+    FROM child_bindings b JOIN threads t ON t.id=b.thread_id JOIN coordinators c ON c.project_id=t.project_id
+    WHERE b.session_id=? AND t.status='open'`)
+  const liveReports = `FROM child_reports a JOIN deliveries d ON d.message_id=a.message_id
+    JOIN messages m ON m.id=a.message_id JOIN threads t ON t.id=a.thread_id AND t.project_id=m.project_id
+    JOIN child_bindings b ON b.thread_id=t.id AND b.session_id=a.session_id
+    JOIN coordinators c ON c.project_id=t.project_id AND c.session_id=d.session_id`
+  const reportStatus = db.prepare(`SELECT d.delivery,d.error ${liveReports} WHERE a.session_id=? AND a.message_id=?`)
+  const waitingReport = db.prepare(`SELECT m.text,a.thread_id AS threadId ${liveReports}
+    WHERE a.message_id=? AND d.delivery='waiting' AND t.status='open'`)
+  const cancelDetached = db.prepare(`UPDATE deliveries SET delivery='cancelled' WHERE delivery='waiting'
+    AND message_id NOT IN (SELECT a.message_id ${liveReports} WHERE t.status='open')`)
   const findThread = db.prepare('SELECT id, title, status FROM threads WHERE project_id = ? AND id = ?')
   const findChild = db.prepare('SELECT session_id AS sessionId FROM child_bindings WHERE thread_id=?')
   const findReceipt = db.prepare('SELECT fingerprint, result_id AS id FROM receipts WHERE request_id = ?')
@@ -384,17 +403,23 @@ export function openWorkbench(home: string) {
       if (findCoordinator.get(projectId)?.id !== sessionId) {
         throw new WorkbenchError(409,'Coordinator 已切换，请确认接收会话')
       }
-      if (pending.all().some(row => row.sessionId === sessionId)) {
-        throw new WorkbenchError(409,'上一条网页消息还在等待处理')
+      const {reporter} = action
+      if (reporter && reportTarget.get(reporter.sessionId)?.threadId !== reporter.threadId) {
+        throw new WorkbenchError(409,'子会话的绑定已改变。')
+      }
+      if (pending.all().some(row => row.sessionId === sessionId && (!reporter || row.delivery === 'waiting'))) {
+        throw new WorkbenchError(409,'已有消息在等待 Coordinator 处理。')
       }
       const id = record(projectId,null,'message',action.text)
-      db.prepare("INSERT INTO deliveries(message_id,session_id,session_name,delivery) VALUES (?,?,?,'sending')")
-        .run(id,sessionId,checked.session.name)
+      db.prepare('INSERT INTO deliveries(message_id,session_id,session_name,delivery) VALUES (?,?,?,?)')
+        .run(id,sessionId,checked.session.name,reporter ? 'waiting' : 'sending')
+      if (reporter) db.prepare('INSERT INTO child_reports(message_id,thread_id,session_id) VALUES (?,?,?)')
+        .run(id,reporter.threadId,reporter.sessionId)
       return {id,changed:true}
     }
     if (action.type === 'cancelCoordinator') {
-      const {changes} = db.prepare(`UPDATE deliveries SET delivery='cancelled' WHERE message_id=? AND delivery='queued'
-        AND message_id IN (SELECT id FROM messages WHERE project_id=?)`).run(action.messageId,projectId)
+      const {changes} = db.prepare(`UPDATE deliveries SET delivery='cancelled' WHERE message_id=? AND delivery IN ('waiting','queued')
+        AND message_id IN (SELECT id FROM messages WHERE project_id=? AND thread_id IS NULL)`).run(action.messageId,projectId)
       if (!changes) throw new WorkbenchError(409,'此消息已离开队列')
       return {id:action.messageId,changed:true}
     }
@@ -519,6 +544,20 @@ export function openWorkbench(home: string) {
     target(coordinatorId:string, threadId:string) {
       return findTarget.get(coordinatorId,threadId) as {projectId:string;sessionId:string}|undefined
     },
+    // Only the private child connection can provide a reporter. The HTTP
+    // request parser deliberately accepts neither reporter nor a target override.
+    report(params:Record<string,unknown>) {
+      const sessionId = readId(params.sessionId,'Antigravity 会话编号')
+      const target = reportTarget.get(sessionId) as (Coordinator & {threadId:string;projectId:string})|undefined
+      if (!target) throw new WorkbenchError(403,'没有为此子会话绑定可用的 Coordinator。')
+      const {projectId,threadId} = target
+      return this.action({requestId:readId(params.requestId,'请求编号'),action:{
+        type:'sendCoordinator',projectId,sessionId:target.id,text:readText(params.text,'消息',30000),
+        reporter:{threadId,sessionId},
+      }},{path:location(projectId),session:target})
+    },
+    reportResult: (sessionId:string,messageId:string) => reportStatus.get(sessionId,messageId),
+    waitingReport: (messageId:string) => waitingReport.get(messageId) as {text:string;threadId:string}|undefined,
     result(coordinatorId:string,messageId:string) {
       return db.prepare(`SELECT d.delivery,d.error,r.text AS reply FROM coordinator_requests cr
         JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
@@ -530,6 +569,10 @@ export function openWorkbench(home: string) {
       return transaction(() => {
         const current = db.prepare('SELECT delivery FROM deliveries WHERE message_id=?').get(d.messageId)
         if (current?.delivery !== d.delivery || change.delivery === d.delivery) return false
+        if (d.delivery === 'waiting' && change.delivery === 'sending') {
+          if (!waitingReport.get(d.messageId)) return false
+          db.prepare('UPDATE child_reports SET submitted_at=? WHERE message_id=?').run(Date.now(),d.messageId)
+        }
         const reply = change.reply ? record(d.projectId,d.threadId,'message',change.reply) : null
         db.prepare(`UPDATE deliveries SET delivery=?,queue_id=coalesce(?,queue_id),
           turn_id=coalesce(?,turn_id),error=?,reply_id=? WHERE message_id=?`).run(
@@ -544,6 +587,9 @@ export function openWorkbench(home: string) {
         const {fingerprint,id} = receipt(request)
         if (id) return {id, changed:false}
         const result = applyAction(action,checked)
+        if (result.changed && ['bindThread','bindCoordinator','editProject','setStatus'].includes(action.type)) {
+          cancelDetached.run()
+        }
         db.prepare('INSERT INTO receipts VALUES (?, ?, ?)').run(requestId, fingerprint, result.id)
         if (result.changed) db.exec('UPDATE state SET version = version + 1 WHERE id = 1')
         return result
@@ -564,10 +610,12 @@ export function openWorkbench(home: string) {
           SELECT m.id, m.project_id AS projectId, m.thread_id AS threadId, m.text, m.created_at AS createdAt,
             CASE WHEN d.message_id IS NOT NULL THEN 'prompt' WHEN r.reply_id IS NOT NULL THEN 'reply' ELSE m.kind END AS kind,
             CASE WHEN m.thread_id IS NOT NULL AND coalesce(d.message_id,r.message_id) IS NOT NULL THEN 'antigravity' END AS provider,
-            CASE WHEN cr.message_id IS NOT NULL THEN 'coordinator' END AS sender,
+            CASE WHEN cr.message_id IS NOT NULL THEN 'coordinator' WHEN a.message_id IS NOT NULL THEN 'antigravity' END AS sender,
+            t.title AS senderTitle,
             d.delivery, d.error, coalesce(d.session_name,r.session_name) AS sessionName
           FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id LEFT JOIN deliveries r ON r.reply_id=m.id
-            LEFT JOIN coordinator_requests cr ON cr.message_id=m.id ORDER BY m.rowid
+            LEFT JOIN coordinator_requests cr ON cr.message_id=m.id LEFT JOIN child_reports a ON a.message_id=m.id
+            LEFT JOIN threads t ON t.id=a.thread_id ORDER BY m.rowid
         `).all() as (Omit<Message,'images'|'activity'> & {projectId: string})[]
         for (const {projectId,sessionId,sessionName,...thread} of threads) {
           byId.get(projectId)?.threads.push(sessionId ? {...thread,provider:'antigravity',sessionId,sessionName} : thread)

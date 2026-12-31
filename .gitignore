@@ -4,6 +4,7 @@
 !.env.example
 .threads-local/
 .threads-work/
+.claude/settings.local.json
 project.json
 project.json.tmp
 *.log

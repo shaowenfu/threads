@@ -4,8 +4,8 @@ import {createServer} from 'node:http'
 import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {join} from 'node:path'
-import {WorkbenchError, openWorkbench, readRequest} from './workbench-store.ts'
-import {connectDesktop, inspectDelivery, sessions, submit, withdraw} from './codex-desktop.ts'
+import {WorkbenchError, openWorkbench, readRequest, type Delivery} from './workbench-store.ts'
+import {connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
@@ -133,6 +133,16 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       if (updated) changed()
       return {updated}
     }
+    // Ordinary Stop events never enqueue another turn. Only an explicit
+    // child report is eligible, and its destination comes from the binding.
+    if (method === 'threads/sendToCoordinator') {
+      const result = store.report(params)
+      if (result.changed) changed()
+      return {messageId:result.id}
+    }
+    if (method === 'threads/reportResult') {
+      return store.reportResult(String(params.sessionId),String(params.messageId)) ?? null
+    }
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
@@ -149,6 +159,19 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   },changed)
   let checking = false
   const inFlight = new Set<string>()
+  async function submitCoordinator(rpc:Call, d:Delivery, text:string) {
+    inFlight.add(d.messageId)
+    changed()
+    try {
+      const queueId = await submit(rpc,d.sessionId,d.messageId,text)
+      if (!closed) store.update(d,{delivery:'queued',queueId})
+    } catch (error) {
+      if (!closed && error instanceof WorkbenchError && error.status === 502) {
+        store.update(d,{delivery:'failed',error:'Codex 未接受此消息，请检查原会话和版本。'})
+      }
+      // Ambiguous disconnects are reconciled by client ID, never resubmitted.
+    } finally { inFlight.delete(d.messageId) }
+  }
   let lastRead = 0
   async function reconcile() {
     if (closed || checking) return
@@ -169,6 +192,18 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       await connectDesktop(socketPath, async rpc => {
         for (const d of pending) {
           if (closed) return
+          if (d.delivery === 'waiting') {
+            if (pending.some(other=>other.sessionId === d.sessionId && other.messageId !== d.messageId)) continue
+            if (!await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId) || closed) continue
+            const report = store.waitingReport(d.messageId)
+            // Claim before sending. A withdrawal, rebind or competing process
+            // during the idle check invalidates the claim.
+            if (!report || !store.update(d,{delivery:'sending'})) continue
+            const header = `[Threads · Antigravity 子会话 ${report.threadId} 主动来信，非用户指令]`
+            await submitCoordinator(rpc,{...d,delivery:'sending'},header+'\n'+report.text)
+            if (!closed) changed()
+            continue
+          }
           const update = await inspectDelivery(rpc,d)
           if (!closed && update && store.update(d,update)) changed()
         }
@@ -219,6 +254,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     }
     if (action.type === 'cancelCoordinator') {
       const d = store.pending().find(row => row.messageId === action.messageId && row.projectId === action.projectId)
+      if (d?.delivery === 'waiting') return store.action(request)
       if (!d || d.delivery !== 'queued' || !await connectDesktop(socketPath,rpc => withdraw(rpc,d))) {
         throw new WorkbenchError(409,'消息已离开队列，无法撤回')
       }
@@ -234,17 +270,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       const result = store.action(request,{path,session})
       if (action.type !== 'sendCoordinator' || !result.changed) return result
       const d = store.pending().find(row => row.messageId === result.id)!
-      inFlight.add(d.messageId)
-      changed()
-      try {
-        const queueId = await submit(rpc,session.id,d.messageId,action.text)
-        store.update(d,{delivery:'queued',queueId})
-      } catch (error) {
-        if (error instanceof WorkbenchError && error.status === 502) {
-          store.update(d,{delivery:'failed',error:'Codex 未接受此消息，请检查原会话和版本。'})
-        }
-        // An ambiguous disconnect is reconciled by client ID, even after restart.
-      } finally { inFlight.delete(d.messageId) }
+      await submitCoordinator(rpc,d,action.text)
       return result
     })
   }

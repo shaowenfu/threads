@@ -39,7 +39,20 @@ Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App 
 
 在 WSL 中，让 Antigravity 用 Node.js 24 启动[客户端脚本](apps/client/src/antigravity.ts)，填写脚本的绝对路径。Sidecar 的脚本参数为 `sidecar --project-id=<Antigravity 原生项目编号>`，Stop 钩子的参数为 `hook antigravity-stop`。两者必须指向同一个工作台私有目录。自定义目录时，分别追加 `--home=<绝对路径>`。Sidecar 使用宿主提供的连接和 `agentapi`。有待处理请求时，钩子在本机读取记录，仅返回与消息编号匹配的最终回复。无需安装全局通信 MCP。
 
-在绑定的 Codex 主会话中，运行 `node apps/client/src/antigravity.ts list` 查看已绑定的子会话标题和 Threads 编号。用 `node apps/client/src/antigravity.ts status <子会话编号>` 查看原会话状态。将消息从标准输入传给 `node apps/client/src/antigravity.ts ask <子会话编号>` 即可发送一次并等待回复。回信延迟时，用 `node apps/client/src/antigravity.ts result <消息编号>` 查询，避免重复发信。右侧会标出处理状态，等待时可以继续写草稿。投递超时不会自动重发，原绑定下最近一次请求仍能接收迟到的回信。回信不会自动触发新一轮 Codex 对话。此功能信任同一操作系统账号下的本机进程。不同版本的 Antigravity 接口可能有差异。
+在绑定的 Codex 主会话中，运行 `node apps/client/src/antigravity.ts list` 查看已绑定的子会话标题和 Threads 编号。用 `node apps/client/src/antigravity.ts status <子会话编号>` 查看原会话状态。将消息从标准输入传给 `node apps/client/src/antigravity.ts ask <子会话编号>` 即可发送一次并等待回复。回信延迟时，用 `node apps/client/src/antigravity.ts result <消息编号>` 查询，避免重复发信。右侧会标出处理状态，等待时可以继续写草稿。投递超时不会自动重发，原绑定下最近一次请求仍能接收迟到的回信。普通回信不会自动触发新一轮 Codex 对话。此功能信任同一操作系统账号下的本机进程。不同版本的 Antigravity 接口可能有差异。
+
+### 从 Antigravity 子会话主动联系主会话
+
+在原 Codex 会话中，可把任务从标准输入传给 `node apps/client/src/antigravity.ts send <子会话编号>`，发出后立即返回。在已绑定的 Antigravity 会话中，可独立发送消息并查询投递状态。
+
+```sh
+printf '%s' '审查完成。' | node apps/client/src/antigravity.ts report
+node apps/client/src/antigravity.ts report-result <消息编号>
+```
+
+客户端使用宿主提供的 `ANTIGRAVITY_CONVERSATION_ID`，工作台只允许发给同项目已绑定的 Coordinator。回执只提供投递状态，不开放主会话内容。如果连接中断，没有拿到消息编号，可用原文和打印出的请求编号执行 `report <请求编号>`，避免重复投递。
+
+每个 Coordinator 可暂存一条待发消息，重启后仍保留。中栏可以撤回，投递前关闭子会话或更换任一绑定会取消待发消息。工作台等当前轮结束、原生队列为空后才提交。状态 `waiting` 表示仍在本地等待，`queued` 表示 Desktop 已接收，匹配到对应轮次后才会显示 `running` 或 `answered`。请保持 Desktop 打开，未加载的会话可能需要手动打开。此功能信任同一系统账号下的本地程序，无需全局 MCP。
 
 ## 代码放在哪里
 

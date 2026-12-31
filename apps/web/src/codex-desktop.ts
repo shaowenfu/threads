@@ -84,6 +84,24 @@ export async function sessions(rpc:Call, cwd:string) {
   return result
 }
 
+// Desktop may own the live turn in a different process. In that case
+// thread/list says notLoaded and the current turn has no completion time.
+function isRunning(turn:Turn) {
+  return turn.status === 'inProgress' || (turn.status === 'interrupted' && !turn.completedAt)
+}
+
+export async function coordinatorIdle(rpc:Call, cwd:string, sessionId:string) {
+  const session = (await sessions(rpc,cwd)).find(s=>s.id === sessionId)
+  if (!session || !['idle','notLoaded'].includes(session.status)) return false
+  const {data:[last]} = await rpc<Page<Turn>>('thread/turns/list',{
+    threadId:sessionId,itemsView:'notLoaded',limit:1,sortDirection:'desc'
+  })
+  if (!last) return session.status === 'idle'
+  if (isRunning(last) || !['completed','interrupted','failed'].includes(last.status)) return false
+  const queue = await rpc<Page<Submission>>('thread/queue/list',{threadId:sessionId,limit:1})
+  return queue.data.length === 0
+}
+
 export async function submit(rpc:Call, sessionId:string, messageId:string, text:string) {
   const {queuedSubmission} = await rpc<{queuedSubmission:Submission}>('thread/queue/add', {
     threadId:sessionId, input:[{type:'text', text, text_elements:[]}], clientUserMessageId:messageId
@@ -137,7 +155,7 @@ export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpd
     const turnId = turn.id
     // A different Desktop process can own a live turn. This read-only server
     // reports it as interrupted with no completion time until the owner finishes.
-    if (turn.status === 'inProgress' || (turn.status === 'interrupted' && !turn.completedAt)) {
+    if (isRunning(turn)) {
       return {delivery:'running', turnId}
     }
     if (turn.status === 'failed' || turn.status === 'interrupted') {

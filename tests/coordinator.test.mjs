@@ -10,6 +10,8 @@ import {setTimeout as wait} from 'node:timers/promises'
 import {WebSocketServer} from 'ws'
 import {createWorkbenchServer} from '../apps/web/src/index.ts'
 import {inspectDelivery} from '../apps/web/src/codex-desktop.ts'
+import {openWorkbench,readRequest} from '../apps/web/src/workbench-store.ts'
+import {callBridgeRpc} from '../packages/adapters/src/antigravity-session.ts'
 
 test('Desktop binding scopes each queue entry and reply to an existing conversation', {timeout:16000}, async t => {
   const home = mkdtempSync(join(tmpdir(),'threads-desktop-'))
@@ -161,4 +163,138 @@ test('an in-progress Desktop turn observed from a different server is not a fail
   const d={turnId:'live',delivery:'running',sessionId:'session'}
   const rpc = async () => ({data:[{id:'live',status:'interrupted',completedAt:null}]})
   assert.deepEqual(await inspectDelivery(rpc,d),{delivery:'running',turnId:'live'})
+})
+
+test('Antigravity child report waits while Coordinator is busy and enqueues once when idle', {timeout:18000}, async t => {
+  const home = mkdtempSync(join(tmpdir(),'threads-report-'))
+  const socketPath = join(home,'control.sock')
+  const control = createServer()
+  const ws = new WebSocketServer({server:control})
+  control.listen(socketPath)
+  await once(control,'listening')
+  chmodSync(socketPath,0o600)
+  const service = createWorkbenchServer(home,socketPath)
+  service.server.listen(0,'127.0.0.1')
+  await once(service.server,'listening')
+  const origin = 'http://127.0.0.1:' + service.server.address().port
+  t.after(async () => {
+    service.close()
+    ws.close()
+    control.close()
+    rmSync(home,{recursive:true,force:true})
+  })
+
+  async function project() {
+    return (await fetch(origin+'/api/state').then(r=>r.json())).projects[0]
+  }
+  const {id:projectId, path:cwd} = await project()
+  const coordinatorId = randomUUID(), childSessionId = randomUUID()
+  const db = openWorkbench(home)
+  db.action(readRequest({type:'bindCoordinator',projectId,sessionId:coordinatorId,requestId:randomUUID()}),
+    {path:cwd,session:{id:coordinatorId,name:'Coordinator'}})
+  const {id:threadId} = db.action(readRequest({type:'createThread',projectId,title:'Antigravity 子会话',text:'',requestId:randomUUID()}))
+  db.action(readRequest({type:'bindThread',projectId,threadId,provider:'antigravity',sessionId:childSessionId,requestId:randomUUID()}),
+    {path:cwd,session:{id:childSessionId,name:'AG Worker'}})
+  db.close()
+
+  let busy = true, busyPolls = 0, submissions = 0, queuedInput = '', queuedClientId = ''
+  const queue = []
+  ws.on('connection', peer => peer.on('message', data => {
+    const {id,method,params} = JSON.parse(data)
+    if (method === 'initialized') return
+    let result = {}
+    if (method === 'thread/list') {
+      result = {data:[{id:coordinatorId,cwd,name:'Coordinator',source:'vscode',status:{type:busy ? 'notLoaded' : 'idle'}}]}
+    } else if (method === 'thread/turns/list' && params.itemsView === 'notLoaded') {
+      if (busy) busyPolls++
+      result = {data:[busy ? {id:'live',status:'interrupted',completedAt:null} : {id:'live',status:'completed',completedAt:Date.now()}]}
+    } else if (method === 'thread/turns/list') {
+      result = {data:[]}
+    } else if (method === 'thread/queue/list') {
+      result = {data:queue}
+    } else if (method === 'thread/queue/add') {
+      assert.equal(params.threadId,coordinatorId)
+      submissions++
+      queuedInput = params.input[0].text
+      queuedClientId = params.clientUserMessageId
+      const queuedSubmission = {id:randomUUID(),clientUserMessageId:params.clientUserMessageId}
+      queue.push(queuedSubmission)
+      result = {queuedSubmission}
+    } else assert.equal(method,'initialize')
+    peer.send(JSON.stringify({id,result}))
+  }))
+
+  const rpc = (method,params) => callBridgeRpc(service.antigravitySocketPath,method,params)
+  const reportText = '反向汇报测试正文'
+  const requestId = randomUUID()
+  await assert.rejects(rpc('threads/sendToCoordinator',{sessionId:randomUUID(),requestId:randomUUID(),text:reportText}))
+  const sent = await rpc('threads/sendToCoordinator',{sessionId:childSessionId,requestId,text:reportText})
+  assert.ok(sent?.messageId)
+  assert.deepEqual(await rpc('threads/sendToCoordinator',{sessionId:childSessionId,requestId,text:reportText}),sent)
+
+  const initial = (await project()).messages.find(m => m.id === sent.messageId)
+  assert.equal(initial?.threadId,null)
+  assert.equal(initial?.sender,'antigravity')
+  assert.equal(initial?.delivery,'waiting')
+  assert.equal((await rpc('threads/reportResult',{sessionId:childSessionId,messageId:sent.messageId}))?.delivery,'waiting')
+  assert.equal(await rpc('threads/reportResult',{sessionId:randomUUID(),messageId:sent.messageId}),null)
+
+  for (let i=0;i<50 && busyPolls < 1;i++) await wait(100)
+  assert.ok(busyPolls >= 1)
+  assert.equal(submissions,0)
+
+  busy = false
+  for (let i=0;i<70 && submissions < 1;i++) await wait(100)
+  assert.equal(submissions,1)
+  assert.equal(queuedClientId,sent.messageId)
+  assert.ok(queuedInput.includes(reportText))
+  assert.ok(queuedInput.length > reportText.length && /Antigravity|子会话|AG Worker|来自/iu.test(queuedInput))
+  assert.equal((await rpc('threads/reportResult',{sessionId:childSessionId,messageId:sent.messageId}))?.delivery,'queued')
+  assert.equal(await rpc('threads/reportResult',{sessionId:randomUUID(),messageId:sent.messageId}),null)
+  await wait(3200)
+  assert.equal(submissions,1)
+})
+
+test('reports survive restart, can be withdrawn, and never follow a changed binding', t => {
+  const home=mkdtempSync(join(tmpdir(),'threads-reports-'))
+  let db=openWorkbench(home)
+  t.after(()=>{ db.close(); rmSync(home,{recursive:true,force:true}) })
+  const {id:projectId,path}=db.state().projects[0]
+  const act=(input,sessionId)=>db.action(readRequest({requestId:randomUUID(),projectId,...input}),
+    sessionId ? {path,session:{id:sessionId,name:'test'}} : undefined)
+  const bind=id=>act({type:'bindCoordinator',sessionId:id},id)
+  const sessionId=randomUUID()
+  const {id:threadId}=act({type:'createThread',title:'child'})
+  act({type:'bindThread',threadId,provider:'antigravity',sessionId},sessionId)
+  const report=()=>({sessionId,text:'来自子会话',requestId:randomUUID()})
+  assert.throws(()=>db.report(report()))
+  const coordinator=randomUUID()
+  bind(coordinator)
+  const input=report()
+  const first=db.report(input)
+  db.close()
+  db=openWorkbench(home)
+  assert.deepEqual(db.report(input),{id:first.id,changed:false})
+  assert.throws(()=>db.report({...input,text:'changed'}))
+  assert.throws(()=>db.report(report()))
+  const pending=db.pending()[0]
+  act({type:'cancelCoordinator',messageId:first.id})
+  assert.equal(db.update(pending,{delivery:'sending'}),false)
+  assert.equal(db.reportResult(sessionId,first.id).delivery,'cancelled')
+  const second=db.report(report())
+  bind(randomUUID())
+  assert.equal(db.reportResult(sessionId,second.id),undefined)
+  assert.equal(db.waitingReport(second.id),undefined)
+  assert.equal(db.pending().length,0)
+  bind(coordinator)
+  assert.equal(db.reportResult(sessionId,second.id).delivery,'cancelled')
+  const third=db.report(report())
+  act({type:'bindThread',threadId,sessionId:null})
+  assert.equal(db.waitingReport(third.id),undefined)
+  assert.equal(db.reportResult(sessionId,third.id),undefined)
+  assert.throws(()=>db.report(report()))
+  assert.throws(()=>readRequest({type:'report',requestId:randomUUID(),sessionId,text:'web'}))
+  const spoof=readRequest({type:'sendCoordinator',requestId:randomUUID(),projectId,sessionId:coordinator,
+    text:'hello',reporter:{sessionId,threadId}})
+  assert.equal(spoof.action.reporter,undefined)
 })

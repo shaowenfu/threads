@@ -13,7 +13,7 @@ const status = t => `<span class="status ${t.status}">${icon(t.status)}</span>`
 const isMobile = () => matchMedia('(max-width: 900px)').matches
 const verbs = {created: '创建了子会话', done: '标记为已完成', reopened: '重新打开了子会话'}
 const deliveryLabels = {
-  sending: '发送中', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
+  sending: '发送中', waiting: '等待 Codex 当前轮结束', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
@@ -241,17 +241,19 @@ function feedEntry(m) {
     const reply = m.kind === 'reply'
     const desktop = m.source === 'desktop'
     const antigravity = m.provider === 'antigravity'
+    const fromAntigravity = prompt && m.sender === 'antigravity'
     const provider = antigravity ? 'Antigravity' : 'Codex Desktop'
     const session = m.sessionName ? provider + ' · ' + m.sessionName : provider
     const author = reply ? (antigravity ? 'Antigravity' : 'Codex')
+      : fromAntigravity ? ['Antigravity 主动来信', m.senderTitle].filter(Boolean).join(' · ')
       : prompt && m.sender === 'coordinator' ? 'Coordinator'
       : prompt && desktop ? '我 · Desktop' : '我'
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
     const sent = prompt && (!desktop || m.delivery)
-    const collapsible = !reply && m.sender !== 'coordinator'
+    const collapsible = !reply && !fromAntigravity && m.sender !== 'coordinator'
     const expanded = collapsible && expandedMessages.has(messageKey(m.id))
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
-      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || desktop ? session : author)}">${author}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
+      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || (desktop && !fromAntigravity) ? session : author)}">${esc(author)}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
         ${collapsible ? `<button type="button" class="message-toggle" data-action="toggle-message" data-id="${esc(m.id)}" aria-expanded="${expanded}" hidden>${expanded ? '收起' : '展开'}</button>` : ''}
       </div>
       <div class="bubble rich-message"></div>
@@ -260,7 +262,7 @@ function feedEntry(m) {
         <span>${antigravity && delivery === 'running' ? 'Antigravity 处理中'
           : antigravity && delivery === 'cancelled' ? '已取消'
           : antigravity && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]}</span>
-        ${delivery === 'queued' && !antigravity ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
+        ${(delivery === 'waiting' || delivery === 'queued') && !antigravity ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
       </div>` : ''}
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
@@ -279,6 +281,7 @@ function feedEntry(m) {
 const feedEntries = new WeakMap()
 function needsUpdate(message, before) {
   return message.kind !== before.kind || message.source !== before.source || message.sender !== before.sender ||
+    message.senderTitle !== before.senderTitle ||
     message.provider !== before.provider || message.createdAt !== before.createdAt ||
     message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
     message.text !== before.text || JSON.stringify(message.attachments) !== JSON.stringify(before.attachments) ||

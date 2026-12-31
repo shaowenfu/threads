@@ -224,7 +224,7 @@ h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 .delivery span:nth-child(2) { flex-shrink: 0; max-width: 55%; text-align: right }
 .delivery button { flex: none; padding: 1px 5px; color: var(--accent) }
 .delivery button:disabled { opacity: .65 }
-.delivery[data-delivery="queued"], .delivery[data-delivery="running"] { color: var(--accent) }
+.delivery[data-delivery="waiting"], .delivery[data-delivery="queued"], .delivery[data-delivery="running"] { color: var(--accent) }
 .delivery[data-delivery="failed"], .delivery-error { color: #b83e3a }
 :root[data-theme="dark"] .delivery[data-delivery="failed"],
 :root[data-theme="dark"] .delivery-error { color: #ff9e99 }
