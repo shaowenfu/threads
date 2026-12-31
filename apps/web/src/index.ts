@@ -9,6 +9,7 @@ import {connectDesktop, inspectDelivery, sessions, submit, withdraw} from './cod
 import {history} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
+import {defaultBridgeSocketPath} from '../../../packages/adapters/src/antigravity-session.ts'
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -115,22 +116,27 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     notifySubscribers('data: change\n\n')
   }
   let closed = false
-  const antigravitySocketPath = join(home,'antigravity-bridge.sock')
+  const antigravitySocketPath = defaultBridgeSocketPath(home)
   const antigravity = createAntigravityBridge(antigravitySocketPath,async (method,params) => {
     if (closed) throw new WorkbenchError(503,'工作台正在关闭。')
     if (method === 'antigravity/pendingForSession' || method === 'antigravity/reply') {
-      const d = store.pending().find(d=>d.threadId && d.sessionId === params.sessionId)
+      const d = store.childDelivery(String(params.sessionId ?? ''))
       if (method === 'antigravity/pendingForSession') return d ? {messageId:d.messageId} : null
       if (!d || params.messageId !== d.messageId) return {updated:false}
+      const cancelled = params.terminationReason === 'USER_CANCELED'
+      const failed = cancelled || params.error || params.terminationReason === 'ERROR'
       const reply = typeof params.reply === 'string' ? params.reply.trim() : ''
-      const updated = store.update(d,reply ? {delivery:'answered',reply} :
-        {delivery:'failed',error:'Antigravity 已停止，请在原会话查看详情。'})
+      if (!failed && !reply) return {updated:false}
+      const updated = store.update(d, cancelled ? {delivery:'cancelled'} : failed
+        ? {delivery:'failed',error:'Antigravity 已停止，请在原会话查看详情。'}
+        : {delivery:'answered',reply})
       if (updated) changed()
       return {updated}
     }
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
+    if (method === 'threads/list') return {threads:store.children(coordinatorId)}
     if (method === 'threads/result') return store.result(coordinatorId,String(params.messageId)) ?? null
     const threadId = String(params.threadId ?? '')
     const target = store.target(coordinatorId,threadId)

@@ -11,28 +11,15 @@ import type {
   ExternalSessionStatus,
   PendingDeliveryInfo,
 } from '../../protocol/src/antigravity.ts'
-import {formatThreadsPrompt, hasThreadsMessageMarker} from '../../protocol/src/antigravity.ts'
+import {formatThreadsPrompt, threadsMessageId} from '../../protocol/src/antigravity.ts'
 
 const execFileAsync = promisify(execFile)
 
-export type AntigravityConversation = {
+type AntigravityConversation = {
   id?: string
-  metadata?: {
-    createTime?: string
-    projectId?: string
-    environmentId?: string
-    parentConversationId?: string
-    tags?: string[]
-  }
-  annotations?: {
-    title?: string
-    archived?: boolean
-  }
-  state?: {
-    summary?: string
-    runState?: string
-    updateTime?: string
-  }
+  metadata?: {projectId?: string}
+  annotations?: {title?: string; archived?: boolean}
+  state?: {runState?: string}
 }
 
 export type AntigravityServiceConfig = {
@@ -52,6 +39,17 @@ export function mapRunState(runState: string | undefined): ExternalSessionStatus
   if (runState === 'RUN_STATE_IDLE') return 'idle'
   if (runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING') return 'active'
   return 'unknown'
+}
+
+function toSession(conv: AntigravityConversation, projectId?: string): ExternalSession | null {
+  if (!conv.id || conv.annotations?.archived || (projectId && conv.metadata?.projectId !== projectId)) return null
+  return {
+    id: conv.id,
+    name: conv.annotations?.title?.trim().slice(0, 200) || 'Antigravity · ' + conv.id.slice(-8),
+    status: mapRunState(conv.state?.runState),
+    provider: 'antigravity',
+    projectId: conv.metadata?.projectId,
+  }
 }
 
 async function callConversationService<T>(
@@ -79,13 +77,13 @@ async function callConversationService<T>(
 
 export async function listAntigravitySessions(
   config: AntigravityServiceConfig,
-  options: {projectId?: string; pageSize?: number} = {},
+  options: {pageSize?: number} = {},
 ): Promise<ExternalSession[]> {
   const requestBody: Record<string, unknown> = {
     pageSize: options.pageSize ?? 50,
     includeArchived: false,
   }
-  const filterProjectId = options.projectId ?? config.projectId
+  const filterProjectId = config.projectId
   if (filterProjectId) requestBody.projectId = filterProjectId
 
   let data = await callConversationService<{conversations?: AntigravityConversation[]}>(
@@ -101,15 +99,8 @@ export async function listAntigravitySessions(
   }
   const sessions: ExternalSession[] = []
   for (const conv of data.conversations ?? []) {
-    if (!conv.id || conv.annotations?.archived || (filterProjectId && conv.metadata?.projectId !== filterProjectId)) continue
-    const rawName = conv.annotations?.title?.trim() || ''
-    sessions.push({
-      id: conv.id,
-      name: rawName ? rawName.slice(0, 200) : 'Antigravity · ' + conv.id.slice(-8),
-      status: mapRunState(conv.state?.runState),
-      provider: 'antigravity',
-      projectId: conv.metadata?.projectId,
-    })
+    const session = toSession(conv, filterProjectId)
+    if (session) sessions.push(session)
   }
   return sessions
 }
@@ -124,16 +115,7 @@ export async function getAntigravitySession(
     {conversationId},
   )
   const conv = 'conversation' in data && data.conversation ? data.conversation : data as AntigravityConversation
-  if (!conv?.id || conv.id !== conversationId || conv.annotations?.archived) return null
-  if (config.projectId && conv.metadata?.projectId !== config.projectId) return null
-  const rawName = conv.annotations?.title?.trim() || ''
-  return {
-    id: conv.id,
-    name: rawName ? rawName.slice(0, 200) : 'Antigravity · ' + conv.id.slice(-8),
-    status: mapRunState(conv.state?.runState),
-    provider: 'antigravity',
-    projectId: conv.metadata?.projectId,
-  }
+  return conv?.id === conversationId ? toSession(conv, config.projectId) : null
 }
 
 export async function sendAntigravityMessage(
@@ -151,9 +133,12 @@ export async function sendAntigravityMessage(
   try {
     await run(['send-message', '--as-user', sessionId, framed], {timeout: 15_000})
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    // Fall back only when --as-user is explicitly unsupported in a non-sidecar context.
-    if (/only available to sidecars|unknown flag/iu.test((error as {stderr?:string}).stderr ?? detail)) {
+    // execFile's error message can echo the entire prompt. Only trust an
+    // explicit flag diagnostic, never a timeout or arbitrary command text.
+    const failure = error as {stderr?: string; killed?: boolean; signal?: string}
+    const diagnostic = failure?.stderr ?? (error instanceof Error ? error.message : '')
+    const unsupported = /^(?:error:\s*)?(?:unknown flag:\s*--as-user|(?:flag )?--as-user (?:is )?only available to sidecars)\s*\.?$/imu
+    if (!failure?.killed && !failure?.signal && unsupported.test(diagnostic.split('\n', 1)[0])) {
       await run(['send-message', '--title=Threads', sessionId, framed], {timeout: 15_000})
       return
     }
@@ -178,7 +163,8 @@ function readFullTranscriptStep(transcriptPath: string, stepIndex: number): stri
     if (!raw) continue
     try {
       const parsed = JSON.parse(raw) as TranscriptLine
-      if (parsed.step_index === stepIndex && typeof parsed.content === 'string') {
+      if (parsed.step_index === stepIndex && parsed.type === 'PLANNER_RESPONSE' &&
+        !parsed.tool_calls?.length && typeof parsed.content === 'string') {
         return parsed.content.trim()
       }
     } catch {
@@ -188,54 +174,36 @@ function readFullTranscriptStep(transcriptPath: string, stepIndex: number): stri
   return null
 }
 
-/**
- * Extracts ONLY the final assistant reply corresponding to a specific Threads messageId
- * from an Antigravity transcript JSONL file. Never returns earlier turns or an answer to a different prompt.
- */
-export function extractReplyFromTranscript(transcriptPath: string, messageId: string): string | null {
-  if (!transcriptPath || !messageId || !existsSync(transcriptPath)) return null
-  const rawLines = readFileSync(transcriptPath, 'utf8').split('\n')
-  const parsed: TranscriptLine[] = []
-  for (const line of rawLines) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    try {
-      parsed.push(JSON.parse(trimmed) as TranscriptLine)
-    } catch {
-      // Ignore partial/malformed line.
-    }
+// Stop can race with the next request. Walk back to the latest input and
+// distinguish a matching but unfinished turn from an unrelated one.
+function matchingTurn(path: string, messageId: string): {final?: TranscriptLine} | null {
+  if (!path || !messageId || !existsSync(path)) return null
+  const lines = readFileSync(path, 'utf8').split('\n')
+  let final: TranscriptLine | undefined
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trim()) continue
+    let entry: TranscriptLine
+    try { entry = JSON.parse(lines[i]) }
+    catch { return null } // Do not cross an unreadable turn boundary.
+    if (entry?.type === 'PLANNER_RESPONSE') final ??= entry
+    if (entry?.type !== 'USER_INPUT' && entry?.type !== 'SYSTEM_MESSAGE') continue
+    const id = typeof entry.content === 'string' ? threadsMessageId(entry.content) : undefined
+    if (entry.type === 'SYSTEM_MESSAGE' && !id) continue
+    return id === messageId ? {final} : null
   }
+  return null
+}
 
-  let matchIndex = -1
-  for (let i = parsed.length - 1; i >= 0; i--) {
-    const entry = parsed[i]
-    if ((entry.type === 'USER_INPUT' || entry.type === 'SYSTEM_MESSAGE') &&
-      typeof entry.content === 'string' &&
-      hasThreadsMessageMarker(entry.content, messageId)) {
-      matchIndex = i
-      break
-    }
+function finalText(path: string, final?: TranscriptLine): string | null {
+  if (!final || final.tool_calls?.length || typeof final.content !== 'string') return null
+  if (final.truncated_fields?.includes('content') && typeof final.step_index === 'number') {
+    return readFullTranscriptStep(path, final.step_index) || final.content.trim() || null
   }
-  if (matchIndex === -1) return null
+  return final.content.trim() || null
+}
 
-  let finalReply: TranscriptLine | null = null
-  for (let i = parsed.length - 1; i > matchIndex; i--) {
-    const entry = parsed[i]
-    if (entry.type === 'USER_INPUT' || (entry.type === 'SYSTEM_MESSAGE' && entry.content?.includes('[Threads message:'))) return null
-    if (entry.type === 'PLANNER_RESPONSE' && !finalReply) {
-      if (entry.tool_calls?.length || !entry.content?.trim()) return null
-      finalReply = entry
-    }
-  }
-  if (!finalReply || typeof finalReply.content !== 'string') return null
-
-  if (Array.isArray(finalReply.truncated_fields) &&
-    finalReply.truncated_fields.includes('content') &&
-    typeof finalReply.step_index === 'number') {
-    const fullContent = readFullTranscriptStep(transcriptPath, finalReply.step_index)
-    if (fullContent) return fullContent
-  }
-  return finalReply.content.trim()
+export function extractReplyFromTranscript(path: string, messageId: string): string | null {
+  return finalText(path, matchingTurn(path, messageId)?.final)
 }
 
 export function verifyPrivateSocket(socketPath: string) {
@@ -319,13 +287,12 @@ export async function handleAntigravityStopHook(
     })
     if (!pending?.messageId) return {}
 
-    const reply = event.transcriptPath
-      ? extractReplyFromTranscript(event.transcriptPath, pending.messageId)
-      : null
-
-    // A Stop event can belong to a turn that was already ending at dispatch.
-    if (!reply && !event.transcriptPath) return {}
-    if (!reply && !event.error && !['ERROR','USER_CANCELED'].includes(event.terminationReason ?? '')) return {}
+    if (!event.transcriptPath) return {}
+    const turn = matchingTurn(event.transcriptPath, pending.messageId)
+    if (!turn) return {}
+    const failed = event.error || event.terminationReason === 'ERROR' || event.terminationReason === 'USER_CANCELED'
+    const reply = failed ? null : finalText(event.transcriptPath, turn.final)
+    if (!reply && !failed) return {}
     await callRpc(socketPath, 'antigravity/reply', {
       sessionId: event.conversationId,
       messageId: pending.messageId,
@@ -356,8 +323,7 @@ export function startAntigravitySidecarBridge(options: SidecarBridgeOptions) {
 
   async function handleRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === 'antigravity/sessions') {
-      const projectId = typeof params.projectId === 'string' && params.projectId ? params.projectId : undefined
-      return {sessions: await listAntigravitySessions(options.service, {projectId})}
+      return {sessions: await listAntigravitySessions(options.service)}
     }
     if (method === 'antigravity/session') {
       const sessionId = String(params.sessionId ?? '')

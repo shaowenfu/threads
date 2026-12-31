@@ -1,12 +1,10 @@
-export type Provider = 'codex' | 'antigravity'
-
-export type ExternalSessionStatus = 'idle' | 'active' | 'notLoaded' | 'unknown'
+export type ExternalSessionStatus = 'idle' | 'active' | 'unknown'
 
 export type ExternalSession = {
   id: string
   name: string
   status: ExternalSessionStatus
-  provider?: Provider
+  provider: 'antigravity'
   projectId?: string
 }
 
@@ -40,8 +38,8 @@ export function formatThreadsPrompt(messageId: string, sender: string, text: str
   return `${messageMarkerPrefix}${messageId} from:${safeSender}]\n${text}`
 }
 
-export function hasThreadsMessageMarker(content: string, messageId: string): boolean {
-  if (!content || !messageId) return false
-  return content.includes(`${messageMarkerPrefix}${messageId} `) ||
-    content.includes(`${messageMarkerPrefix}${messageId}]`)
+// Antigravity wraps --as-user input in <USER_REQUEST>. Only a complete
+// header at the start of the input identifies a turn, never a quote in its body.
+export function threadsMessageId(content: string): string | undefined {
+  return /^\s*(?:<USER_REQUEST>\s*)?\[Threads message:([\da-f-]{36})(?: from:[^\]\r\n]+)?\](?:\r?\n|$)/iu.exec(content)?.[1]
 }

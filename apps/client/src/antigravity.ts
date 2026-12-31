@@ -8,7 +8,6 @@ import {
   startAntigravitySidecarBridge,
 } from '../../../packages/adapters/src/antigravity-session.ts'
 
-
 async function readStdinText(): Promise<string> {
   let text = ''
   for await (const chunk of process.stdin.setEncoding('utf8')) {
@@ -62,9 +61,13 @@ async function main() {
     return
   }
 
-  if ((mode === 'ask' || mode === 'status' || mode === 'result') && sub) {
+  if (mode === 'list' || (['ask','status','result'].includes(mode) && sub)) {
     const coordinatorId = process.env.CODEX_THREAD_ID
     if (!coordinatorId) throw Error('请从已绑定的 Codex 会话发起。')
+    if (mode === 'list') {
+      console.log(JSON.stringify(await callBridgeRpc(socketPath,'threads/list',{coordinatorId})))
+      return
+    }
     const target = {coordinatorId,threadId:sub}
     if (mode === 'status') {
       console.log(JSON.stringify(await callBridgeRpc(socketPath,'threads/status',target)))
@@ -93,7 +96,7 @@ async function main() {
     } while (Date.now()<until)
     throw Error('仍在等待回信，请用 result 和原消息编号查询，不要重复发送。')
   }
-  console.error('Usage: node apps/client/src/antigravity.ts <sidecar | hook antigravity-stop | ask THREAD | status THREAD | result MESSAGE>')
+  console.error('Usage: node apps/client/src/antigravity.ts <sidecar | hook antigravity-stop | list | ask THREAD | status THREAD | result MESSAGE>')
   process.exitCode = 1
 }
 

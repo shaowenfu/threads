@@ -273,6 +273,7 @@ export function openWorkbench(home: string) {
         ) STRICT;
         CREATE UNIQUE INDEX IF NOT EXISTS one_pending_per_session ON deliveries(session_id)
           WHERE delivery IN ('sending','queued','running');
+        CREATE INDEX IF NOT EXISTS delivery_by_session ON deliveries(session_id);
         CREATE TABLE IF NOT EXISTS child_bindings (
           thread_id TEXT PRIMARY KEY REFERENCES threads(id),
           session_id TEXT NOT NULL UNIQUE,
@@ -311,11 +312,21 @@ export function openWorkbench(home: string) {
     INSERT INTO desktop_activity (project_id,turn_id,prompt_id,data) VALUES (?,?,?,?)
     ON CONFLICT(project_id,turn_id) DO UPDATE SET prompt_id=excluded.prompt_id,data=excluded.data
     WHERE prompt_id<>excluded.prompt_id OR data<>excluded.data`)
-  const pending = db.prepare(`
+  const deliveryQuery = `
     SELECT d.message_id AS messageId, m.project_id AS projectId, m.thread_id AS threadId, d.session_id AS sessionId,
       m.created_at AS createdAt, d.delivery, d.queue_id AS queueId, d.turn_id AS turnId
-    FROM deliveries d JOIN messages m ON m.id=d.message_id
-    WHERE d.delivery IN ('sending','queued','running')`)
+    FROM deliveries d JOIN messages m ON m.id=d.message_id`
+  const pending = db.prepare(deliveryQuery + " WHERE d.delivery IN ('sending','queued','running')")
+  // Consider only the latest send. A newer completed turn must never expose
+  // an earlier unconfirmed delivery to an unrelated Stop event.
+  const latestChildDelivery = db.prepare(deliveryQuery + `
+    JOIN child_bindings b ON b.thread_id=m.thread_id AND b.session_id=d.session_id
+    WHERE d.rowid=(SELECT max(rowid) FROM deliveries WHERE session_id=?)
+      AND d.delivery IN ('sending','running','unknown')`)
+  const boundChildren = `FROM child_bindings b JOIN threads t ON t.id=b.thread_id
+    JOIN coordinators c ON c.project_id=t.project_id WHERE c.session_id=?`
+  const listChildren = db.prepare(`SELECT t.id AS threadId,t.title,t.status ${boundChildren} ORDER BY t.rowid`)
+  const findTarget = db.prepare(`SELECT t.project_id AS projectId,b.session_id AS sessionId ${boundChildren} AND t.id=?`)
   const findThread = db.prepare('SELECT id, title, status FROM threads WHERE project_id = ? AND id = ?')
   const findChild = db.prepare('SELECT session_id AS sessionId FROM child_bindings WHERE thread_id=?')
   const findReceipt = db.prepare('SELECT fingerprint, result_id AS id FROM receipts WHERE request_id = ?')
@@ -503,10 +514,10 @@ export function openWorkbench(home: string) {
       })
     },
     pending: () => pending.all() as Delivery[],
+    childDelivery: (sessionId:string) => latestChildDelivery.get(sessionId) as Delivery|undefined,
+    children: (coordinatorId:string) => listChildren.all(coordinatorId),
     target(coordinatorId:string, threadId:string) {
-      return db.prepare(`SELECT t.project_id AS projectId,b.session_id AS sessionId FROM child_bindings b
-        JOIN threads t ON t.id=b.thread_id JOIN coordinators c ON c.project_id=t.project_id
-        WHERE c.session_id=? AND t.id=?`).get(coordinatorId,threadId) as {projectId:string;sessionId:string}|undefined
+      return findTarget.get(coordinatorId,threadId) as {projectId:string;sessionId:string}|undefined
     },
     result(coordinatorId:string,messageId:string) {
       return db.prepare(`SELECT d.delivery,d.error,r.text AS reply FROM coordinator_requests cr

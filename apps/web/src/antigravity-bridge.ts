@@ -137,8 +137,8 @@ export function createAntigravityBridge(socketPath: string, onClientRpc: BridgeR
   return {
     socketPath,
     connected: () => Boolean(sidecar && !sidecar.destroyed),
-    async sessions(projectId?: string): Promise<ExternalSession[]> {
-      const result = await callSidecar<{sessions: ExternalSession[]}>('antigravity/sessions', projectId ? {projectId} : {})
+    async sessions(): Promise<ExternalSession[]> {
+      const result = await callSidecar<{sessions: ExternalSession[]}>('antigravity/sessions')
       return result.sessions ?? []
     },
     async session(sessionId: string): Promise<ExternalSession | null> {

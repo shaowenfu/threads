@@ -20,7 +20,10 @@ const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认�
 const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
 const antigravitySession = thread => thread?.provider === 'antigravity' ? thread.sessionId : null
-const antigravityStatus = connected => connected ? 'Antigravity 已连接' : 'Antigravity 未连接'
+const antigravityStatus = (connected, waiting = false) => !connected ? 'Antigravity 未连接'
+  : waiting ? 'Antigravity 处理中' : 'Antigravity 已连接'
+const pendingDeliveries = new Set(['sending', 'queued', 'running'])
+const waitingThreads = new Set()
 const isConversationEntry = m => m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply'
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 function stamp(time) {
@@ -101,6 +104,12 @@ function select(id, child = null, reveal = false) {
 }
 function render() {
   project = state.projects.find(p => p.id === projectId) || state.projects[0]
+  waitingThreads.clear()
+  for (const m of project.messages) {
+    if (m.kind === 'prompt' && m.provider === 'antigravity' && pendingDeliveries.has(m.delivery)) {
+      waitingThreads.add(m.threadId)
+    }
+  }
   projectId = project.id
   sessionStorage.setItem('project', projectId)
   active = project.threads.find(t => t.id === threadId)
@@ -249,6 +258,7 @@ function feedEntry(m) {
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
         <span>${antigravity && delivery === 'running' ? 'Antigravity 处理中'
+          : antigravity && delivery === 'cancelled' ? '已取消'
           : antigravity && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]}</span>
         ${delivery === 'queued' && !antigravity ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
       </div>` : ''}
@@ -358,8 +368,6 @@ function composer(el, id = '') {
   form.dataset.externalSession = externalSession || ''
   const send = form.querySelector('.send')
   send.setAttribute('aria-label', coordinator ? '发给 Codex Desktop' : externalSession ? '发给 Antigravity' : '保存消息')
-  send.title = externalSession && !state.antigravityConnected ? 'Antigravity 未连接，草稿会保留'
-    : coordinator || externalSession ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
   updateSendButton(area)
   const mode = form.querySelector('.mode')
   const label = coordinator ? 'Codex Desktop · ' + coordinator.name
@@ -374,8 +382,14 @@ function composer(el, id = '') {
 }
 function updateSendButton(area) {
   const form = area.form
-  form.querySelector('.send').disabled = !area.value.trim() || sendingDrafts.has(form.dataset.draft) ||
-    Boolean(form.dataset.externalSession && !state.antigravityConnected)
+  const {draft, coordinator, externalSession, thread} = form.dataset
+  const disconnected = externalSession && !state.antigravityConnected
+  const waiting = externalSession && waitingThreads.has(thread)
+  const send = form.querySelector('.send')
+  send.disabled = !area.value.trim() || sendingDrafts.has(draft) || Boolean(disconnected || waiting)
+  send.title = disconnected ? 'Antigravity 未连接，草稿会保留'
+    : waiting ? '等待 Antigravity 回复，草稿会保留'
+    : coordinator || externalSession ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
 }
 function updateComposer(area) {
   updateSendButton(area)
@@ -384,8 +398,12 @@ function updateComposer(area) {
 function rows(threads) {
   return threads.map(t => {
     const latest = project.messages.findLast(m => m.threadId === t.id)
+    const bound = antigravitySession(t)
+    const waiting = Boolean(bound && state.antigravityConnected && waitingThreads.has(t.id))
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${status(t)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
+      ${bound ? `<span class="antigravity-status" data-connected="${Boolean(state.antigravityConnected)}"
+        data-waiting="${waiting}">${antigravityStatus(state.antigravityConnected, waiting)}</span>` : ''}
       <span class="preview">${esc(latest && isConversationEntry(latest) ? latest.text : (t.status === 'open' ? '待处理' : '已完成'))}</span></button>`
   }).join('')
 }
@@ -435,9 +453,11 @@ function renderWorkers() {
   const sessionId = antigravitySession(active)
   binding.hidden = !sessionId
   if (sessionId) {
+    const waiting = state.antigravityConnected && waitingThreads.has(active.id)
     binding.dataset.connected = Boolean(state.antigravityConnected)
+    binding.dataset.waiting = waiting
     binding.title = active.sessionName ? active.sessionName + ' · ' + sessionId : sessionId
-    const label = antigravityStatus(state.antigravityConnected)
+    const label = antigravityStatus(state.antigravityConnected, waiting)
     if (binding.textContent !== label) binding.textContent = label
   }
   const notes = project.messages.filter(m => m.threadId === active.id && isConversationEntry(m))
@@ -813,7 +833,8 @@ document.addEventListener('keydown', e => {
     app.classList.remove('show-nav','show-workers','expanded')
   } else if (e.target.matches('.composer textarea') && e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
-    e.target.form.requestSubmit()
+    const form = e.target.form
+    if (!form.querySelector('.send').disabled) form.requestSubmit()
   }
 })
 app.addEventListener('input', e => {
@@ -843,6 +864,7 @@ app.addEventListener('submit', async e => {
     notify('Antigravity 未连接，草稿已保留。')
     return
   }
+  if (externalSession && waitingThreads.has(rightThread)) return
   const savedProject = projectId
   const value = area.value
   sendingDrafts.add(key)

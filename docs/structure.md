@@ -6,10 +6,10 @@
 
 ## 模块如何配合
 
-- [本地工作台](../apps/web/src/index.ts) 用一个 Node.js 进程提供网页和接口。[浏览器](../apps/web/src/app.js) 提交操作后，[存储模块](../apps/web/src/workbench-store.ts) 在 SQLite 中记录变更，服务通知其他标签页重新读取数据。子会话是本地任务记录。当前没有接入模型执行。[工作台测试](../tests/workbench.test.mjs) 覆盖重启、重复请求、批量拆分、同源校验和多标签通知。
+- [本地工作台](../apps/web/src/index.ts) 用一个 Node.js 进程提供网页和接口。[浏览器](../apps/web/src/app.js) 提交操作后，[存储模块](../apps/web/src/workbench-store.ts) 在 SQLite 中记录变更，服务通知其他标签页重新读取数据。中栏可绑定已有的 [Codex Desktop 会话](../apps/web/src/codex-desktop.ts)，右侧子会话可保留本地记录或绑定 Antigravity。[工作台测试](../tests/workbench.test.mjs) 覆盖重启、重复请求、批量拆分、同源校验和多标签通知。
 
+- 网页和 [Coordinator 命令](../apps/client/src/antigravity.ts) 共用同一个工作台、子会话绑定和投递记录。两者通过同一条 `sendThread` 路径检查空闲状态、保存请求和发送消息。[本机连接](../apps/web/src/antigravity-bridge.ts) 连接工作台和 Antigravity。[适配器](../packages/adapters/src/antigravity-session.ts) 处理原生会话查询、发送和 Stop 回信，[消息格式](../packages/protocol/src/antigravity.ts) 负责匹配请求编号。无需另开工作台或安装全局消息 MCP。
 - 服务端、客户端和网页共同使用 [protocol](../packages/protocol/src/index.ts) 中约定的消息格式。
-- 客户端还依赖 [adapters](../packages/adapters/src/index.ts) 和 [mcp](../packages/mcp/src/index.ts)。前者预留了 [Codex](../packages/adapters/src/codex.ts) 和 [Antigravity](../packages/adapters/src/antigravity.ts) 各自的接入文件，后者负责向 AI 提供工具。两个软件能否提供稳定的原生会话标识仍待核实。
 - [coordinator](../packages/coordinator/src/index.ts) 只依赖通信格式。普通消息收发不需要先接入任务管理。
 
 ## 如何验证
