@@ -1,5 +1,7 @@
 # Threads
 
+> **项目重建中。** 当前分支没有可运行的程序。以下内容仅记录 [v0.2 历史版本](https://github.com/shaowenfu/threads/tree/dc0d7abbcc4d4c4c3cfb9972a88acaa5de8cae97) 的功能和运行方法。
+
 [English](README.md) · [协作架构](docs/architecture.md) · [参与贡献](CONTRIBUTING.md) · [许可证](LICENSE)
 
 **v0.2 开发版。** Threads 是一个本地优先的单人工作台，独立实现 Claude Code Projects 的 **Coordinator + Threads** 协作模式。用一个主会话协调项目，把每项任务交给独立的子会话，每个会话都能选择自己的执行器。

@@ -1,5 +1,7 @@
 # Threads
 
+> **Rebuild in progress.** This branch has no runnable application. The guide below describes the [archived v0.2 implementation](https://github.com/shaowenfu/threads/tree/dc0d7abbcc4d4c4c3cfb9972a88acaa5de8cae97).
+
 [简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Contribute](CONTRIBUTING.md) · [MITNC-1.0](LICENSE)
 
 **v0.2 · Development build.** Threads is an independent, local-first implementation of the **Coordinator + Threads** workflow from Claude Code Projects. Keep one conversation for coordination and a separate thread for each task. Choose an executor per thread.
