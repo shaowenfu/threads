@@ -59,6 +59,25 @@ printf '%s' 'Which item needs clarification?' | node apps/client/src/team.ts fol
 
 Antigravity CLI 适配目前覆盖参数构造和事件解析，桌面应用沿用原接入方式。
 
+### 项目简报与验收
+
+点击中栏顶部的**项目简报**，查看当前 Coordinator 的任务和成员来信。数字表示需要关注的任务数。由 Coordinator 向 Claude Code CLI 或已接入的桌面成员派发的新任务，都会记录负责人、要求版本、执行次数和原始回执。历史消息和普通用户对话保留原样。
+
+下面的命令供已绑定的 Coordinator 使用。只读查询不调用模型。`brief` 返回未结任务、各状态数量、最近验收结果和未完成的主动来信。`brief AFTER` 另附指定序号以后的变化。从 0 开始可查历史，若 `more` 为真，下一页使用 `next`。简报正文最多预览 600 字，可用 `task` 核对完整要求和验收记录，用 `result` 查询原回信。
+
+```sh
+node apps/client/src/team.ts brief
+node apps/client/src/team.ts task TASK_ID
+printf '%s' 'Review the export including empty rows.' | node apps/client/src/team.ts revise TASK_ID 1
+printf '%s' 'Check the second fixture.' | node apps/client/src/team.ts follow THREAD_ID TASK_ID 2
+node apps/client/src/team.ts result MESSAGE_ID
+printf '%s' 'Verified the second fixture on the requested revision.' | node apps/client/src/team.ts review TASK_ID 2 MESSAGE_ID accept
+```
+
+用户改变要求时，Coordinator 用 `revise` 登记完整的新要求。登记后旧结果立即标为过期，正在进行的工作不会中断，也不会自动重派。系统不自行猜测聊天内容是否修改了任务。Coordinator 核对原始证据后，用 `accept` 通过或用 `return` 退回，必须填写依据。过期结果不能通过验收，验收也不会触发合并、执行命令或下一轮模型调用。
+
+修订、退回或确认失败后，明确执行 `follow THREAD_ID TASK_ID VERSION` 才会沿用原任务和原绑定重派。对方将收到当前要求和本次补充说明。需要对方知道的反馈请写进补充说明，本机验收记录不会自动转发。结果不明须先核对。省略任务编号和版本时，`follow` 在同一成员下另开任务。实际派发会消耗服务商额度。
+
 ### 查看子会话执行过程
 
 右栏在执行时自动展开计时、公开的进度说明和工具操作摘要。收到回复后自动收起，点击用时可回看。工作台在有任务执行时每秒检查已绑定会话的本机记录。Claude 按项目钩子提供的提问编号匹配，Antigravity 按从 Threads 发出的消息编号匹配。没有匹配记录时只能显示计时。每轮最多保存最近 100 条摘要，解除绑定时清除。不保存内部推理、工具参数、命令原文或工具输出。
@@ -92,7 +111,7 @@ node apps/client/src/antigravity.ts report-result <消息编号>
 
 客户端使用宿主提供的 `ANTIGRAVITY_CONVERSATION_ID`，工作台只允许发给同项目已绑定的 Coordinator。回执只提供投递状态，不开放主会话内容。如果连接中断，没有拿到消息编号，可用原文和打印出的请求编号执行 `report <请求编号>`，避免重复投递。
 
-每个 Coordinator 可暂存一条待发消息，重启后仍保留。中栏可以撤回，投递前关闭子会话或更换任一绑定会取消待发消息。工作台等当前轮结束、原生队列为空后才提交。状态 `waiting` 表示仍在本地等待，`queued` 表示 Desktop 已接收，匹配到对应轮次后才会显示 `running` 或 `answered`。请保持 Desktop 打开，未加载的会话可能需要手动打开。此功能信任同一系统账号下的本地程序，无需全局 MCP。
+同一 Coordinator 可同时接收多条主动来信，重启后仍保留。用户消息优先于尚在本地等待的来信，已提交到 Desktop 的消息不会被抢占。中栏可以撤回，投递前关闭子会话或更换任一绑定会取消待发消息。工作台等当前轮结束、原生队列为空后才提交。状态 `waiting` 表示仍在本地等待，`queued` 表示 Desktop 已接收，匹配到对应轮次后才会显示 `running` 或 `answered`。请保持 Desktop 打开，未加载的会话可能需要手动打开。此功能信任同一系统账号下的本地程序，无需全局 MCP。
 
 ## 代码放在哪里
 

@@ -3,6 +3,7 @@ import type {DatabaseSync} from 'node:sqlite'
 import {ClaudeFailure,claudeModels,claudeEfforts,type RunClaude,type ClaudeRun} from '../../../packages/adapters/src/claude-cli.ts'
 import {WorkbenchError, readId, readText} from './workbench-store.ts'
 import type {Activity} from './desktop-activity.ts'
+import {retrySpec,type projectBrief} from './project-brief.ts'
 
 type Task = ClaudeRun & {threadId:string;messageId:string;projectId:string}
 type Owner = {projectId:string;path:string}
@@ -20,7 +21,8 @@ export function settings(model:unknown,effort:unknown) {
 // workbench. Only managed CLI members have launch settings and a fixed owner.
 export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     createThread:(projectId:string,title:string)=>string,
-    record:(projectId:string,threadId:string|null,kind:'message'|'done'|'reopened',text:string)=>string) {
+    record:(projectId:string,threadId:string|null,kind:'message'|'done'|'reopened',text:string)=>string,
+    brief:ReturnType<typeof projectBrief>) {
   const bump = ()=>db.exec('UPDATE state SET version=version+1')
   const owner = db.prepare(`SELECT p.id AS projectId,p.path FROM projects p JOIN coordinators c ON p.id=c.project_id
     WHERE c.session_id=?`)
@@ -79,7 +81,10 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
         const launch = op==='start' ? settings(p.model,p.effort) : null
         const resolution = op==='resolve' ? readId(p.messageId,'派发编号') : null
         const account = !!resolution && p.reason==='account'
-        const fingerprint = createHash('sha256').update(JSON.stringify(['cli',coordinator,projectId,op,id,text,title,launch,...(resolution?[resolution,account]:[])])).digest('hex')
+        const retry=retrySpec(p)
+        if (retry && op!=='follow') throw new WorkbenchError(400,'请使用 follow 重派。')
+        const fingerprint = createHash('sha256').update(JSON.stringify(['cli',coordinator,projectId,op,id,text,title,launch,
+          ...(retry?[retry]:[]),...(resolution?[resolution,account]:[])])).digest('hex')
         const prior = db.prepare('SELECT fingerprint,result_id FROM receipts WHERE request_id=?').get(requestId)
         if (prior) {
           if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
@@ -104,8 +109,9 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
           db.prepare(`INSERT INTO deliveries(message_id,session_id,session_name,delivery,provider)
             VALUES (?,?,?,'running','claude-cli')`).run(messageId,m.sessionId,m.model+' · '+m.effort)
           db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(messageId,coordinator)
+          const prompt=brief.attach(projectId,coordinator,threadId,messageId,text,retry,title)
           db.prepare("INSERT INTO child_activity(message_id,status,started_at) VALUES (?,'running',?)").run(messageId,Date.now())
-          task = {threadId,messageId,projectId,path,text,sessionId:m.sessionId,model:m.model,effort:m.effort,resume:!launch}
+          task = {threadId,messageId,projectId,path,text:prompt,sessionId:m.sessionId,model:m.model,effort:m.effort,resume:!launch}
         } else if (op==='resolve') {
           const row = db.prepare("SELECT message_id,delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(m.sessionId)
           if (row?.delivery!=='unknown' || row.message_id!==resolution) throw new WorkbenchError(409,'没有待核对的任务。')

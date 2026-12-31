@@ -272,16 +272,18 @@ test('reports survive restart, can be withdrawn, and never follow a changed bind
   bind(coordinator)
   const input=report()
   const first=db.report(input)
+  const second=db.report(report())
   db.close()
   db=openWorkbench(home)
   assert.deepEqual(db.report(input),{id:first.id,changed:false})
   assert.throws(()=>db.report({...input,text:'changed'}))
-  assert.throws(()=>db.report(report()))
+  assert.deepEqual(db.pending().map(d=>d.messageId),[first.id,second.id])
+  assert.equal(db.update(db.pending()[1],{delivery:'sending'}),false)
   const pending=db.pending()[0]
   act({type:'cancelCoordinator',messageId:first.id})
   assert.equal(db.update(pending,{delivery:'sending'}),false)
   assert.equal(db.reportResult(sessionId,first.id).delivery,'cancelled')
-  const second=db.report(report())
+  assert.equal(db.reportResult(sessionId,second.id).delivery,'waiting')
   bind(randomUUID())
   assert.equal(db.reportResult(sessionId,second.id),undefined)
   assert.equal(db.waitingReport(second.id),undefined)
@@ -297,6 +299,55 @@ test('reports survive restart, can be withdrawn, and never follow a changed bind
   const spoof=readRequest({type:'sendCoordinator',requestId:randomUUID(),projectId,sessionId:coordinator,
     text:'hello',reporter:{sessionId,threadId}})
   assert.equal(spoof.action.reporter,undefined)
+})
+
+test('two child reports yield to user input during an idle check and across restart', t => {
+  const home=mkdtempSync(join(tmpdir(),'threads-priority-'))
+  let db=openWorkbench(home)
+  t.after(()=>{ db.close(); rmSync(home,{recursive:true,force:true}) })
+  const {id:projectId,path}=db.state().projects[0]
+  const coordinator=randomUUID()
+  const act=(input,sessionId=coordinator)=>db.action(readRequest({requestId:randomUUID(),projectId,sessionId,...input}),
+    {path,session:{id:sessionId,name:'test'}})
+  act({type:'bindCoordinator'})
+  const reports=['antigravity','claude'].map(provider=>{
+    const sessionId=randomUUID()
+    const {id:threadId}=act({type:'createThread',title:provider})
+    act({type:'bindThread',threadId,provider},sessionId)
+    return db.report({provider,sessionId,text:provider,requestId:randomUUID()}).id
+  })
+  const [observed]=db.pending()
+  assert.equal(db.waitingReport(observed.messageId).provider,'antigravity')
+  const send=text=>act({type:'sendCoordinator',mode:'queue',text}).id
+  const users=['one','two','three'].map(send)
+  const [first,second,third]=db.pending()
+  assert.deepEqual(db.pending().map(d=>d.messageId),[...users,...reports])
+  assert.deepEqual([first.delivery,second.delivery,third.delivery],['sending','scheduled','scheduled'])
+  // Both reports leave all 12 scheduled slots available for user messages.
+  const extra=Array.from({length:10},(_,i)=>send('extra '+i))
+  assert.throws(()=>send('overflow'),{status:409})
+  for (const messageId of extra) act({type:'cancelCoordinator',messageId})
+  assert.equal(db.update(observed,{delivery:'sending'}),false)
+  assert.equal(db.update(first,{delivery:'answered',reply:'done'}),true)
+  // An idle reply from Desktop is stale even when only local user messages remain.
+  assert.equal(db.update(observed,{delivery:'sending'}),false)
+  db.close()
+  db=openWorkbench(home)
+  assert.equal(db.claim(third),undefined)
+  for (const user of [second,third]) {
+    const claimed=db.claim(user)
+    assert.equal(claimed.messageId,user.messageId)
+    assert.equal(db.update(claimed,{delivery:'answered',reply:'done'}),true)
+  }
+  assert.deepEqual(db.pending().map(d=>d.messageId),reports)
+  for (const id of reports) {
+    const [head]=db.pending()
+    assert.equal(head.messageId,id)
+    assert.equal(db.update(head,{delivery:'sending'}),true)
+    assert.equal(db.update(head,{delivery:'sending'}),false)
+    assert.equal(db.update({...head,delivery:'sending'},{delivery:'answered',reply:'done'}),true)
+  }
+  assert.equal(db.pending().length,0)
 })
 
 test('web sends queue behind a pending delivery and steer only the observed Codex turn', async t => {

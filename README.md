@@ -59,6 +59,25 @@ The right pane streams public text, then folds the steps when a result arrives. 
 
 The Antigravity CLI adapter currently covers argument construction and event parsing only. The existing Antigravity App integration remains separate.
 
+### Project briefing and task review
+
+Open **项目简报** in the center header to see tasks and incoming reports for the current Coordinator. Its badge counts tasks needing attention. Each new dispatch by the bound Coordinator to Claude Code CLI or a connected desktop member starts a task. Each task tracks the owner, requirement version, attempt and original delivery. Existing history stays in place. Old messages and ordinary user chats are not converted to tasks.
+
+The commands below are for the bound Coordinator. Reading the brief does not run a model. `brief` shows open tasks, counts, recent acceptances and outstanding notices. `brief AFTER` also returns changes since a sequence number. Start at 0 for history. While `more` is true, use `next` for the next page. Previews show up to 600 characters. Use `task` for the requirements and review history and `result` for the original reply.
+
+```sh
+node apps/client/src/team.ts brief
+node apps/client/src/team.ts task TASK_ID
+printf '%s' 'Review the export including empty rows.' | node apps/client/src/team.ts revise TASK_ID 1
+printf '%s' 'Check the second fixture.' | node apps/client/src/team.ts follow THREAD_ID TASK_ID 2
+node apps/client/src/team.ts result MESSAGE_ID
+printf '%s' 'Verified the second fixture on the requested revision.' | node apps/client/src/team.ts review TASK_ID 2 MESSAGE_ID accept
+```
+
+A user change takes effect when the Coordinator records the full revised requirement with `revise`. Free-form chat does not change requirements automatically. This marks older results stale without cancelling a running turn or sending another prompt. The Coordinator must check the original evidence and record its own assessment using `accept` or `return`. Stale results cannot pass review. No merge, command or follow-up is triggered.
+
+Only an explicit `follow THREAD_ID TASK_ID VERSION` retries an existing task on its original binding after a revision, return or confirmed failure. It sends the latest requirement and the supplied instructions. Include any feedback the recipient needs. Local review notes stay private. An unresolved delivery must be checked first. Without the task and version, `follow` starts a separate task on that child. Dispatches use the selected provider's quota.
+
 ### Follow child activity
 
 The right pane expands the current turn with elapsed time, public progress notes and tool summaries. When the reply arrives, click the elapsed time to review the collapsed steps. Threads checks the bound local log every second during a tracked turn. Claude requires a matching prompt ID from the project hooks. Antigravity requires the message ID of a request sent through Threads. Without a matching log the pane can show elapsed time only. The workbench stores up to 100 summary steps per turn and discards them on unbind. It omits private reasoning, tool inputs, command text and tool output.
@@ -92,7 +111,7 @@ node apps/client/src/antigravity.ts report-result <message-id>
 
 The client uses the host's `ANTIGRAVITY_CONVERSATION_ID`. The workbench routes only to the Coordinator bound to the same project. The receipt exposes delivery status, never the Coordinator's conversation. If the local connection fails before you receive a message ID, reuse the printed request ID with the same text and `report <request-id>` to prevent duplicates.
 
-The workbench holds one waiting message per Coordinator, including across restarts. You can withdraw it in the center column. Closing the child or changing either binding before dispatch cancels it. Once the current turn finishes and the native queue is empty, Threads submits the message to the existing Desktop queue. `waiting` means held locally, `queued` means accepted by Desktop, and `running` or `answered` requires a matching turn. Keep Desktop open. An unloaded conversation may need to be opened manually. The two clients run under the same trusted OS user. No global MCP server is required.
+Several members can leave reports for one Coordinator, including across restarts. User messages go first while reports are waiting locally. A report already submitted to Desktop cannot be preempted. You can withdraw a waiting report in the center column. Closing the child or changing either binding before dispatch cancels it. Once the current turn finishes and the native queue is empty, Threads submits the message to the existing Desktop queue. `waiting` means held locally, `queued` means accepted by Desktop, and `running` or `answered` requires a matching turn. Keep Desktop open. An unloaded conversation may need to be opened manually. The two clients run under the same trusted OS user. No global MCP server is required.
 
 ## Where the code belongs
 

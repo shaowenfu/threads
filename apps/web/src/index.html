@@ -20,7 +20,7 @@
       </header>
       <nav class="nav" aria-label="常用操作">
         <button data-action="search"><svg><use href="/icons.svg#search"/></svg>搜索<kbd>Ctrl K</kbd></button>
-        <button data-action="board"><svg><use href="/icons.svg#board"/></svg>任务看板</button>
+        <button data-action="board" aria-haspopup="dialog"><svg aria-hidden="true"><use href="/icons.svg#chats"/></svg>子会话列表</button>
       </nav>
       <div class="sidebar-body">
         <div class="section-title">项目<button class="icon" data-action="project-new" title="新建项目" aria-label="新建项目"><svg><use href="/icons.svg#plus"/></svg></button></div>
@@ -41,6 +41,9 @@
         <button class="icon show-left" data-action="left" title="项目与环境" aria-label="项目与环境"><svg><use href="/icons.svg#panel"/></svg></button>
         <div id="breadcrumb"></div>
         <div class="spacer"></div>
+        <button type="button" id="brief-button" data-action="brief" aria-haspopup="dialog">
+          <svg aria-hidden="true"><use href="/icons.svg#board"/></svg><span>项目简报</span><span class="brief-attention" hidden></span>
+        </button>
         <button class="icon" data-action="history" title="项目动态" aria-label="项目动态"><svg><use href="/icons.svg#history"/></svg></button>
         <button class="icon" data-action="right" title="子会话面板" aria-label="子会话面板"><svg><use href="/icons.svg#right"/></svg></button>
       </header>

@@ -17,6 +17,9 @@ const deliveryLabels = {
   held: '等待在 Claude Desktop 中批准', sent: '已发送，等待 Claude Desktop 接收',
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
+const taskLabels = {running: '执行中', review: '待验收', stale: '已过期', blocked: '已阻塞', accepted: '已验收', returned: '已退回'}
+const noticeLabels = {...deliveryLabels, waiting:'等待投递', queued:'已排队', running:'处理中', unknown:'待核对'}
+const taskAttention = new Set(['review', 'stale', 'blocked', 'returned'])
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
 const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
@@ -146,7 +149,8 @@ async function refresh() {
     appliedRefresh = sequence
     const statusChanged = next.projects.some((p, i) => p.threads.some((t, j) =>
       t.sessionStatus !== state.projects[i]?.threads[j]?.sessionStatus))
-    if (!statusChanged && next.antigravityConnected === state.antigravityConnected) return
+    const briefChanged = next.projects.some((p, i) => p.brief?.seq !== state.projects[i]?.brief?.seq)
+    if (!statusChanged && !briefChanged && next.antigravityConnected === state.antigravityConnected) return
   }
   appliedRefresh = Math.max(appliedRefresh, sequence)
   state = next
@@ -223,12 +227,16 @@ function render() {
     <span class="slash">/</span><strong>Coordinator</strong>`
   $('#context').innerHTML = `<button data-action="edit" title="${esc(project.path || '项目设置')}">${icon('folder')}${text(project.name)}</button>
     ${project.branch ? `<span>·</span><button data-action="edit">${icon('branch')}${text(project.branch)}</button>` : ''}`
-  const entries = project.messages.filter(m => !m.threadId || Object.hasOwn(verbs, m.kind))
+  const taskVersions = new Map(project.brief?.tasks.map(task => [task.id, task.version]))
+  const entries = project.messages.filter(m => !m.threadId || Object.hasOwn(verbs, m.kind)).map(m =>
+    m.taskId && m.taskVersion != null && taskVersions.has(m.taskId) && m.taskVersion !== taskVersions.get(m.taskId)
+      ? {...m, stale: true} : m)
   $('#center').classList.toggle('empty', !entries.length)
   composer($('#write'))
   const timeline = $('#timeline')
   feed(timeline, entries)
   renderWorkers()
+  renderBrief()
   syncActivityClock(app)
   connection(connected)
 }
@@ -344,12 +352,15 @@ function feedEntry(m) {
       : providerId && delivery === 'cancelled' ? '已取消'
       : providerId === 'antigravity' && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]
     const sent = prompt && (!desktop || m.delivery)
+    const reportTag = m.stale ? '过期回报 · 仅供参考' : m.reportStatus && !m.taskId ? '旧版回报 · 未关联任务'
+      : m.taskId && m.taskVersion != null ? `任务要求 v${m.taskVersion}` : ''
     const collapsible = !reply && !inbound
     const expanded = collapsible && expandedMessages.has(messageKey(m.id))
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
       <div class="line entry-meta"><strong class="truncate" title="${esc(reply || (desktop && !inbound) ? session : author)}">${esc(author)}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
         ${collapsible ? `<button type="button" class="message-toggle" data-action="toggle-message" data-id="${esc(m.id)}" aria-expanded="${expanded}" hidden>${expanded ? '收起' : '展开'}</button>` : ''}
       </div>
+      ${reportTag ? `<span class="report-tag${m.stale ? ' stale' : ''}">${esc(reportTag)}</span>` : ''}
       <div class="bubble rich-message"></div>
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
@@ -373,7 +384,7 @@ function feedEntry(m) {
 const feedEntries = new WeakMap()
 function needsUpdate(message, before) {
   return message.kind !== before.kind || message.reportStatus !== before.reportStatus || message.source !== before.source || message.sender !== before.sender ||
-    message.senderTitle !== before.senderTitle ||
+    message.senderTitle !== before.senderTitle || message.taskId !== before.taskId || message.taskVersion !== before.taskVersion || message.stale !== before.stale ||
     message.provider !== before.provider || message.createdAt !== before.createdAt ||
     message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
     message.text !== before.text || JSON.stringify(message.attachments) !== JSON.stringify(before.attachments) ||
@@ -449,10 +460,7 @@ function composer(el, id = '') {
           ${coordinator ? '<button class="steer" type="submit" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>' : ''}
           <button class="send${coordinator || sessionId ? ' queue' : ''}" type="submit">${coordinator || sessionId ? '排队' : ''}${icon('arrow')}</button>
         </div>
-      </form>
-      ${main ? `<div class="suggestions">
-        <button data-action="board">${icon('board')}查看看板</button>
-      </div>` : ''}`
+      </form>`
     el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
   }
   const area = el.querySelector('textarea')
@@ -520,13 +528,13 @@ function renderWorkers() {
     const list = threads.filter(t => filter === 'all' || t.status === filter)
     pane.innerHTML = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
       <div class="spacer"></div><span class="mobile">${close}</span></header>
-      ${threads.length ? `<nav class="tabs">${[['all','全部'],['open','待处理'],['done','已完成']].map(([value,label]) =>
+      ${threads.length ? `<nav class="tabs">${[['all','全部'],['open','打开'],['done','已关闭']].map(([value,label]) =>
         `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label}</button>`).join('')}</nav>
         <div class="thread-list">${rows(list) || '<p class="hint">没有符合条件的子会话</p>'}</div>`
       : `<div class="worker-empty">
         <div class="sketch"><i></i><b><em></em></b></div>
         <strong>还没有子会话</strong>
-        <p>向 Coordinator 交代任务后，在这里跟进成员进度</p>
+        <p>子会话创建后会显示在这里</p>
       </div>`}`
     return
   }
@@ -628,12 +636,139 @@ function search() {
   query.oninput()
 }
 function board() {
-  dialog('任务看板', `<div class="board">${[['open','待处理'],['done','已完成']].map(([key,label]) => {
+  dialog('子会话列表', `<div class="board">${[['open','打开'],['done','已关闭']].map(([key,label]) => {
     const list = project.threads.filter(t => t.status === key).reverse()
     return `<section><div class="line">${label}<span class="count">${list.length}</span></div>
-      ${rows(list) || '<p class="hint">暂无任务</p>'}</section>`
+      ${rows(list) || '<p class="hint">暂无子会话</p>'}</section>`
   }).join('')}</div>`)
   modal.className = 'wide'
+}
+function showBrief() {
+  dialog('项目简报', `<nav class="brief-nav" aria-label="简报目录">
+    <button type="button" data-action="brief-section" data-id="brief-task-title">任务清单</button>
+    <button type="button" data-action="brief-section" data-id="brief-inbox-title">成员来信</button>
+  </nav><div class="brief-scroll">
+    <p class="brief-project"></p>
+    <div class="brief-grid">
+      <section aria-labelledby="brief-task-title">
+        <h3 tabindex="-1" id="brief-task-title">任务清单 <span class="count"></span></h3>
+        <div id="brief-tasks"></div>
+        <p class="brief-empty" id="brief-tasks-empty">还没有任务。可以让 Coordinator 分派任务。</p>
+      </section>
+      <section aria-labelledby="brief-inbox-title">
+        <h3 tabindex="-1" id="brief-inbox-title">成员来信 <span class="count"></span></h3>
+        <div id="brief-inbox"></div>
+        <p class="brief-empty" id="brief-inbox-empty">还没有成员主动来信。</p>
+      </section>
+    </div>
+  </div>`)
+  modal.className = 'project-brief'
+  renderBrief()
+}
+function briefText(parent, selector, value) {
+  const item = parent.querySelector(selector)
+  if (item.textContent !== value) item.textContent = value
+}
+function briefItem(task) {
+  const row = document.createElement('details')
+  row.className = 'brief-item'
+  row.innerHTML = `<summary>
+    <span class="brief-identity"><strong></strong><span class="brief-meta"></span></span>
+    <span class="brief-status"></span>${icon('down')}
+    </summary>
+    <div class="brief-details">
+      ${task ? `<dl>
+        <div class="brief-requirement"><dt>当前要求</dt><dd></dd></div>
+        <div class="brief-result"><dt></dt><dd></dd></div>
+        <div class="brief-evidence"><dt></dt><dd></dd></div>
+      </dl>` : '<p class="brief-letter"></p>'}
+      <div class="brief-footer">
+        <time></time>
+        <button type="button" data-action="result">${icon('chats')}打开子会话</button>
+      </div>
+    </div>`
+  return row
+}
+function updateBriefItem(row, entry, task, threads) {
+  briefText(row, '.brief-identity strong', task ? entry.title : entry.owner)
+  briefText(row, '.brief-meta', task
+    ? [entry.owner, `要求 v${entry.version}`, entry.attempt > 0 ? `第 ${entry.attempt} 次派发` : ''].filter(Boolean).join(' · ') : '')
+  const label = row.querySelector('.brief-status')
+  const status = task ? entry.status : entry.delivery
+  label.dataset.status = status
+  briefText(row, '.brief-status', task
+    ? (Object.hasOwn(taskLabels, status) ? taskLabels[status] : '状态未知')
+    : (Object.hasOwn(noticeLabels, status) ? noticeLabels[status] : '投递状态未知'))
+  if (task) {
+    const outdated = (entry.summary || entry.evidence) && (entry.status === 'stale' || (entry.runVersion && entry.runVersion !== entry.version))
+    const run = entry.runVersion > 0 ? ` · 派发时要求 v${entry.runVersion}` : ''
+    briefText(row, '.brief-requirement dd', entry.requirement || '未记录要求。')
+    briefText(row, '.brief-result dt', (outdated ? '过期结果 · 仅供参考' : '结果摘要') + run)
+    briefText(row, '.brief-result dd', entry.summary || '暂无结果。')
+    briefText(row, '.brief-evidence dt', outdated ? '过期结果的证据' : '验收证据')
+    briefText(row, '.brief-evidence dd', entry.evidence || '')
+    row.querySelector('.brief-evidence').hidden = !entry.evidence
+  } else {
+    briefText(row, '.brief-letter', entry.text)
+  }
+  const timestamp = task ? entry.updatedAt : entry.createdAt
+  const time = row.querySelector('time')
+  if (time.dataset.timestamp !== String(timestamp)) {
+    time.dataset.timestamp = String(timestamp)
+    time.hidden = !Number.isFinite(timestamp)
+    if (!time.hidden) {
+      const date = new Date(timestamp)
+      time.dateTime = date.toISOString()
+      time.textContent = (task ? '更新于 ' : '收到于 ') + dateTime.format(date)
+    }
+  }
+  const link = row.querySelector('.brief-footer button')
+  link.hidden = !threads.has(entry.threadId)
+  link.dataset.id = projectId
+  link.dataset.child = entry.threadId
+  link.dataset.entry = task ? entry.messageId || '' : ''
+}
+function syncBriefItems(id, entries, task, threads) {
+  const list = $(id)
+  const remaining = new Map([...list.children].map(row => [row.dataset.id, row]))
+  let cursor = list.firstElementChild
+  for (const entry of entries) {
+    const row = remaining.get(entry.id) || briefItem(task)
+    row.dataset.id = entry.id
+    updateBriefItem(row, entry, task, threads)
+    if (row !== cursor) {
+      if (row.parentNode === list && list.moveBefore) list.moveBefore(row, cursor)
+      else list.insertBefore(row, cursor)
+    }
+    cursor = row.nextElementSibling
+    remaining.delete(entry.id)
+  }
+  for (const row of remaining.values()) row.remove()
+  $(id + '-empty').hidden = entries.length > 0
+}
+function renderBrief() {
+  const tasks = project.brief?.tasks || []
+  const attention = tasks.filter(task => taskAttention.has(task.status)).length
+  const trigger = $('#brief-button')
+  briefText(trigger, '.brief-attention', String(attention))
+  trigger.querySelector('.brief-attention').hidden = !attention
+  trigger.setAttribute('aria-label', attention ? `项目简报，${attention} 项任务需关注` : '项目简报')
+  if (!modal.open || !modal.classList.contains('project-brief')) return
+
+  const focused = modal.contains(document.activeElement) ? document.activeElement : null
+  const inbox = project.brief?.inbox || []
+  const threads = new Set(project.threads.map(thread => thread.id))
+  briefText(modal, '.brief-project', project.name)
+  briefText(modal, '#brief-task-title .count', String(tasks.length))
+  briefText(modal, '#brief-inbox-title .count', String(inbox.length))
+  syncBriefItems('#brief-tasks', tasks, true, threads)
+  syncBriefItems('#brief-inbox', inbox, false, threads)
+  if (focused && (focused !== document.activeElement || focused.hidden)) {
+    const fallback = focused.closest('details')?.querySelector('summary')
+    const restore = focused.isConnected && (focused.hidden ? fallback : focused)
+    const nextFocus = restore || modal.querySelector('header button')
+    nextFocus.focus({preventScroll: true})
+  }
 }
 function mention() {
   const threads = project.threads.filter(t => t.status === 'open' && !isCli(t))
@@ -828,6 +963,13 @@ async function handle(action, el) {
       break
     }
     case 'board': board(); break
+    case 'brief': if (project) showBrief(); break
+    case 'brief-section': {
+      const section = document.getElementById(id)
+      section.scrollIntoView({block:'start'})
+      section.focus({preventScroll:true})
+      break
+    }
     case 'search': search(); break
     case 'history':
       dialog('项目动态', `<div class="results">${project.messages.filter(m => m.kind !== 'activity').toReversed().slice(0,100).map(m => `

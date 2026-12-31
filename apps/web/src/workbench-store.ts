@@ -1,4 +1,5 @@
 import {cliTasks,settings} from './cli-tasks.ts'
+import {installBrief,projectBrief,type Retry} from './project-brief.ts'
 import {execFileSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
 import {closeSync, lstatSync, mkdirSync, openSync, readFileSync, statSync} from 'node:fs'
@@ -29,6 +30,7 @@ type Thread = {id: string; title: string; status: ThreadStatus; createdAt: numbe
   provider?:ChildProvider|'claude-cli'; sessionId?:string; sessionName?:string; sessionStatus?:string}
 export type Message = {
   id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
+  taskId?:string; taskVersion?:number; stale?:boolean
   source?:'desktop'; reportStatus?:string; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
 }
 type Project = {id: string; name: string; path: string; environment: string}
@@ -40,7 +42,7 @@ type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;
   | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
   | {type:'bindThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
-  | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; pictures?:string[]}
+  | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; pictures?:string[];retry?:Retry}
   | {type: 'editProject'; projectId: string; project: ProjectDetails}
   | {type: 'createThread'; projectId: string; title: string; text: string}
   | {type: 'split'; projectId: string; titles: string[]}
@@ -347,6 +349,7 @@ export function openWorkbench(home: string) {
       if (!db.prepare("SELECT 1 FROM pragma_table_info('deliveries') WHERE name='dispatched_at'").get()) {
         db.exec('ALTER TABLE deliveries ADD COLUMN dispatched_at INTEGER')
       }
+      installBrief(db)
       const initialized = db.prepare('INSERT OR IGNORE INTO state (id, version) VALUES (1, 0)').run()
       if (initialized.changes) {
         db.prepare('INSERT INTO projects VALUES (?, ?, ?, ?)').run(randomUUID(), 'Threads', repoPath, localEnvironment)
@@ -357,6 +360,7 @@ export function openWorkbench(home: string) {
     throw error
   }
 
+  const brief = projectBrief(db,transaction)
   const findProject = db.prepare('SELECT path FROM projects WHERE id = ?')
   const findCoordinator = db.prepare('SELECT session_id AS id, name FROM coordinators WHERE project_id=?')
   const bindings = db.prepare(`
@@ -383,7 +387,10 @@ export function openWorkbench(home: string) {
     SELECT d.message_id AS messageId, m.project_id AS projectId, m.thread_id AS threadId, d.session_id AS sessionId,
       d.provider, coalesce(d.dispatched_at,a.submitted_at,m.created_at) AS createdAt, d.delivery, d.queue_id AS queueId, d.turn_id AS turnId
     FROM deliveries d JOIN messages m ON m.id=d.message_id LEFT JOIN child_reports a ON a.message_id=d.message_id`
-  const pending = db.prepare(deliveryQuery + " WHERE d.delivery IN ('scheduled','waiting','sending','sent','held','queued','running') ORDER BY d.rowid")
+  // Preserve FIFO within each queue. An unsubmitted report always yields to user input.
+  const pending = db.prepare(deliveryQuery + `
+    WHERE d.delivery IN ('scheduled','waiting','sending','sent','held','queued','running')
+    ORDER BY d.delivery='waiting', d.rowid`)
   // Consider only the latest send. A newer completed turn must never expose
   // an earlier unconfirmed delivery to an unrelated Stop event.
   const latestChildDelivery = db.prepare(deliveryQuery + `
@@ -392,7 +399,9 @@ export function openWorkbench(home: string) {
       AND d.rowid=(SELECT max(rowid) FROM deliveries WHERE session_id=? AND provider='antigravity' AND delivery NOT IN ('scheduled','withdrawn'))
       AND d.delivery IN ('sending','running','unknown')`)
   const boundChildren = `FROM child_bindings b JOIN threads t ON t.id=b.thread_id
-    JOIN coordinators c ON c.project_id=t.project_id WHERE c.session_id=?`
+    JOIN coordinators c ON c.project_id=t.project_id WHERE c.session_id=?
+    AND (b.provider<>'claude-cli' OR EXISTS (SELECT 1 FROM cli_members x
+      WHERE x.thread_id=t.id AND x.coordinator_id=c.session_id))`
   const listChildren = db.prepare(`SELECT t.id AS threadId,t.title,t.status ${boundChildren} ORDER BY t.rowid`)
   const findTarget = db.prepare(`SELECT t.project_id AS projectId,b.session_id AS sessionId,b.provider ${boundChildren} AND t.id=?`)
   const reportTarget = db.prepare(`SELECT t.id AS threadId,t.project_id AS projectId,c.session_id AS id,c.name
@@ -499,8 +508,8 @@ export function openWorkbench(home: string) {
       if (reporter && reportTarget.get(reporter.sessionId,reporter.provider ?? 'antigravity')?.threadId !== reporter.threadId) {
         throw new WorkbenchError(409,'子会话的绑定已改变。')
       }
-      const existing = pending.all().filter(row => row.sessionId === sessionId)
-      if (reporter ? existing.some(row=>row.delivery==='waiting') : existing.length && !checked.steerTurn && action.mode !== 'queue') {
+      const existing = reporter ? [] : pending.all().filter(row => row.sessionId === sessionId && row.delivery !== 'waiting')
+      if (existing.length && !checked.steerTurn && action.mode !== 'queue') {
         throw new WorkbenchError(409,'已有消息在等待 Coordinator 处理。')
       }
       const delivery = reporter ? 'waiting' : checked.steerTurn ? 'steering' : existing.length ? 'scheduled' : 'sending'
@@ -559,7 +568,10 @@ export function openWorkbench(home: string) {
       const id = record(projectId,threadId,'message',action.text)
       db.prepare("INSERT INTO deliveries(message_id,session_id,session_name,delivery,provider) VALUES (?,?,?,'sending',?)")
         .run(id,sessionId,checked.session.name,provider)
-      if (checked.coordinatorId) db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(id,checked.coordinatorId)
+      if (checked.coordinatorId) {
+        db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(id,checked.coordinatorId)
+        brief.attach(projectId,checked.coordinatorId,threadId,id,action.text,action.retry)
+      }
       return {id,changed:true}
     }
     if (action.type === 'editProject') {
@@ -602,15 +614,20 @@ export function openWorkbench(home: string) {
     return {id: record(projectId, action.threadId, 'message', action.text), changed: true}
   }
 
-  function receipt({requestId,action}:ReturnType<typeof readRequest>) {
+  function receipt({requestId,action}:ReturnType<typeof readRequest>,coordinatorId?:string) {
     const fingerprint = createHash('sha256').update(JSON.stringify(action)).digest('hex')
     const found = findReceipt.get(requestId)
     if (found && found.fingerprint !== fingerprint) throw new WorkbenchError(409, '该请求编号已用于其他操作。')
+    if (found && action.type==='sendThread') {
+      const owner=db.prepare('SELECT coordinator_id FROM coordinator_requests WHERE message_id=?').get(found.id)
+      if (owner?.coordinator_id!==coordinatorId) throw new WorkbenchError(409,'原请求发送者已变更。')
+    }
     return {fingerprint,id:found?.id as string|undefined}
   }
 
   return {
-    cli:cliTasks(db,transaction,createThread,record),
+    brief,
+    cli:cliTasks(db,transaction,createThread,record,brief),
     location,
     receipt,
     bindings: () => bindings.all() as Binding[],
@@ -744,18 +761,27 @@ export function openWorkbench(home: string) {
     reportResult: (sessionId:string,messageId:string,provider:unknown='antigravity') => reportStatus.get(sessionId,messageId,childProvider(provider)),
     waitingReport: (messageId:string) => waitingReport.get(messageId) as {text:string;threadId:string;provider:ChildProvider}|undefined,
     result(coordinatorId:string,messageId:string) {
-      return db.prepare(`SELECT d.delivery,d.error,r.text AS reply FROM coordinator_requests cr
+      const row=db.prepare(`SELECT d.delivery,d.error,r.text AS reply,
+        (a.attempt<>t.attempt OR a.version<>t.version OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
+        FROM coordinator_requests cr
         JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
         JOIN coordinators c ON c.project_id=m.project_id AND c.session_id=cr.coordinator_id
+        LEFT JOIN task_attempts a ON a.message_id=cr.message_id LEFT JOIN project_tasks t ON t.id=a.task_id
+        LEFT JOIN child_bindings b ON b.thread_id=m.thread_id
         LEFT JOIN messages r ON d.reply_id=r.id WHERE cr.coordinator_id=? AND cr.message_id=?`)
         .get(coordinatorId,messageId)
+      if (!row) return
+      const {stale,...delivery}=row
+      return stale ? {...delivery,stale:true} : delivery
     },
     update(d:Delivery, change:DeliveryUpdate) {
       return transaction(() => {
         const current = db.prepare('SELECT delivery FROM deliveries WHERE message_id=?').get(d.messageId)
         if (current?.delivery !== d.delivery || change.delivery === d.delivery) return false
         if (d.delivery === 'waiting' && change.delivery === 'sending') {
-          if (!waitingReport.get(d.messageId)) return false
+          // User input may have arrived while Desktop was reporting its idle state.
+          const head = pending.all().find(row => row.sessionId === d.sessionId)
+          if (head?.messageId !== d.messageId || !waitingReport.get(d.messageId)) return false
           db.prepare('UPDATE child_reports SET submitted_at=? WHERE message_id=?').run(Date.now(),d.messageId)
         }
         if (d.threadId) {
@@ -775,13 +801,14 @@ export function openWorkbench(home: string) {
     action(request:ReturnType<typeof readRequest>, checked?:Check) {
       const {requestId,action} = request
       return withPictures(home,write => transaction(() => {
-        const {fingerprint,id} = receipt(request)
+        const {fingerprint,id} = receipt(request,checked?.coordinatorId)
         if (id) return {id, changed:false}
         const result = applyAction(action,checked)
         if ('pictures' in action && action.pictures) {
           for (const name of write(action.pictures)) db.prepare('INSERT INTO pasted_images VALUES (?,?)').run(result.id,name)
         }
         if (result.changed && ['bindThread','bindCoordinator','editProject','setStatus'].includes(action.type)) {
+          if (action.type==='bindThread') brief.bindingChanged(action.threadId)
           cancelDetached.run()
           cancelScheduled.run()
           db.prepare(`DELETE FROM child_activity WHERE message_id NOT IN (SELECT a.message_id ${boundActivity})`).run()
@@ -795,7 +822,11 @@ export function openWorkbench(home: string) {
       const {version, projects} = transaction(() => {
         const {version} = db.prepare('SELECT version FROM state').get() as {version: number}
         const projects = (db.prepare('SELECT id, name, path, environment FROM projects ORDER BY rowid').all() as Project[])
-          .map(project => ({...project, coordinator:(findCoordinator.get(project.id) as Coordinator|undefined) ?? null, threads: [] as Thread[], messages: [] as Message[]}))
+          .map(project => {
+            const coordinator=(findCoordinator.get(project.id) as Coordinator|undefined) ?? null
+            return {...project,coordinator,brief:coordinator?brief.snapshot(project.id,coordinator.id):undefined,
+              threads: [] as Thread[],messages: [] as Message[]}
+          })
         const byId = new Map(projects.map(project => [project.id, project]))
         const threads = db.prepare(`
           SELECT t.id, t.project_id AS projectId, t.title, t.status, t.created_at AS createdAt,
@@ -809,16 +840,20 @@ export function openWorkbench(home: string) {
             CASE WHEN d.message_id IS NOT NULL THEN 'prompt' WHEN r.reply_id IS NOT NULL THEN 'reply' ELSE m.kind END AS kind,
             coalesce(d.provider,r.provider) AS provider,nullif(coalesce(d.source,r.source),'steer') AS source,
             CASE WHEN cr.message_id IS NOT NULL THEN 'coordinator' ELSE a.provider END AS sender,
-            t.title AS senderTitle,
+            t.title AS senderTitle,x.task_id AS taskId,x.version AS taskVersion,
+            CASE WHEN x.task_id IS NOT NULL THEN x.version<>p.version OR x.attempt<>p.attempt
+              OR b.session_id IS NOT r.session_id OR b.provider IS NOT r.provider END AS stale,
             CASE WHEN d.source IS NOT 'desktop' THEN d.delivery END AS delivery, d.error, coalesce(d.session_name,r.session_name) AS sessionName
           FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id LEFT JOIN deliveries r ON r.reply_id=m.id
             LEFT JOIN coordinator_requests cr ON cr.message_id=m.id LEFT JOIN child_reports a ON a.message_id=m.id
             LEFT JOIN threads t ON t.id=a.thread_id
+            LEFT JOIN task_attempts x ON x.message_id=r.message_id LEFT JOIN project_tasks p ON p.id=x.task_id
+            LEFT JOIN child_bindings b ON b.thread_id=p.thread_id
           WHERE coalesce(d.source,r.source) IS NOT 'desktop' OR EXISTS (
             SELECT 1 FROM child_bindings b WHERE b.thread_id=m.thread_id AND b.provider='claude'
               AND b.session_id=coalesce(d.session_id,r.session_id))
           ORDER BY m.rowid
-        `).all() as (Omit<Message,'images'|'activity'|'pictures'> & {projectId: string})[]
+        `).all() as (Omit<Message,'images'|'activity'|'pictures'|'stale'> & {projectId:string;stale:number|null})[]
         for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
           byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery}:{})} : thread)
         }
@@ -827,19 +862,23 @@ export function openWorkbench(home: string) {
           const id = row.message_id as string
           pictures.set(id,[...pictures.get(id) ?? [],String(row.name)])
         }
-        for (const {projectId, ...message} of messages) {
-          byId.get(projectId)?.messages.push({...message,pictures:pictures.get(message.id)})
+        for (const {projectId,taskId,taskVersion,stale,...message} of messages) {
+          byId.get(projectId)?.messages.push({...message,pictures:pictures.get(message.id),
+            ...(taskId?{taskId,taskVersion,stale:!!stale}:{})})
         }
         // Mirror one durable answer to the originating coordinator. This never
         // queues a model turn, and a different coordinator cannot inherit it.
         for (const row of db.prepare(`SELECT m.id,m.project_id,coalesce(r.text,d.error) AS text,
-            coalesce(r.created_at,a.completed_at,m.created_at) AS created_at,t.title,d.delivery FROM coordinator_requests cr
+            coalesce(r.created_at,a.completed_at,m.created_at) AS created_at,t.title,d.delivery,
+            x.task_id,x.version,(x.version<>p.version OR x.attempt<>p.attempt) AS stale FROM coordinator_requests cr
             JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
+            LEFT JOIN task_attempts x ON x.message_id=m.id LEFT JOIN project_tasks p ON p.id=x.task_id
             LEFT JOIN messages r ON r.id=d.reply_id LEFT JOIN child_activity a ON a.message_id=m.id
             JOIN threads t ON t.id=m.thread_id JOIN coordinators c ON c.project_id=t.project_id
             WHERE d.provider='claude-cli' AND c.session_id=cr.coordinator_id AND (r.id IS NOT NULL OR d.error IS NOT NULL)`).all()) {
           byId.get(String(row.project_id))?.messages.push({id:'report-'+row.id,threadId:null,kind:'report',
-            text:String(row.text),createdAt:Number(row.created_at),sessionName:String(row.title),reportStatus:String(row.delivery)})
+            text:String(row.text),createdAt:Number(row.created_at),sessionName:String(row.title),reportStatus:String(row.delivery),
+            ...(row.task_id?{taskId:String(row.task_id),taskVersion:Number(row.version),stale:!!row.stale}:{})})
         }
         const desktop = db.prepare(`
           SELECT i.project_id AS projectId, i.id, i.kind, i.text, i.created_at AS createdAt, i.images,

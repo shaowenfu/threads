@@ -1,4 +1,5 @@
 import {createCliRunner} from './cli-tasks.ts'
+import {retrySpec,type Retry} from './project-brief.ts'
 import {runClaude} from '../../../packages/adapters/src/claude-cli.ts'
 import {constants} from 'node:fs'
 import {open} from 'node:fs/promises'
@@ -171,6 +172,17 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
+    if (method === 'threads/brief') return store.brief.read(params)
+    if (method === 'threads/task') return store.brief.details(params)
+    if (method === 'team/revise' || method === 'team/review') {
+      const receipt=store.brief.decide(method==='team/revise'?'revise':'review',params)
+      changed()
+      return receipt
+    }
+    if (method==='team/follow') {
+      const target=store.target(coordinatorId,String(params.threadId ?? ''))
+      if (target && target.provider!=='claude-cli') method='threads/sendToThread'
+    }
     if (method.startsWith('team/')) return cli.request(method.slice(5),params)
     if (method === 'threads/list') return {threads:store.children(coordinatorId)}
     if (method === 'threads/result') return store.result(coordinatorId,String(params.messageId)) ?? null
@@ -184,7 +196,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       return {status:status ?? 'unknown'}
     }
     if (method !== 'threads/sendToThread') throw new WorkbenchError(400,'未知操作。')
-    const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId)
+    const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId,retrySpec(params))
     if (result.changed) changed()
     return {messageId:result.id}
   },changed,()=>{ store.cli.recover(); changed() })
@@ -248,9 +260,16 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (subscribers.size) claude.refreshStatus()
     drainChildren()
     if (checking) return
-    const all = store.pending().filter(d => !inFlight.has(d.messageId))
-    const pending = all.filter(d=>!d.threadId)
-    const overdue = all.filter(d=>d.threadId && d.provider!=='claude-cli' && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
+    const all = store.pending()
+    // Only probe Desktop for the first report of an otherwise empty session.
+    // The store orders user input first and checks the head again at submission.
+    const seen = new Set<string>()
+    const pending = all.filter(d => {
+      if (d.threadId || (d.delivery === 'waiting' && seen.has(d.sessionId))) return false
+      seen.add(d.sessionId)
+      return !inFlight.has(d.messageId)
+    })
+    const overdue = all.filter(d=>d.threadId && !inFlight.has(d.messageId) && d.provider!=='claude-cli' && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
     const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
     if (!pending.length && !bindings.length && !overdue.length) return
     checking = true
@@ -279,7 +298,6 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
             continue
           }
           if (d.delivery === 'waiting') {
-            if (pending.find(other=>other.sessionId === d.sessionId) !== d) continue
             if (!await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId) || closed) continue
             const report = store.waitingReport(d.messageId)
             // Claim before sending. A withdrawal, rebind or competing process
@@ -314,10 +332,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   const monitor = setInterval(reconcile, 3000)
   monitor.unref()
 
-  async function act(value:unknown, coordinatorId?:string) {
+  async function act(value:unknown, coordinatorId?:string,retry?:Retry) {
     const request = readRequest(value)
     const {action} = request
-    const prior = store.receipt(request)
+    if (retry && coordinatorId && action.type==='sendThread') action.retry=retry
+    const prior = store.receipt(request,coordinatorId)
     if (prior.id) return {id:prior.id,changed:false}
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       if (!action.sessionId) return store.action(request)
