@@ -203,6 +203,20 @@ function updateActivityEntry(entry, activity, before) {
   })
   while (list.children.length > steps.length) list.lastElementChild.remove()
 }
+const expandedMessages = new Set()
+const messageKey = id => JSON.stringify([projectId, id])
+function updateMessageToggles(toggles) {
+  // Measure the whole batch before changing any button's visibility.
+  const hidden = Array.from(toggles, toggle => {
+    const plain = toggle.closest('.note').querySelector('.message-plain')
+    const lineHeight = Number.parseFloat(getComputedStyle(plain).lineHeight)
+    return plain.scrollHeight <= Math.round(3 * lineHeight)
+  })
+  toggles.forEach((toggle, i) => { toggle.hidden = hidden[i] })
+}
+const messageSizes = new ResizeObserver(entries => {
+  for (const {target} of entries) updateMessageToggles(target.querySelectorAll('.message-toggle'))
+})
 function feedEntry(m) {
   const template = document.createElement('template')
   if (m.kind === 'activity') {
@@ -225,8 +239,12 @@ function feedEntry(m) {
       : prompt && desktop ? '我 · Desktop' : '我'
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
     const sent = prompt && (!desktop || m.delivery)
+    const collapsible = !reply && m.sender !== 'coordinator'
+    const expanded = collapsible && expandedMessages.has(messageKey(m.id))
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
-      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || desktop ? session : author)}">${author}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}</div>
+      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || desktop ? session : author)}">${author}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
+        ${collapsible ? `<button type="button" class="message-toggle" data-action="toggle-message" data-id="${esc(m.id)}" aria-expanded="${expanded}" hidden>${expanded ? '收起' : '展开'}</button>` : ''}
+      </div>
       <div class="bubble rich-message"></div>
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
@@ -236,7 +254,9 @@ function feedEntry(m) {
       </div>` : ''}
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
-    template.content.querySelector('.rich-message').append(renderMessage(m))
+    const bubble = template.content.querySelector('.rich-message')
+    bubble.append(renderMessage(m))
+    if (collapsible) bubble.querySelector('.message-plain').toggleAttribute('data-collapsed', !expanded)
   } else {
     const t = project.threads.find(t => t.id === m.threadId)
     template.innerHTML = `<article class="event" data-entry="${esc(m.id)}">
@@ -255,6 +275,7 @@ function needsUpdate(message, before) {
     JSON.stringify(message.media) !== JSON.stringify(before.media)
 }
 function feed(el, entries) {
+  if (!feedEntries.has(el)) messageSizes.observe(el)
   const sameProject = el.dataset.project === projectId
   const atEnd = !sameProject || el.scrollHeight - el.scrollTop - el.clientHeight < 60
   const previous = sameProject ? feedEntries.get(el) || new Map() : new Map()
@@ -273,6 +294,7 @@ function feed(el, entries) {
   }
   let cursor = el.firstElementChild
   let nextAnchor
+  const toggles = []
   for (const [id, message] of next) {
     const before = previous.get(id)
     let item = before?.node
@@ -285,10 +307,12 @@ function feed(el, entries) {
       item = replacement
     }
     if (item !== cursor) el.insertBefore(item, cursor)
+    if (item !== before?.node) toggles.push(...item.querySelectorAll('.message-toggle'))
     cursor = item.nextElementSibling
     next.set(id, {message, node: item})
     if (anchor?.dataset.entry === id) nextAnchor = item
   }
+  updateMessageToggles(toggles)
   el.dataset.project = projectId
   feedEntries.set(el, next)
   if (atEnd) el.scrollTop = el.scrollHeight
@@ -370,6 +394,8 @@ function renderWorkers() {
   const threads = [...project.threads].reverse()
   const close = button('dismiss','x','关闭子会话面板')
   if (!active) {
+    const log = pane.querySelector('.timeline')
+    if (log) messageSizes.unobserve(log)
     pane.dataset.view = ''
     const list = threads.filter(t => filter === 'all' || t.status === filter)
     pane.innerHTML = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
@@ -388,6 +414,8 @@ function renderWorkers() {
   const key = projectId + ':' + active.id + ':' + active.status
   const done = active.status === 'done'
   if (pane.dataset.view !== key) {
+    const log = pane.querySelector('.timeline')
+    if (log) messageSizes.unobserve(log)
     pane.dataset.view = key
     pane.innerHTML = `<header class="topbar">
       ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
@@ -734,6 +762,16 @@ async function handle(action, el) {
       await navigator.clipboard.writeText(project.messages.find(m => m.id === id).text)
       notify('已复制')
       break
+    case 'toggle-message': {
+      const key = messageKey(id)
+      const expanded = !expandedMessages.has(key)
+      if (expanded) expandedMessages.add(key)
+      else expandedMessages.delete(key)
+      el.closest('.note').querySelector('.message-plain').toggleAttribute('data-collapsed', !expanded)
+      el.setAttribute('aria-expanded', expanded)
+      el.textContent = expanded ? '收起' : '展开'
+      break
+    }
     case 'copy-code':
       await navigator.clipboard.writeText(el.closest('.code-block').querySelector('code').textContent)
       notify('已复制代码')

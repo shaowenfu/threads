@@ -151,6 +151,8 @@ h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 @keyframes grow { from { opacity: 0; transform: translateY(6px) } }
 .entry-meta { gap: 6px; margin-bottom: 2px; justify-content: flex-end; color: var(--low) }
 .entry-meta strong, .entry-meta time { font-size: 11px }
+.message-toggle { flex: none; color: var(--accent); font-size: 11px; padding: 2px 4px; border-radius: 4px }
+.message-toggle[hidden] { display: none }
 .note .icon { order: -1; width: 21px; height: 21px; opacity: .72 }
 .note .icon svg { width: 13px }
 .bubble { margin-left: auto; width: fit-content; max-width: 91%; padding: 7px 12px; border-radius: 12px 4px 12px 12px; background: var(--soft) }
@@ -177,6 +179,7 @@ h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 .rich-message a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px }
 .rich-message hr { border: 0; border-top: 1px solid var(--line); margin: .7em 0 }
 .message-plain { white-space: pre-wrap }
+.message-plain[data-collapsed] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden }
 .rich-message code { font: .9em/1.55 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace }
 .rich-message :not(pre) > code { padding: .08em .3em; border-radius: 4px; background: var(--hover) }
 .code-block, .writing-block {
