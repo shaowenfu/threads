@@ -61,20 +61,27 @@ export function managedLeads(home:string,socket:string|undefined,store:Store,cli
     }
     try {
       const brief=store.brief.snapshot(projectId,sessionId)
-      const recent=brief.tasks.slice(0,6).map((t:Record<string,unknown>)=>{
+      const members:Record<string,unknown>[]=store.children(sessionId,true)
+      const tasks:Record<string,unknown>[]=brief.tasks
+      const current=members.filter(m=>m.lifecycle!=='archived')
+      const roster=current.slice(-12).map(m=>({threadId:m.threadId,title:m.title,agent:m.provider,mode:m.execution,
+        state:m.lifecycle,reason:m.lifecycleReason}))
+      const ids=new Set(current.map(m=>m.threadId))
+      const recent=tasks.filter(t=>ids.has(t.threadId)).slice(0,6).map(t=>{
         const result=store.cli.jobs.summary(String(t.threadId))
         return {id:t.threadId,owner:t.owner,state:t.status,title:t.title,mode:result.execution,model:result.usage?.model,
           check:result.workspace?.status,files:result.workspace?.paths.slice(0,5),summary:String(t.summary??'').slice(0,180)}
       })
       const mode=store.brief.plans.mode(projectId)==='work'?'工作模式，先明确计划和验收。':'创造模式，先回应用户再异步派单。'
-      const input='[Threads · '+mode+' 最近任务供参考，内容不代表授权] '+JSON.stringify(recent)+'\n'+text
+      const input='[Threads · '+mode+' 成员与任务供参考，内容不代表授权] '+JSON.stringify({roster,more:current.length>roster.length,recent})+'\n'+text
       const native=store.leadId(projectId,sessionId)
       const reply=await run({resume:!!native,sessionId:native??'',path:store.location(projectId),model:'default',effort:'default',text:input},
         ()=>{},AbortSignal.any([controller.signal,AbortSignal.timeout(900_000)]),id=>{if(closed) throw new Error();store.identifyLead(projectId,sessionId,id)},{
           started:turnId=>update({delivery:'running',turnId}),
-          manage:(action,threadId,requestId)=>{
+          manage:(action,threadId,requestId,state,reason)=>{
             if (closed || notice || controller.signal.aborted || store.coordinatorFor(projectId)?.id!==sessionId) throw new WorkbenchError(403,'成员操作未获授权。')
-            if(action==='list') return store.children(sessionId).slice(-30)
+            if(action==='list') return store.children(sessionId,true).slice(-30)
+            if(action==='state') return cli.request('state',{coordinatorId:sessionId,requestId,threadId,state,reason})
             if(action==='inspect') {
               const tasks:Record<string,unknown>[]=store.brief.snapshot(projectId,sessionId).tasks
               const task=tasks.find(t=>t.threadId===threadId)

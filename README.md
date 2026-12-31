@@ -15,7 +15,11 @@ npm start
 
 Open [localhost:4317](http://localhost:4317) or [127.0.0.1:4317](http://127.0.0.1:4317). One process serves the page, local API and live updates. It listens only on IPv4 loopback. Keep it running while you work, or run the same command under your user service manager. Set `PORT` to change the port.
 
-Choose **新建项目** in the left pane. Enter an absolute path for an existing project or leave it blank to start with a private empty directory. Select **创建 Codex Coordinator** in the center pane, then send a goal and acceptance criteria. Setup checks the running Desktop App Server and saves the project binding. The first message starts the native Codex conversation. Assigned members appear on the right. **Ctrl+K** searches local records. Environment labels group projects.
+Choose **新建项目** in the left pane. Start empty, browse local directories (or enter an absolute path), or import from GitHub. Empty projects get a private directory when you create the Coordinator. Select **创建 Codex Coordinator** in the center pane, then send a goal and acceptance criteria. Setup checks the running Desktop App Server and saves the project binding. The first message starts the native Codex conversation. Assigned members appear on the right. **Ctrl+K** searches local records. Environment labels group projects.
+
+Paste a GitHub HTTPS URL or enter `owner/repo`. If GitHub CLI is signed in, you can also filter up to 100 listed repositories. Cloning uses local Git with noninteractive HTTPS access. Choose a parent directory for a new checkout, or leave it blank for private workbench storage. Existing destinations are refused.
+
+Choose **… → 删除项目** next to a project and enter its exact name. Active or queued work prevents deletion. Deletion removes conversations, tasks, plans and shared context from the workbench database. Source files, work copies, attachments on disk, native conversations and GitHub repositories remain intact.
 
 Drag a column divider to resize the workbench. Double-click it or press Home while focused to reset it. Widths adapt to the window and the browser remembers your choices. Narrow screens use slide-out panels.
 
@@ -93,6 +97,10 @@ node apps/client/src/team.ts cancel MESSAGE_ID
 `evidence` returns the dispatch's reported token usage, changed paths, verification result and local patch location when available. `cancel` requests an interruption for an active dispatch. Check `result` for the outcome before retrying. In the right pane, open **文件变更** to see the check and download the patch. Inspect it and run `git apply --check /path/to/threads.patch` in the intended checkout. Applying or merging the patch is a manual step.
 
 ### Project briefing and task review
+
+The right pane groups current members by working, needs attention and idle. Archives have their own tab. Finishing a task normally leaves the member idle, with a separate task review status. Prefer `follow` for related work. The Coordinator can run `node apps/client/src/team.ts list` for member IDs, states and reasons, or `printf '%s' 'Confirm import scope' | node apps/client/src/team.ts state THREAD_ID waiting_user`. Other states are `waiting_peer`, `blocked` and `idle` (no reason required). A new assignment clears manual state. Archiving is explicit and requires resolving running, waiting or uncertain deliveries first.
+
+The local database scopes messages and bindings by project. Plans, tasks and shared context also belong to the Coordinator. Workbench-created leads receive up to 12 current member entries and 6 recent task summaries per turn. Bound Desktop leads can query `brief` and `list` on demand. Members keep separate native conversations. Full transcripts are never automatically shared with peers. Continuing a development member reuses its working copy, which does not automatically include later changes to the source directory.
 
 Open **项目简报** in the center header to see tasks and incoming reports for the current Coordinator. Its badge counts tasks needing attention. Each new dispatch by the Coordinator to Codex, Claude Code CLI, Antigravity CLI or a connected desktop member starts a task. Each task tracks the owner, requirement version, attempt and original delivery. Existing history stays in place.
 

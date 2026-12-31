@@ -160,6 +160,20 @@ button.mode svg:last-child { width: 12px }
 .tabs { display: flex; gap: 5px; margin: 16px 16px 6px; padding: 3px; background: var(--soft); border-radius: 10px }
 .tabs button { font-size: 13px; color: var(--low); flex: 1; min-height: 30px }
 .tabs [aria-pressed=true] { background: var(--paper); color: var(--ink); box-shadow: 0 1px 4px #19203813 }
+.member-group h3 { display: flex; align-items: center; gap: 7px; margin: 12px 12px 3px; font-size: 12px; color: var(--low); font-weight: 600 }
+.member-group h3 span { font-weight: 400; font-variant-numeric: tabular-nums }
+.member-group .thread-row { padding: 9px 12px }
+.member-group .thread-row-meta, .member-group .preview { margin: 3px 0 0 16px }
+.member-group .preview { -webkit-line-clamp: 1; font-size: 12px }
+#workers .thread-session-status::before { display: none }
+.member-state { display: inline-flex; align-items: center; gap: 8px; flex: none }
+.member-reason { margin: 5px 0 0; color: var(--low); font-size: 12px; overflow-wrap: anywhere }
+.member-alert { color: var(--brief-alert); font-size: 12px; font-weight: 600 }
+.member-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted) }
+.member-dot[data-state=working] { background: var(--green) }
+.member-dot[data-state=waiting_user], .member-dot[data-state=waiting_peer] { background: #da901c }
+.member-dot[data-state=blocked] { background: #e05757 }
+.member-dot[data-state=archived] { background: transparent; border: 1px solid var(--muted) }
 .thread-list { padding: 0 9px; overflow-y: auto }
 .thread-row { width: 100%; display: block; text-align: left; padding: 15px 12px; position: relative }
 .thread-row + .thread-row:before { content:''; height: 1px; position: absolute; top: 0; left: 13px; right: 13px; background: var(--line) }
@@ -350,12 +364,6 @@ dialog .error { color: #df5955 }
 .thread-session-group { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 9px }
 .thread-session-group h3 { font-size: 13px; font-weight: 600; margin: 0 }
 .manual-thread-binding { margin-top: 12px }
-.wide { width: min(680px,95vw) }
-.board { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px }
-.board section { background: var(--soft); border-radius: 12px; padding: 12px; max-height: 56vh; overflow: auto }
-.board .thread-row { margin-top: 10px; background: var(--paper) }
-.board .thread-row:before { display: none }
-.board .count { background: var(--paper) }
 .project-brief[open] { display: flex; flex-direction: column; width: min(760px, 94vw); height: min(650px, 86dvh); padding: 0; overflow: hidden }
 .project-brief > header { flex: none; min-height: 60px; padding: 12px 23px; margin: 0; border-bottom: 1px solid var(--line) }
 .project-brief h2 { font-size: 18px }
@@ -474,8 +482,6 @@ dialog .error { color: #df5955 }
   .project-mode-switch button { min-height: 32px; padding-inline: 7px }
   #project-mode-hint { display: flex; align-items: center; min-height: 2.8em }
   .brief-grid { grid-template-columns: minmax(0, 1fr); gap: 16px }
-  .board { grid-template-columns: 1fr }
-  .board section { max-height: none }
   #context { margin-bottom: 20px }
   .event button { gap: 5px }
 }
@@ -546,3 +552,46 @@ dialog .error { color: #df5955 }
 .detail-head .cli-choice:is([data-provider="agy-cli"], [data-provider="codex-cli"]) { min-width: 0; text-transform: none }
 #dialog-form select { background: var(--surface,transparent); color: inherit; font: inherit; padding: 8px; border: 1px solid var(--edge); border-radius: 8px; text-transform: capitalize }
 .codex-capabilities:empty { display: none }
+
+/* Project setup and folder navigation */
+.no-project :is(.project-mode-bar, #brief-button, [data-action=history], [data-action=right], .env-title, #workers, .splitter[data-side=right]) { display: none }
+.no-project #context .primary { padding: 10px 17px; color: #fff }
+.no-project #center { padding-bottom: 14vh }
+.project-dialog { width: min(505px, 94vw); padding: clamp(16px, 4vw, 24px); max-height: 90dvh }
+.project-dialog h2 { font-size: 19px; font-weight: 620 }
+.project-dialog label { font-weight: 530; margin-bottom: 0 }
+.project-dialog input { font-weight: 400; background: var(--paper); min-height: 40px; min-width: 0 }
+.project-dialog input:focus { border-color: var(--accent); outline: 3px solid var(--chosen) }
+.project-dialog .source-note { margin: 8px 0 18px; line-height: 1.5; font-size: 12px }
+.project-sources { display: flex; gap: 4px; padding: 4px; background: var(--soft); border-radius: 11px; margin: 0 0 18px }
+.project-sources button { gap: 6px; min-height: 36px; font-size: 13px; color: var(--low); flex: 1 }
+.project-sources button[aria-pressed=true] { background: var(--paper); color: var(--accent); font-weight: 600; box-shadow: 0 1px 4px #1920381c }
+.project-dialog svg { width: 16px; height: 16px }
+.project-location .line { margin-top: 6px }
+.project-location .line input { margin: 0; flex: 1 }
+.project-location .secondary { flex-shrink: 0; min-height: 39px; border-color: var(--edge) }
+.project-dialog .folder-picker { margin-top: 10px; padding: 7px; border: 1px solid var(--edge); border-radius: 10px }
+.project-dialog .folder-current { margin: 0; padding: 2px 6px 7px; color: var(--low); font-size: 12px; overflow-wrap: anywhere; border-bottom: 1px solid var(--line) }
+.folder-current button { padding: 6px; flex: none }
+.folder-current button:disabled { opacity: .35 }
+.folder-actions { justify-content: flex-end; padding: 6px 0 0; border-top: 1px solid var(--line) }
+.folder-actions .secondary { color: var(--accent); min-height: 32px; padding: 6px 10px }
+.folder-list,.repo-list { max-height: min(180px, 22vh); overflow-y: auto; overscroll-behavior: contain }
+.project-dialog :is(.folder-list,.repo-list) button { display: flex; width: 100%; justify-content: flex-start; padding: 7px 10px; font-size: 13px }
+.project-dialog :is(.folder-list,.repo-list) svg { color: var(--low) }
+.github-source { margin-bottom: 16px }
+.repo-list:not(:empty) { margin-top: 6px; padding: 4px; border-radius: 10px; background: var(--soft) }
+.project-dialog :is(.repo-list,.folder-picker) p { margin: 3px; line-height: 1.6; font-size: 12px }
+.project-extra { margin-top: 15px }
+.project-extra summary { width: fit-content; cursor: pointer; font-size: 13px; color: var(--low) }
+.project-extra label { margin-top: 10px }
+.project-dialog footer { padding-top: 15px; border-top: 1px solid var(--line); margin-top: 19px }
+.project-dialog .delete-link { margin-right: auto; color: #cd4146; padding: 7px 0; font-size: 13px }
+.project-dialog.confirm-delete .primary { background: #c7363b; color: white }
+.project-dialog.confirm-delete label { margin-top: 18px }
+.project-dialog .delete-warning { color: var(--ink) }
+@media (max-width: 440px) {
+  .project-sources button { font-size: 12px; gap: 3px }
+  .project-sources svg { width: 14px }
+  .project-dialog footer button { min-width: 58px }
+}

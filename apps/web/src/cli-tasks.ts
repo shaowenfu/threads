@@ -1,5 +1,6 @@
 import {WorkspaceIsolationFailure} from '../../../packages/adapters/src/native-workspace.ts'
 import {execution,executionOptions} from './execution.ts'
+import {memberLifecycle} from './member-lifecycle.ts'
 import {CodexFailure,codexRunner} from './codex-run.ts'
 import {randomUUID,createHash} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
@@ -56,6 +57,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
   const jobs=execution(db,home)
   const bump = ()=>db.exec('UPDATE state SET version=version+1')
   const exchange = transaction(()=>teamExchange(db))
+  const lifecycle = memberLifecycle(db)
   const owner = db.prepare(`SELECT p.id AS projectId,p.path FROM projects p JOIN coordinators c ON p.id=c.project_id
     WHERE c.session_id=?`)
   const member = db.prepare(`SELECT t.id,t.status,b.provider,b.session_id AS sessionId,x.model,x.effort,x.confirmed FROM cli_members x
@@ -113,7 +115,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     if (retry && op!=='follow') throw new WorkbenchError(400,'请使用 follow 重派。')
     const fingerprint = createHash('sha256').update(JSON.stringify(['cli',coordinator,projectId,op,id,text,title,launch,
       ...(ref?[ref]:[]),...(agy||codex?[p.provider]:[]),...(options?[options]:[]),...(retry?[retry]:[]),...(resolution?[resolution,account]:[]),
-      ...(peerId?[{askPeer:peerId}]:[])])).digest('hex')
+      ...(peerId?[{askPeer:peerId}]:[]),...(op==='state'?[p.state,p.reason]:[])])).digest('hex')
     const prior = db.prepare('SELECT fingerprint,result_id FROM receipts WHERE request_id=?').get(requestId)
     if (prior) {
       if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
@@ -143,6 +145,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
       if (m.status!=='open' || (!launch && !m.confirmed)) throw new WorkbenchError(409,'请先恢复已核实身份的原会话。')
       if (!launch && blocked.get(m.sessionId)?.delivery==='unknown') throw new WorkbenchError(409,'上次执行中断，需先核对原任务并确认恢复。')
       const messageId = record(projectId,threadId,'message',text)
+      lifecycle.clear(threadId)
       launchDelivery(messageId,m.sessionId,m.provider,m.model,m.effort)
       db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(messageId,coordinator)
       let prompt=brief.attach(projectId,coordinator,threadId,messageId,text,retry,title,ref,!!specification)
@@ -150,6 +153,8 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
       if (peer) exchange.authorize(messageId,projectId,threadId,peer)
       task = {provider:m.provider,threadId,messageId,projectId,path,text:peer?allowMemberQuestion(prompt):prompt,
         sessionId:m.sessionId,model:m.model,effort:m.effort,resume:!launch,...(peer?{askPeer:true as const}:{})}
+    } else if (op==='state') {
+      lifecycle.set(coordinator,threadId,p.state,p.reason)
     } else if (op==='resolve') {
       const row = db.prepare("SELECT message_id,delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(m.sessionId)
       if (row?.delivery!=='unknown' || row.message_id!==resolution) throw new WorkbenchError(409,'没有待核对的任务。')
@@ -159,7 +164,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     } else {
       if (op!=='archive' && op!=='restore') throw new WorkbenchError(400,'未知操作。')
       const status = op==='archive'?'done':'open'
-      if (op==='archive' && blocked.get(m.sessionId)?.delivery==='unknown') throw new WorkbenchError(409,'请先核对中断任务。')
+      if (op==='archive') lifecycle.checkArchive(coordinator,threadId)
       if (status!==m.status) {
         db.prepare('UPDATE threads SET status=? WHERE id=?').run(status,threadId)
         record(projectId,threadId,status==='done'?'done':'reopened',status==='done'?'已归档':'已恢复')
@@ -170,7 +175,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     return {receipt:task?{threadId,messageId:task.messageId}:{threadId},task}
   }
   return {
-    jobs,
+    jobs,lifecycle,
     canRepair(task:Task) {
       return !!db.prepare(`SELECT 1 FROM task_attempts a JOIN project_tasks t ON t.id=a.task_id
         JOIN coordinators c ON c.project_id=t.project_id AND c.session_id=t.coordinator_id

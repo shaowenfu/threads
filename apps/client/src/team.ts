@@ -55,12 +55,18 @@ const coordinatorId = process.env.CODEX_THREAD_ID
 const requestId = process.env.THREADS_REQUEST_ID || randomUUID()
 try {
   if (!coordinatorId) throw Error('请通过已绑定的 Coordinator 操作。')
-  if (!['start','follow','result','evidence','capabilities','cancel','archive','restore','resolve','list','brief','task','context','publish','revise','review','plan','develop','verify'].includes(action) ||
+  if (!['start','follow','result','evidence','capabilities','cancel','archive','restore','state','resolve','list','brief','task','context','publish','revise','review','plan','develop','verify'].includes(action) ||
       !['list','brief','capabilities'].includes(action) && !subject) {
-    throw Error('team.ts start TITLE [--agy|--codex] [--workspace] [--acceptance PATH] [--test node|npm] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | capabilities | evidence MESSAGE | cancel MESSAGE | result MESSAGE | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | develop BASE | verify BATCH | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
+    throw Error('team.ts start TITLE [--agy|--codex] [--workspace] [--acceptance PATH] [--test node|npm] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | capabilities | evidence MESSAGE | cancel MESSAGE | result MESSAGE | state THREAD idle|waiting_user|waiting_peer|blocked | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | develop BASE | verify BATCH | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
   }
   const method = ['result','list','brief','task','context','evidence','capabilities'].includes(action) ? 'threads/'+action : 'team/'+action
   const params:Record<string,unknown> = {coordinatorId,requestId}
+  if(action==='list') params.details=true
+  if(action==='state') {
+    if(args.length!==1) throw Error('team.ts state THREAD idle|waiting_user|waiting_peer|blocked，等待或受阻的原因从标准输入提供。')
+    params.state=args[0]
+    if(args[0]!=='idle') params.reason=await readStdinText()
+  }
   if (action==='start'||action==='follow') {
     const ask=args.indexOf('--ask')
     if (ask>=0) {
@@ -122,6 +128,6 @@ try {
   console.log(JSON.stringify(action==='brief' && !params.delta?summary(data as Brief,subject!==undefined,offset):data))
 } catch (error) {
   console.error(error instanceof Error ? error.message : '无法联系工作台。')
-  if (['start','follow','revise','review','publish','plan','develop','verify'].includes(action)) console.error('核对请求时请复用 THREADS_REQUEST_ID='+requestId)
+  if (['start','follow','state','revise','review','publish','plan','develop','verify'].includes(action)) console.error('核对请求时请复用 THREADS_REQUEST_ID='+requestId)
   process.exitCode=1
 }

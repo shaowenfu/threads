@@ -1,4 +1,5 @@
 import {installExecution,execution} from './execution.ts'
+import {installLifecycle} from './member-lifecycle.ts'
 import {cliTasks,settings,type CliProvider} from './cli-tasks.ts'
 import {formatShared,type ContextRef} from './shared-context.ts'
 import {installBrief,projectBrief,type Retry} from './project-brief.ts'
@@ -41,7 +42,8 @@ type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
 type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
-  | {type: 'createProject'; project: ProjectDetails}
+  | {type: 'createProject'; project: ProjectDetails; repository?:string}
+  | {type: 'deleteProject'; projectId: string; name: string}
   | {type:'setMode';projectId:string;mode:'create'|'work'}
   | {type:'createCoordinator';projectId:string}
   | {type: 'bindCoordinator'; projectId:string; sessionId:string|null; expectedSessionId?:string|null}
@@ -131,6 +133,10 @@ function readAction(input: Record<string, unknown>): Action {
   }
   if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
     threadId:readId(input.threadId,'会话编号'),model:readText(input.model,'模型',128),effort:readText(input.effort,'推理等级',16)}
+  if (type==='deleteProject') {
+    readText(input.name,'项目名称',200)
+    return {type,projectId:readId(input.projectId,'项目编号'),name:input.name as string}
+  }
   if (type==='createCoordinator') return {type,projectId:readId(input.projectId,'项目编号')}
   if (type === 'bindCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     sessionId:input.sessionId === null ? null : readId(input.sessionId,'Codex 会话编号'),
@@ -156,7 +162,7 @@ function readAction(input: Record<string, unknown>): Action {
     if (path && !isAbsolute(path)) throw new WorkbenchError(400, '请输入绝对的项目目录。')
     const project = {name, path: path ? resolve(path) : '', environment: readText(input.environment, '环境标签', 100, true) || localEnvironment}
     return type === 'createProject'
-      ? {type, project}
+      ? {type, project, ...(input.repository===undefined?{}:{repository:readText(input.repository,'GitHub 仓库',360)})}
       : {type, project, projectId: readId(input.projectId, '项目编号')}
   }
   if (type === 'createThread') {
@@ -364,6 +370,7 @@ export function openWorkbench(home: string) {
       }
       installBrief(db)
       installExecution(db)
+      installLifecycle(db)
       const initialized = db.prepare('INSERT OR IGNORE INTO state (id, version) VALUES (1, 0)').run()
       if (initialized.changes) {
         db.prepare('INSERT INTO projects VALUES (?, ?, ?, ?)').run(randomUUID(), 'Threads', repoPath, localEnvironment)
@@ -376,7 +383,7 @@ export function openWorkbench(home: string) {
 
   const runs=execution(db,home)
   const brief = projectBrief(db,transaction,home)
-  const findProject = db.prepare('SELECT path FROM projects WHERE id = ?')
+  const findProject = db.prepare('SELECT path,name FROM projects WHERE id = ?')
   const findCoordinator = db.prepare('SELECT session_id AS id, name FROM coordinators WHERE project_id=?')
   const coordinatorOwners = db.prepare(`
     SELECT c.project_id AS projectId,c.session_id AS id,p.name,l.native_id AS nativeId
@@ -421,6 +428,14 @@ export function openWorkbench(home: string) {
   const pending = db.prepare(deliveryQuery + `
     WHERE d.delivery IN ('scheduled','waiting','sending','sent','held','queued','running')
     ORDER BY d.delivery='waiting', d.rowid`)
+  const projectBusy = db.prepare(`
+    SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+    LEFT JOIN child_activity a ON a.message_id=d.message_id
+    WHERE m.project_id=$project AND (d.delivery IN ('scheduled','waiting','steering','sending','sent','held','queued','running')
+      OR (d.delivery='native' AND a.status='running'))
+    UNION ALL
+    SELECT 1 FROM desktop_activity WHERE project_id=$project AND json_extract(data,'$.status')='running'
+    LIMIT 1`)
   // Consider only the latest send. A newer completed turn must never expose
   // an earlier unconfirmed delivery to an unrelated Stop event.
   const latestChildDelivery = db.prepare(deliveryQuery + `
@@ -538,6 +553,77 @@ export function openWorkbench(home: string) {
     }
   }
 
+  const activeReviews = new Map<string,number>()
+  const verifyDelivery = brief.delivery.verify
+  brief.delivery.verify = async params=>{
+    const owner = ownersOf(readId(params.coordinatorId,'Coordinator'))[0]
+    if (!owner) return verifyDelivery(params)
+    const {projectId} = owner
+    activeReviews.set(projectId,(activeReviews.get(projectId) ?? 0)+1)
+    try {
+      return await verifyDelivery(params)
+    } finally {
+      const remaining = (activeReviews.get(projectId) ?? 1)-1
+      if (remaining) activeReviews.set(projectId,remaining)
+      else activeReviews.delete(projectId)
+    }
+  }
+
+  const cli = cliTasks(db,transaction,createThread,record,brief,home)
+  const projectMessages = 'SELECT id FROM messages WHERE project_id=$project'
+  const projectThreads = 'SELECT id FROM threads WHERE project_id=$project'
+  const projectTasks = 'SELECT id FROM project_tasks WHERE project_id=$project'
+  const projectBatches = 'SELECT id FROM delivery_batches WHERE project_id=$project'
+  // Older tables use restrictive foreign keys. Remove each dependent row
+  // before its parent. Keep opaque receipts so late retries remain idempotent.
+  const projectDeletes = [
+    `DELETE FROM replay_receipts WHERE request_id IN (SELECT request_id FROM receipts WHERE result_id IN (${projectBatches}))`,
+    `DELETE FROM context_inputs WHERE message_id IN (${projectMessages})`,
+    `DELETE FROM delivery_grants WHERE batch_id IN (${projectBatches})`,
+    'DELETE FROM team_exchanges WHERE project_id=$project',
+    `DELETE FROM task_attempts WHERE task_id IN (${projectTasks})`,
+    `DELETE FROM task_requirements WHERE task_id IN (${projectTasks})`,
+    'DELETE FROM project_tasks WHERE project_id=$project',
+    'DELETE FROM project_events WHERE project_id=$project',
+    'DELETE FROM delivery_batches WHERE project_id=$project',
+    'DELETE FROM shared_context WHERE project_id=$project',
+    'DELETE FROM work_plans WHERE project_id=$project',
+    'DELETE FROM project_modes WHERE project_id=$project',
+    `DELETE FROM member_work WHERE thread_id IN (${projectThreads})`,
+    `DELETE FROM cli_members WHERE thread_id IN (${projectThreads})`,
+    `DELETE FROM child_bindings WHERE thread_id IN (${projectThreads})`,
+    `DELETE FROM child_activity WHERE message_id IN (${projectMessages})`,
+    `DELETE FROM child_reports WHERE message_id IN (${projectMessages})`,
+    `DELETE FROM run_evidence WHERE message_id IN (${projectMessages})`,
+    `DELETE FROM coordinator_requests WHERE message_id IN (${projectMessages})`,
+    `DELETE FROM deliveries WHERE message_id IN (${projectMessages})`,
+    `DELETE FROM pasted_images WHERE message_id IN (${projectMessages})`,
+    'DELETE FROM messages WHERE project_id=$project',
+    'DELETE FROM threads WHERE project_id=$project',
+    'DELETE FROM coordinators WHERE project_id=$project',
+    'DELETE FROM projects WHERE id=$project',
+  ].map(sql=>db.prepare(sql))
+  const projectContexts = db.prepare('SELECT coordinator_id,name,version,text FROM shared_context WHERE project_id=?')
+  const deleteContextReceipt = db.prepare('DELETE FROM receipts WHERE fingerprint=?')
+
+  function deleteProject(projectId:string,name:string) {
+    const project = findProject.get(projectId)
+    if (!project) throw new WorkbenchError(404,'找不到此项目。')
+    if (project.name!==name) throw new WorkbenchError(409,'项目名称必须完全一致，请重新确认。')
+    const scope = {$project:projectId}
+    if (activeReviews.has(projectId) || projectBusy.get(scope)) {
+      throw new WorkbenchError(409,'项目仍有正在运行或排队的任务或消息。请等待处理完成或先撤回。')
+    }
+    for (const context of projectContexts.all(projectId)) {
+      // A historical publish receipt stores its document name as the result.
+      const fingerprint = createHash('sha256').update(JSON.stringify(['publish',projectId,
+        context.coordinator_id,context.name,Number(context.version)-1,context.text])).digest('hex')
+      deleteContextReceipt.run(fingerprint)
+    }
+    for (const statement of projectDeletes) statement.run(scope)
+    return {id:projectId,changed:true}
+  }
+
   function applyAction(action: Action, requestId:string, checked?:Check) {
     if (action.type === 'createProject') {
       const {name, path, environment} = action.project
@@ -547,6 +633,7 @@ export function openWorkbench(home: string) {
       return {id, changed: true}
     }
     const projectId = action.projectId
+    if (action.type==='deleteProject') return deleteProject(projectId,action.name)
     const pathNow = location(projectId)
     if (action.type==='createCoordinator') {
       if (!checked || (pathNow && pathNow!==checked.path) || findCoordinator.get(projectId)) throw new WorkbenchError(409,'项目已绑定或目录已变化，请刷新。')
@@ -740,7 +827,7 @@ export function openWorkbench(home: string) {
         }
       })
     },
-    cli:cliTasks(db,transaction,createThread,record,brief,home),
+    cli,
     location,
     receipt,
     checkCoordinatorBinding,hasCoordinatorConflict,requireUniqueCoordinator,
@@ -860,9 +947,16 @@ export function openWorkbench(home: string) {
       })
     },
     childDelivery: (sessionId:string) => latestChildDelivery.get(sessionId) as Delivery|undefined,
-    children(coordinatorId:string) {
+    children(coordinatorId:string,details=false) {
       requireUniqueCoordinator(coordinatorId)
-      return listChildren.all(coordinatorId)
+      const members=listChildren.all(coordinatorId)
+      if(!details) return members
+      return members.map(row=>{
+        const id=String(row.threadId)
+        const provider=findChild.get(id)?.provider
+        return {...row,provider,...cli.lifecycle.read(id),
+          ...(String(provider).endsWith('-cli')?{execution:runs.isWorkspace(id)?'workspace':'review'}:{})}
+      })
     },
     target(coordinatorId:string, threadId:string) {
       requireUniqueCoordinator(coordinatorId)
@@ -983,7 +1077,7 @@ export function openWorkbench(home: string) {
           ORDER BY m.rowid
         `).all() as (Omit<Message,'images'|'activity'|'pictures'|'stale'> & {projectId:string;stale:number|null})[]
         for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
-          byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId:(provider==='agy-cli'||provider==='codex-cli') && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery,...runs.summary(thread.id)}:{})} : thread)
+          byId.get(projectId)?.threads.push(sessionId ? {...thread,...cli.lifecycle.read(thread.id),provider,sessionId:(provider==='agy-cli'||provider==='codex-cli') && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery,...runs.summary(thread.id)}:{})} : thread)
         }
         const pictures = new Map<string,string[]>()
         for (const row of db.prepare('SELECT message_id,name FROM pasted_images ORDER BY rowid').all()) {

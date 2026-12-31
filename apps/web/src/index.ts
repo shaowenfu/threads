@@ -1,4 +1,5 @@
 import {managedLeads} from './managed-lead.ts'
+import {browseDirectories,githubRepos,cloneRepo,normalizeRepo} from './project-sources.ts'
 import {codexCapabilities,codexRunner} from './codex-run.ts'
 import type {RunAgy} from '../../../packages/adapters/src/agy-run.ts'
 import {createCliRunner,isCliProvider} from './cli-tasks.ts'
@@ -6,11 +7,11 @@ import {contextRef,type ContextRef} from './shared-context.ts'
 import {retrySpec,type Retry} from './project-brief.ts'
 import {runClaude} from '../../../packages/adapters/src/claude-cli.ts'
 import {constants} from 'node:fs'
-import {open} from 'node:fs/promises'
+import {open,mkdir,realpath} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
-import {join} from 'node:path'
+import {basename,dirname,join} from 'node:path'
 import {WorkbenchError, openWorkbench, readRequest, type Delivery} from './workbench-store.ts'
 import {activeTurn, steer, connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history} from './desktop-history.ts'
@@ -25,6 +26,7 @@ const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/projects.js', ['projects.js', 'text/javascript; charset=utf-8']],
   ['/panes.js', ['panes.js', 'text/javascript; charset=utf-8']],
   ['/rich.js', ['rich.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
@@ -208,7 +210,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       throw new WorkbenchError(400,'成员问答仅用于托管的 CLI 任务。')
     }
     if (method.startsWith('team/')) return cli.request(method.slice(5),params)
-    if (method === 'threads/list') return {threads:store.children(coordinatorId)}
+    if (method === 'threads/list') return {threads:store.children(coordinatorId,params.details===true)}
     if (method === 'threads/result') return store.result(coordinatorId,String(params.messageId)) ?? null
     const threadId = String(params.threadId ?? '')
     const target = store.target(coordinatorId,threadId)
@@ -373,13 +375,49 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   const monitor = setInterval(reconcile, 3000)
   monitor.unref()
 
+  const cloneTargets=new Set<string>()
+  const clones=new Map<string,{fingerprint:string;result:Promise<{id:string;changed:boolean}>}>()
   async function act(value:unknown, coordinatorId?:string,retry?:Retry,context?:ContextRef) {
     const request = readRequest(value)
     const {action} = request
+    const privateClone=action.type==='createProject' && !!action.repository && !action.project.path
+    if(action.type==='createProject' && action.repository) {
+      try {action.repository=normalizeRepo(action.repository)}
+      catch {throw new WorkbenchError(400,'请填写 GitHub 仓库链接或「所有者/仓库名」。')}
+      action.project.path=privateClone
+        ?join(home,'projects',action.repository.replace('/','-')+'-'+request.requestId)
+        :join(action.project.path,action.repository.split('/')[1])
+    }
     if (context && coordinatorId && action.type==='sendThread') action.context=context
     if (retry && coordinatorId && action.type==='sendThread') action.retry=retry
     const prior = store.receipt(request,coordinatorId)
     if (prior.id) return {id:prior.id,changed:false}
+    const active=clones.get(request.requestId)
+    if(active) {
+      if(active.fingerprint!==prior.fingerprint) throw new WorkbenchError(409,'该请求编号正在用于其他操作。')
+      return {id:(await active.result).id,changed:false}
+    }
+    if(action.type==='createProject' && action.repository) {
+      const repo=action.repository
+      const result=(async()=>{
+        if (privateClone) {
+          const parent=join(home,'projects')
+          await mkdir(parent,{mode:0o700,recursive:true})
+          if(await realpath(parent)!==join(await realpath(home),'projects')) throw new WorkbenchError(409,'请检查项目存储目录。')
+        }
+        const parent=await realpath(dirname(action.project.path)).catch(()=>{throw new WorkbenchError(400,'目标目录的上级目录不存在。')})
+        const target=join(parent,basename(action.project.path))
+        if(cloneTargets.has(target)) throw new WorkbenchError(409,'目标目录正在克隆，请勿重复创建。')
+        cloneTargets.add(target)
+        try { await cloneRepo(repo,target) }
+        catch(error) {throw new WorkbenchError(400,error instanceof Error?error.message:'无法克隆 GitHub 仓库。')}
+        finally {cloneTargets.delete(target)}
+        if(closed) throw new WorkbenchError(503,'工作台已关闭，请从本机目录重新打开项目。')
+        return store.action(request)
+      })()
+      clones.set(request.requestId,{fingerprint:prior.fingerprint,result})
+      try { return await result } finally { clones.delete(request.requestId) }
+    }
     if (action.type==='createCoordinator') return leads.create(action.projectId,request)
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       if (!action.sessionId) return store.action(request)
@@ -469,6 +507,16 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       const path = request.url?.split('?', 1)[0] ?? ''
       if (path.startsWith('/api/')) {
         checkOrigin(request, origin)
+      }
+      if (request.method==='GET' && path==='/api/directories') {
+        const folder=new URL(request.url!,origin).searchParams.get('path')
+        try {sendJson(response,200,await browseDirectories(folder??undefined))}
+        catch(error) {throw new WorkbenchError(400,error instanceof Error?error.message:'无法读取目录。')}
+        return
+      }
+      if (request.method==='GET' && path==='/api/github-repos') {
+        sendJson(response,200,await githubRepos())
+        return
       }
       if(request.method==='GET' && path==='/api/workspace.patch') {
         const bytes=await store.cli.jobs.patch(new URL(request.url!,origin).searchParams.get('message')??'')

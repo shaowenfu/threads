@@ -1,3 +1,4 @@
+import {projectDialog} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
 
 const $ = selector => document.querySelector(selector)
@@ -166,12 +167,33 @@ async function refresh() {
     if (sequence < appliedRefresh) return
     appliedRefresh = sequence
     const statusChanged = next.projects.some((p, i) => p.threads.some((t, j) =>
-      t.sessionStatus !== state.projects[i]?.threads[j]?.sessionStatus))
+      t.sessionStatus !== state.projects[i]?.threads[j]?.sessionStatus ||
+      t.lifecycle !== state.projects[i]?.threads[j]?.lifecycle ||
+      t.lifecycleReason !== state.projects[i]?.threads[j]?.lifecycleReason))
     const briefChanged = next.projects.some((p, i) => p.brief?.seq !== state.projects[i]?.brief?.seq)
     const modeChanged = next.projects.some((p, i) => projectMode(p) !== projectMode(state.projects[i]))
     if (!statusChanged && !briefChanged && !modeChanged && next.antigravityConnected === state.antigravityConnected) return
   }
   appliedRefresh = Math.max(appliedRefresh, sequence)
+  for (const prior of state?.projects || []) {
+    if (next.projects.some(p => p.id === prior.id)) continue
+    if (modal.open && modal.querySelector('#query')) modal.close()
+    const prefix = 'draft:' + prior.id + ':'
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith(prefix) || key === notesKey(prior.id) || key === 'target:' + prior.id) sessionStorage.removeItem(key)
+    }
+    for (const [key, images] of draftImages) {
+      if (!key.startsWith(prefix)) continue
+      for (const image of images) URL.revokeObjectURL(image.url)
+      draftImages.delete(key)
+    }
+    if (prior.id === projectId) {
+      active = target = threadId = null
+      filter = 'all'
+      app.classList.remove('expanded','show-workers')
+      if (modal.open) modal.close()
+    }
+  }
   state = next
   render()
 }
@@ -217,6 +239,26 @@ function select(id, child = null, reveal = false) {
 function render() {
   const previous = project
   project = state.projects.find(p => p.id === projectId) || state.projects[0]
+  app.classList.toggle('no-project', !project)
+  if (!project) {
+    active = projectId = threadId = target = null
+    sessionStorage.removeItem('project')
+    sessionStorage.removeItem('thread')
+    document.title = 'Threads'
+    $('#projects').innerHTML = '<p class="hint">还没有项目</p>'
+    $('#breadcrumb').textContent = 'Threads'
+    for (const selector of ['#environments','#context','#write','#workers','#timeline','#coordinator-setup']) {
+      const el = $(selector)
+      el.replaceChildren()
+      delete el.dataset.project
+      delete el.dataset.view
+    }
+    $('#write').hidden = $('#coordinator-setup').hidden = true
+    $('#center').classList.add('empty')
+    $('#welcome-title').textContent = '开始一个项目'
+    $('#context').innerHTML = '<button class="primary" data-action="project-new">' + icon('plus') + '新建项目</button>'
+    return
+  }
   const preserveScroll = previous?.id === project.id && projectMode(previous) !== projectMode(project)
   waitingThreads.clear()
   runningChildren.clear()
@@ -673,26 +715,60 @@ function latestMemberTasks() {
   }
   return latestTasks
 }
-function rows(threads) {
+const memberLabels = {
+  working:'正在工作', idle:'空闲', waiting_user:'等你回复', waiting_peer:'等待成员', blocked:'受阻', archived:'已归档'
+}
+function memberState(t) {
+  if (Object.hasOwn(memberLabels, t.lifecycle)) return t.lifecycle
+  if (t.status === 'done') return 'archived'
+  if (runningChildren.has(t.id) || t.lastDelivery === 'running') return 'working'
+  if (['failed','unknown'].includes(t.lastDelivery)) return 'blocked'
+  return 'idle'
+}
+function memberDot(value) {
+  return `<span class="member-dot" data-state="${value}" aria-hidden="true"></span>`
+}
+function memberList(threads) {
+  const groups = {working:[], attention:[], idle:[], archived:[]}
+  for (const t of threads) {
+    const value = memberState(t)
+    groups[Object.hasOwn(groups, value) ? value : 'attention'].push(t)
+  }
+  const archived = groups.archived.length
+  const tabs = [['all','当前',threads.length - archived],['archived','已归档',archived]]
+  const sections = filter === 'archived' ? [['archived','已归档']]
+    : [['working','正在工作'],['attention','需要关注'],['idle','空闲']]
   const latestTasks = latestMemberTasks()
+  const content = sections.filter(([key]) => groups[key].length).map(([key,label]) =>
+    `<section class="member-group"><h3>${label}<span>${groups[key].length}</span></h3>
+      ${rows(groups[key], key, latestTasks)}</section>`).join('')
+  return `<nav class="tabs" aria-label="子会话范围">${tabs.map(([value,label,count]) =>
+    `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label} ${count}</button>`).join('')}</nav>
+    <div class="thread-list">${content || `<p class="hint">${filter === 'archived' ? '暂无归档记录' : '当前没有子会话'}</p>`}</div>`
+}
+function rows(threads, group, latestTasks) {
   return threads.map(t => {
+    const value = memberState(t)
+    const attention = group === 'attention'
     const latest = project.messages.findLast(m => m.threadId === t.id && m.kind !== 'activity')
     const progress = runningChildren.get(t.id)
     const candidate = batchReplies.get(latest?.id)
     const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
       : candidate ? batchResultLabel(candidate) : latest && isConversationEntry(latest)
-        ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : (t.status === 'open' ? '待处理' : '已完成')
+        ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : ''
+    const summary = t.lifecycleReason || preview
     const binding = childConnection(t)
     const taskState = latestTasks.get(t.id)?.status
     const taskLabel = Object.hasOwn(taskLabels, taskState) ? taskLabels[taskState] : ''
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
-      <span class="line">${status(t)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
-      ${binding || taskLabel ? `<span class="thread-row-meta">
+      <span class="line">${memberDot(value)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
+      ${attention || binding || taskLabel ? `<span class="thread-row-meta">
+        ${attention ? `<span class="member-alert">${memberLabels[value]}</span>` : ''}
         ${binding ? `<span class="thread-session-status${t.provider === 'antigravity' ? ' antigravity-status' : ''}"
           data-connected="${binding.online}" data-waiting="${Boolean(binding.online && (binding.waiting || binding.busy))}">${binding.label}</span>` : ''}
-        ${taskLabel ? `<span class="brief-status" data-status="${esc(taskState)}" title="最近任务 · ${taskLabel}">${taskLabel}</span>` : ''}
+        ${taskLabel ? `<span class="brief-status" data-status="${esc(taskState)}" title="最近任务 · ${taskLabel}">任务 · ${taskLabel}</span>` : ''}
       </span>` : ''}
-      <span class="preview">${esc(preview)}</span></button>`
+      ${summary ? `<span class="preview">${esc(summary)}</span>` : ''}</button>`
   }).join('')
 }
 let workerListMarkup
@@ -723,13 +799,10 @@ function renderWorkers(preserveScroll = false) {
   const threads = [...project.threads].reverse()
   const close = button('dismiss','x','关闭子会话面板')
   if (!active) {
-    const key = 'list:' + projectId
-    const list = threads.filter(t => filter === 'all' || t.status === filter)
+    const key = 'list:' + projectId + ':' + filter
     const markup = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
       <div class="spacer"></div><span class="mobile">${close}</span></header>
-      ${threads.length ? `<nav class="tabs">${[['all','全部'],['open','打开'],['done','已关闭']].map(([value,label]) =>
-        `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label}</button>`).join('')}</nav>
-        <div class="thread-list">${rows(list) || '<p class="hint">没有符合条件的子会话</p>'}</div>`
+      ${threads.length ? memberList(threads)
       : `<div class="worker-empty">
         <div class="sketch"><i></i><b><em></em></b></div>
         <strong>还没有子会话</strong>
@@ -757,12 +830,13 @@ function renderWorkers(preserveScroll = false) {
       ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
       <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
       </header><div class="detail-head"><h2>${esc(active.title)}</h2>
-      <div class="line">${status(active)}${managed ? (done ? '已归档' : '已派发') : (done ? '已完成' : '待处理')}
+      <div class="line"><span class="member-state"></span>
         ${managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
           title="${esc(cliChoice(active))}" ${done?'disabled':''}>
           ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>` :
           `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`}
       </div>
+      <p class="member-reason" hidden></p>
       <div class="thread-connection">
         <span class="thread-session-status" role="status" hidden></span>
         ${managed && Object.hasOwn(cliExecutionLabels, execution) ? `<span class="cli-execution">${cliExecutionLabels[execution]}</span>` : ''}
@@ -776,6 +850,15 @@ function renderWorkers(preserveScroll = false) {
       <div class="child-write">${managed ? `<p class="cli-note">${done ? '归档记录，由 Coordinator 恢复'
         : '由 Coordinator 分派和追问'}</p>` : ''}</div>`
   }
+  const lifecycle = memberState(active)
+  const member = pane.querySelector('.member-state')
+  if (member.dataset.state !== lifecycle) {
+    member.dataset.state = lifecycle
+    member.innerHTML = memberDot(lifecycle) + memberLabels[lifecycle]
+  }
+  const reason = pane.querySelector('.member-reason')
+  reason.hidden = !active.lifecycleReason
+  if (reason.textContent !== (active.lifecycleReason || '')) reason.textContent = active.lifecycleReason || ''
   if (!done && !managed) composer(pane.querySelector('.child-write'), active.id)
   if (managed) renderManagedDetails(pane.querySelector('.managed-details'), active)
   const binding = pane.querySelector('.thread-session-status')
@@ -834,15 +917,7 @@ function dialog(title, body, submit, action) {
   }
 }
 function projectForm(p) {
-  dialog(p ? '项目设置' : '新建项目', `
-    <label>项目名称<input name="name" maxlength="200" value="${esc(p?.name)}" required placeholder="项目名称"></label>
-    <label>本机目录<input name="path" maxlength="4096" value="${esc(p?.path)}" placeholder="绝对路径，可留空"></label>
-    <label>环境标签<input name="environment" maxlength="100" value="${esc(p?.environment)}" placeholder="默认使用本机环境"></label>
-    <p>Coordinator 会使用此目录。可填写已有的空目录。</p>`,
-  p ? '保存' : '创建项目', async fields => {
-    const id = await change(p ? 'editProject' : 'createProject', {...fields, projectId:p?.id})
-    if (!p) select(id)
-  })
+  projectDialog(p, {dialog,modal,change,select,icon,esc,notify})
 }
 function search() {
   dialog('搜索', '<input id="query" type="search" placeholder="搜索项目、子会话和消息" aria-label="搜索工作台"><div id="results" class="results"></div>')
@@ -867,14 +942,6 @@ function search() {
     $('#results').innerHTML = matches.join('') || '<p class="hint">没有找到相关内容</p>'
   }
   query.oninput()
-}
-function board() {
-  dialog('子会话列表', `<div class="board">${[['open','打开'],['done','已关闭']].map(([key,label]) => {
-    const list = project.threads.filter(t => t.status === key).reverse()
-    return `<section><div class="line">${label}<span class="count">${list.length}</span></div>
-      ${rows(list) || '<p class="hint">暂无子会话</p>'}</section>`
-  }).join('')}</div>`)
-  modal.className = 'wide'
 }
 function showBrief(taskId) {
   dialog('项目简报', `<nav class="brief-nav" aria-label="简报目录">
@@ -1146,7 +1213,7 @@ function mention() {
   dialog('指定子会话', `<p>${project.coordinator
     ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
     : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity Desktop 或 Claude Desktop，请使用右侧子会话的输入框。</p>
-    <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${status(t)}${text(t.title)}</button>`).join('')}
+    <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${memberDot(memberState(t))}${text(t.title)}</button>`).join('')}
     </div>`)
 }
 async function coordinators() {
@@ -1348,6 +1415,7 @@ async function loadCodexCapabilities(form) {
   }
 }
 function settings() {
+  if (!project) return dialog('工作台设置', `<div class="setting"><span>外观</span><button class="secondary" data-action="theme">切换外观</button></div>`)
   dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
     <div class="setting"><span>外观</span><button class="secondary" data-action="theme">${theme() === 'dark' ? '切换到浅色' : '切换到深色'}</button></div>
     <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.coordinator ? coordinatorName(project.coordinator) : '本地记录')}${icon('down')}</button></div>
@@ -1440,7 +1508,6 @@ async function handle(action, el) {
         `<button data-action="result" data-id="${p.id}">${icon('folder')}${text(p.name)}</button>`).join('')}</div>`)
       break
     }
-    case 'board': board(); break
     case 'brief': if (project) showBrief(); break
     case 'brief-task': if (project) showBrief(id); break
     case 'brief-section': {
@@ -1456,6 +1523,11 @@ async function handle(action, el) {
           ${icon(m.threadId ? 'thread' : 'layers')}${text((verbs[m.kind] || '') + ' ' + m.text)}${stamp(m.createdAt)}</button>`).join('') || '<p class="hint">还没有项目动态</p>'}</div>`)
       break
     case 'result': {
+      if (!state.projects.some(p => p.id === id)) {
+        modal.close()
+        notify('项目已删除。')
+        break
+      }
       select(id, child || null)
       const item = entry && app.querySelector(`[data-entry="${CSS.escape(entry)}"]`)
       if (item) {

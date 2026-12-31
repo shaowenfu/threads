@@ -63,6 +63,10 @@ async function fixture(t) {
         post('item/tool/call',tool,53)
         post('item/tool/call',tool,54)
       }
+      if(role && flags.reuse) {
+        post('item/tool/call',{tool:'threads_delegate',callId:'follow',arguments:{
+          threadId:flags.reuse,title:'next step',agent:'codex-cli',mode:'workspace',goal:'verify the module'}},55)
+      }
       if(role && flags.inspect) {
         for(const [i,threadId] of [flags.inspect,randomUUID()].entries()) {
           post('item/tool/call',{tool:'threads_member',callId:'inspect'+i,arguments:{action:'inspect',threadId}},60+i)
@@ -210,4 +214,25 @@ test('cancel only interrupts owned turn, blocks blind replay, and rejects wrong 
   await wait(f.state,p=>p.threads[0].lastDelivery==='failed')
   assert.equal(f.turns.length,2)
   assert.equal((await f.state()).threads[0].sessionId,member.sessionId)
+})
+
+test('a restarted lead sees waiting members and delegates back to their original conversation and workspace',async t=>{
+  const f=await fixture(t)
+  await f.ask('first assignment')
+  const p=await wait(f.state,p=>p.threads[0]?.lastDelivery==='answered')
+  const threadId=p.threads[0].id
+  await f.rpc('team/state',{threadId,state:'waiting_user',reason:'Please confirm.'})
+  await f.restart()
+  assert.equal((await f.state()).threads[0].lifecycle,'waiting_user')
+  f.flags.reuse=threadId
+  await f.ask('confirmed, please continue')
+  const result=await wait(f.state,p=>p.messages.filter(m=>m.threadId===threadId&&m.delivery==='answered').length===2)
+  assert.equal(result.threads.length,1)
+  assert.equal(result.threads[0].lifecycle,'idle')
+  assert.equal(f.jobs[1].key,f.jobs[3].key)
+  assert.equal(f.jobs[1].cwd,f.jobs[3].cwd)
+  const prompt=f.turns[2].input[0].text
+  assert.ok(prompt.includes(threadId))
+  assert.match(prompt,/waiting_user.*Please confirm/)
+  assert.doesNotMatch(prompt,/private command|task-workspaces/)
 })
