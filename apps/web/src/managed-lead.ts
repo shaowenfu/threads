@@ -3,7 +3,7 @@ import {join} from 'node:path'
 import type {openWorkbench,Delivery,readRequest} from './workbench-store.ts'
 import {WorkbenchError} from './workbench-store.ts'
 import {randomUUID} from 'node:crypto'
-import {connectDesktop} from './codex-desktop.ts'
+import {connectDesktop,type Call} from './codex-desktop.ts'
 import {CodexFailure,codexRunner,type Assignment} from './codex-run.ts'
 import {isCliProvider,type createCliRunner} from './cli-tasks.ts'
 
@@ -13,6 +13,7 @@ type Runner=ReturnType<typeof createCliRunner>
 export function managedLeads(home:string,socket:string|undefined,store:Store,cli:Runner,changed:()=>void) {
   const creating=new Set<string>()
   const active=new Map<string,AbortController>()
+  const owners=new Map<string,{projectId:string;messageId:string;turnId:string;rpc:Call}>()
   const run=codexRunner(socket)
   let closed=false
   async function create(projectId:string,request:ReturnType<typeof readRequest>) {
@@ -77,7 +78,10 @@ export function managedLeads(home:string,socket:string|undefined,store:Store,cli
       const native=store.leadId(projectId,sessionId)
       const reply=await run({resume:!!native,sessionId:native??'',path:store.location(projectId),model:'default',effort:'default',text:input},
         ()=>{},AbortSignal.any([controller.signal,AbortSignal.timeout(900_000)]),id=>{if(closed) throw new Error();store.identifyLead(projectId,sessionId,id)},{
-          started:turnId=>update({delivery:'running',turnId}),
+          started:(turnId,rpc)=>{
+            update({delivery:'running',turnId})
+            if (!closed && !controller.signal.aborted) owners.set(sessionId,{projectId,messageId,turnId,rpc})
+          },
           manage:(action,threadId,requestId,state,reason)=>{
             if (closed || notice || controller.signal.aborted || store.coordinatorFor(projectId)?.id!==sessionId) throw new WorkbenchError(403,'成员操作未获授权。')
             if(action==='list') return store.children(sessionId,true).slice(-30)
@@ -106,10 +110,17 @@ export function managedLeads(home:string,socket:string|undefined,store:Store,cli
     } catch (error) {
       update({delivery:current.turnId?'unknown':'failed',error:error instanceof CodexFailure ? error.message :
         '无法确认本轮结果，请检查本机 Codex 服务和会话。未自动重发。'})
-    } finally { active.delete(messageId) }
+    } finally {
+      active.delete(messageId)
+      if (owners.get(sessionId)?.messageId===messageId) owners.delete(sessionId)
+    }
   }
   return {
     create,deliver,
+    owner(projectId:string,sessionId:string) {
+      const owner=owners.get(sessionId)
+      if (!closed && owner?.projectId===projectId) return owner
+    },
     has:(id:string)=>active.has(id),
     close() { closed=true;for (const controller of active.values()) controller.abort() }
   }

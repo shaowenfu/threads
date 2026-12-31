@@ -462,3 +462,127 @@ test('a steer is visible once and never swallows the original Desktop prompt or 
   assert.equal(entries[1].id,id)
   assert.equal(entries[1].delivery,'steered')
 })
+
+test('Desktop-only activity, definite rejection and unconfirmed steer use distinct delivery paths', {timeout:12000},async t=>{
+  const home=mkdtempSync(join(tmpdir(),'threads-owner-'))
+  const socketPath=join(home,'desktop.sock')
+  const server=createServer()
+  const ws=new WebSocketServer({server})
+  server.listen(socketPath)
+  await once(server,'listening')
+  chmodSync(socketPath,0o600)
+  const service=createWorkbenchServer(home,socketPath)
+  service.server.listen(0,'127.0.0.1')
+  await once(service.server,'listening')
+  t.after(async()=>{
+    const closing=once(service.server,'close')
+    service.close()
+    await closing
+    ws.close()
+    server.close()
+    rmSync(home,{recursive:true,force:true})
+  })
+  const origin='http://127.0.0.1:'+service.server.address().port
+  const project=async()=>(await (await fetch(origin+'/api/state')).json()).projects[0]
+  const {id:projectId,path:cwd}=await project()
+  const sessionId=randomUUID()
+  const send=async(mode,requestId=randomUUID(),status=200)=>{
+    const body={projectId,sessionId,requestId,...(mode==='bind'?{type:'bindCoordinator'}:
+      {type:'sendCoordinator',text:'A note',mode})}
+    const response=await fetch(origin+'/api/send',{method:'POST',headers:{origin,'content-type':'application/json'},body:JSON.stringify(body)})
+    const data=await response.json()
+    assert.equal(response.status,status,data.error)
+    return data
+  }
+  let behavior='remote',rejectQueue=false
+  const queue=[],steers=[]
+  ws.on('connection',socket=>socket.on('message',raw=>{
+    const {method,id,params}=JSON.parse(raw)
+    const ok=result=>socket.send(JSON.stringify({id,result}))
+    if(method==='initialized') return
+    if(method==='initialize') return ok({})
+    if(method==='thread/list') return ok({data:[{id:sessionId,cwd,source:'vscode',status:{type:behavior==='remote'?'notLoaded':'active'}}]})
+    if(method==='thread/turns/list') {
+      return ok({data:[{id:'original',status:behavior==='remote'?'interrupted':'inProgress',completedAt:null,items:[]}]})
+    }
+    if(method==='turn/steer') {
+      steers.push(params)
+      if(behavior==='disconnect') return socket.terminate()
+      if(behavior==='mismatch') return ok({turnId:'other'})
+      const error={code:-32600,message:behavior==='denied'?'permission denied, private details':'thread not found: '+sessionId}
+      return socket.send(JSON.stringify({id,error}))
+    }
+    if(method==='thread/queue/add') {
+      if(rejectQueue) return socket.send(JSON.stringify({id,error:{code:-32600,message:'permission denied'}}))
+      const queuedSubmission={id:randomUUID(),clientUserMessageId:params.clientUserMessageId}
+      queue.push(queuedSubmission)
+      return ok({queuedSubmission})
+    }
+    if(method==='thread/queue/list') return ok({data:queue})
+    assert.fail('Unexpected command '+method)
+  }))
+  await send('bind')
+  const refused=await send('steer',randomUUID(),409)
+  assert.match(refused.error,/原窗口插话/)
+  assert.equal((await project()).messages.length,0)
+  rejectQueue=true
+  const failedQueue=await send('auto',randomUUID(),409)
+  assert.match(failedQueue.error,/未接受排队/)
+  assert.equal(failedQueue.queuedInstead,undefined)
+  rejectQueue=false
+  const request=randomUUID()
+  const first=await send('auto',request)
+  assert.equal(first.queuedInstead,true)
+  assert.equal((await send('auto',request)).id,first.id)
+  assert.equal(steers.length,0)
+  assert.deepEqual(queue.map(q=>q.clientUserMessageId),[first.id])
+  const second=await send('auto')
+  assert.equal(second.queuedInstead,true)
+  behavior='race'
+  const retry=randomUUID()
+  const third=await send('auto',retry)
+  assert.equal(third.queuedInstead,true)
+  assert.equal((await send('auto',retry)).id,third.id)
+  assert.equal(steers.length,1)
+  assert.equal(steers[0].clientUserMessageId,third.id)
+  const messages=async()=>(await project()).messages.filter(m=>m.delivery).slice(1)
+  assert.deepEqual((await messages()).map(m=>[m.id,m.delivery]),[
+    [first.id,'queued'],[second.id,'scheduled'],[third.id,'scheduled']
+  ])
+  const explicit=await send('steer',randomUUID(),409)
+  assert.match(explicit.error,/原窗口插话/)
+  behavior='denied'
+  await send('auto',randomUUID(),409)
+  assert.doesNotMatch(JSON.stringify(await messages()),/private details/)
+  for(behavior of ['mismatch','disconnect']) {
+    const requestId=randomUUID()
+    const uncertain=await send('auto',requestId)
+    assert.equal(uncertain.queuedInstead,undefined)
+    assert.equal((await send('auto',requestId)).id,uncertain.id)
+  }
+  assert.deepEqual((await messages()).slice(3).map(m=>m.delivery),['failed','failed','unknown','unknown'])
+  assert.equal(steers.length,5)
+  assert.equal(queue.length,1)
+})
+
+test('confirmed, detached and interrupted steers cannot become queued retries',t=>{
+  const home=mkdtempSync(join(tmpdir(),'threads-steer-guard-'))
+  const db=openWorkbench(home)
+  t.after(()=>{db.close();rmSync(home,{recursive:true,force:true})})
+  const {id:projectId,path}=db.state().projects[0]
+  const sessionId=randomUUID()
+  const checked={path,session:{id:sessionId,name:'fixture'}}
+  const apply=action=>db.action(readRequest({projectId,sessionId,requestId:randomUUID(),...action}),{...checked,steerTurn:'turn'})
+  apply({type:'bindCoordinator'})
+  const submit=()=>apply({type:'sendCoordinator',mode:'auto',text:'message'}).id
+  const accepted=submit()
+  db.finishSteer(accepted,'steered')
+  assert.equal(db.queueRejectedSteer(projectId,sessionId,accepted),false)
+  const unknown=submit()
+  db.recoverSteers()
+  assert.equal(db.queueRejectedSteer(projectId,sessionId,unknown),false)
+  const detached=submit()
+  apply({type:'bindCoordinator',sessionId:null})
+  assert.equal(db.queueRejectedSteer(projectId,sessionId,detached),false)
+  assert.deepEqual(db.pending(),[])
+})

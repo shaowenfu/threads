@@ -11,6 +11,24 @@ const defaultSocket = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 
 const unavailable = () => new WorkbenchError(503, '无法连接本机 Codex。请确认同一环境中的 Codex Desktop 正在运行。')
 const unsupported = () => new WorkbenchError(502, '本机 Codex 暂不支持此操作。请检查 Desktop 版本和会话状态。')
 
+// Only definite, pre-admission failures allow an automatic send to be queued.
+// Never pass server diagnostics (which may contain private input) to the page.
+const desktopOnly = '当前轮由 Codex Desktop 单独运行，请在原窗口插话，或改用排队'
+export class SteerRefused extends Error {}
+function rpcError(error:{code?:number;message?:string},steering:boolean) {
+  if (steering) {
+    const message=typeof error.message==='string'?error.message:''
+    if (error.code===-32601) return new SteerRefused('当前 Codex 服务不支持插话，请改用排队')
+    if (error.code===-32600) {
+      if (/^thread not found\b/i.test(message)) return new SteerRefused(desktopOnly)
+      if (/^(no active turn\b|expected (active )?turn (id )?mismatch\b)/i.test(message)) {
+        return new SteerRefused('当前轮已结束或切换，请重新发送')
+      }
+    }
+  }
+  return unsupported()
+}
+
 export type Call = <T>(method:string, params:object) => Promise<T>
 type Page<T> = {data:T[]; nextCursor?:string | null}
 type Session = {id:string; name?:string; cwd:string; source:string; status?:{type:string}}
@@ -29,7 +47,7 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
 
   const ws = new WebSocket('ws+unix:' + path + ':/', {handshakeTimeout:3500, maxPayload:8 * 1024 * 1024, perMessageDeflate:false})
   let serial = 0
-  const waiting = new Map<number, (result:unknown, error?:WorkbenchError) => void>()
+  const waiting = new Map<number, (result:unknown, error?:WorkbenchError | {code?:number;message?:string}) => void>()
   const disconnected = () => {
     observer?.close()
     for (const reject of waiting.values()) reject(null, unavailable())
@@ -46,7 +64,7 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
         return
       }
       if (typeof frame.id !== 'number') return
-      waiting.get(frame.id)?.(frame.result, frame.error ? unsupported() : undefined)
+      waiting.get(frame.id)?.(frame.result, frame.error)
     } catch { ws.terminate() }
   })
   const rpc:Call = <R>(method:string, params:object) => new Promise<R>((accept, reject) => {
@@ -56,7 +74,7 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
     waiting.set(id, (result, error) => {
       waiting.delete(id)
       clearTimeout(timeout)
-      if (error) reject(error)
+      if (error) reject(error instanceof WorkbenchError ? error : rpcError(error,method==='turn/steer'))
       else accept(result as R)
     })
     ws.send(JSON.stringify({id, method, params}))
@@ -183,11 +201,14 @@ export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpd
 
 // A steer belongs to the exact observed turn. Never cancel work, resume the
 // conversation or silently send the message again if the turn changed.
-export async function activeTurn(rpc:Call, threadId:string) {
+export async function activeTurn(rpc:Call, threadId:string, notLoaded=false) {
   const {data:[last]} = await rpc<Page<Turn>>('thread/turns/list',{
     threadId,itemsView:'notLoaded',limit:1,sortDirection:'desc'
   })
   if (!last || !isRunning(last)) throw new WorkbenchError(409,'当前没有进行中的 Codex 对话，请用 Enter 发送')
+  // History from a different app-server process can prove work is ongoing,
+  // but its unfinished "interrupted" record is not a local steering target.
+  if (notLoaded && last.status==='interrupted') throw new SteerRefused(desktopOnly)
   return last.id
 }
 

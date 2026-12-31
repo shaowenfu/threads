@@ -8,6 +8,9 @@ const {chromium} = await import(playwright).catch(cause => {
   throw new Error('Use an installed Playwright module via THREADS_UI_PLAYWRIGHT_MODULE.', {cause})
 })
 const origin = 'http://localhost:43170'
+const rejectedSteer = '请在这轮补充一个检查条件。'
+const steerRejection = '当前轮由 Codex Desktop 单独运行，请在原窗口插话，或改用排队'
+const queuedFallback = '把这一条作为下一轮的任务。'
 const browser = await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
 try {
   const calls = []
@@ -44,6 +47,14 @@ try {
       }
       const project = state.projects.find(p => p.id === action.projectId)
       assert.ok(project)
+      if (action.type === 'sendCoordinator' && project.id === 'existing') {
+        if (action.text === rejectedSteer && action.mode === 'steer') return json({error:steerRejection},409)
+        if (action.text === queuedFallback && action.mode === 'auto') {
+          const id = 'm-' + state.version++
+          project.messages.push({id,kind:'prompt',delivery:'scheduled',sessionName:'Desktop fixture',createdAt:Date.now(),text:action.text})
+          return json({id,queuedInstead:true})
+        }
+      }
       if (action.type === 'createCoordinator' && project.id === 'error') return json({error:'目录不存在，请重新选择。'},409)
       if (action.type === 'editProject') project.path = action.path
       else if (action.type === 'createCoordinator') {
@@ -163,6 +174,31 @@ try {
   await page.locator('#write .explicit-queue').click()
   await page.locator('#timeline .message-plain').getByText('排队测试').waitFor()
   assert.equal(calls.at(-1).mode,'queue')
+
+  const refusedAt = calls.length
+  await composer.fill(rejectedSteer)
+  await composer.press('Control+Enter')
+  await page.locator('#toast').filter({hasText:steerRejection}).waitFor()
+  await page.locator('#write .send:enabled').waitFor()
+  assert.equal(await composer.inputValue(),rejectedSteer)
+  assert.equal(await composer.evaluate(el=>sessionStorage.getItem(el.form.dataset.draft)),rejectedSteer)
+  assert.equal(await page.locator('#timeline .message-plain').getByText(rejectedSteer,{exact:true}).count(),0)
+  assert.deepEqual(calls.slice(refusedAt).map(call=>[call.pathname,call.type,call.sessionId,call.mode,call.text]),
+    [['/api/send','sendCoordinator','fixture-desktop','steer',rejectedSteer]])
+
+  const acceptedAt = calls.length
+  await composer.fill(queuedFallback)
+  await composer.press('Enter')
+  await page.locator('#toast').filter({hasText:/已排队/}).waitFor()
+  const queuedPrompt = page.locator('#timeline .message-plain').getByText(queuedFallback,{exact:true})
+  await queuedPrompt.waitFor()
+  await page.waitForFunction(()=>document.querySelector('#write textarea')?.value === '')
+  assert.equal(await composer.evaluate(el=>sessionStorage.getItem(el.form.dataset.draft)),null)
+  await composer.press('Enter')
+  assert.equal(await queuedPrompt.count(),1)
+  assert.deepEqual(calls.slice(acceptedAt).map(call=>[call.pathname,call.type,call.sessionId,call.mode,call.text]),
+    [['/api/send','sendCoordinator','fixture-desktop','auto',queuedFallback]])
+
   await composer.fill('保留这一段草稿')
   await select('conflict')
   await start()

@@ -23,7 +23,9 @@ npm start
 
 拖动两侧分隔线调整栏宽。双击分隔线或选中后按 Home 恢复默认。浏览器会记住比例，窗口缩小时自动调整，窄屏改用侧滑面板。
 
-中栏默认使用创造模式。**Enter** 在 Codex 正忙时追加到当前轮，空闲时排队。点「排队」可单独发起下一轮。工作模式和已绑定的右栏会话按 **Enter** 排队。**Shift+Enter** 换行。排队中的消息可点「撤回」。在 Codex 中栏点「插话」或按 **Ctrl+Enter**（Mac 用 ⌘+Enter）可补充到当前轮，需要 Desktop 支持 [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn)。插话被拒绝时保留草稿。Claude 和 Antigravity 等待会话空闲后发送。
+中栏默认使用创造模式。**Enter** 优先向当前轮插话。若该轮由其他 Desktop 进程单独运行，工作台会排队并提示。点「排队」可指定下一轮。工作模式和已绑定的右栏会话按 **Enter** 排队。**Shift+Enter** 换行。等待中的消息可点「撤回」。
+
+「插话」或 **Ctrl+Enter**（Mac 用 ⌘+Enter）只发给当前轮。工作台创建的 Coordinator 直接复用启动该轮的连接。绑定已有 Desktop 对话时，只有当前连接的服务持有该轮，才能用 [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn) 追加输入。若由其他进程单独运行，草稿留在网页，可在 Desktop 原窗口插话或点「排队」。投递结果不明时不会自动重发，请先在原会话核对。Claude 和 Antigravity 在空闲时接收排队消息。
 
 右栏支持粘贴图片，可单独发送或配文字。每条最多 4 张 PNG、JPEG、WebP 或 GIF，合计不超过 5 MiB。刷新会清除未发送的图片。提交后图片保存在本机工作台目录中。已接入的子会话收到本机文件路径，需要有读取权限才能看图。
 

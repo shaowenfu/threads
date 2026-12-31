@@ -13,7 +13,7 @@ import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {WorkbenchError, openWorkbench, readRequest, type Delivery} from './workbench-store.ts'
-import {activeTurn, steer, connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
+import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
@@ -225,7 +225,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId,retrySpec(params),contextRef(params.context))
     if (result.changed) changed()
     return {messageId:result.id}
-  },changed,()=>{ store.cli.recover(); changed() })
+  },changed,()=>{ store.cli.recover(); store.recoverSteers(); changed() })
   let checking = false
   const inFlight = new Set<string>()
   async function submitCoordinator(rpc:Call, d:Delivery, text:string,notice=false) {
@@ -238,10 +238,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     try {
       const hint=store.brief.plans.instruction(d.projectId,d.sessionId)
       const queueId = await submit(rpc,d.sessionId,d.messageId,hint+text)
-      if (!closed) store.update(d,{delivery:'queued',queueId})
+      if (!closed && store.update(d,{delivery:'queued',queueId})) return 'queued'
     } catch (error) {
       if (!closed && error instanceof WorkbenchError && error.status === 502) {
         store.update(d,{delivery:'failed',error:'Codex 未接受此消息，请检查原会话和版本。'})
+        return 'failed'
       }
       // Ambiguous disconnects are reconciled by client ID, never resubmitted.
     } finally { inFlight.delete(d.messageId) }
@@ -457,19 +458,28 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       return store.action(request)
     }
     if (action.type === 'sendCoordinator') store.requireUniqueCoordinator(action.sessionId)
-    return connectDesktop(socketPath, async rpc => {
+    // A managed turn must be steered through the connection which started it.
+    // An external Desktop binding is never resumed or taken over here.
+    const owner=action.type==='sendCoordinator' && (action.mode==='auto'||action.mode==='steer')
+      ? leads.owner(action.projectId,action.sessionId) : undefined
+    const send=async (rpc:Call) => {
       const bound=store.coordinatorFor(action.projectId)
       const session = bound?.managed && bound.id===action.sessionId?bound:(await sessions(rpc,path)).find(item => item.id === action.sessionId)
       if (!session) throw new WorkbenchError(409,'当前项目中找不到该 Codex Desktop 会话')
       const native=bound?.managed ? store.leadId(action.projectId,session.id) : session.id
       let steerTurn:string|undefined
+      let queuedInstead=false
       if (action.type==='sendCoordinator') {
-        if(action.mode==='steer' && !native) throw new WorkbenchError(409,'当前没有进行中的对话。')
-        if (native && action.mode==='steer') steerTurn=await activeTurn(rpc,native)
-        if (native && action.mode==='auto' && store.brief.plans.mode(action.projectId)==='create') {
-          // Only fall back before a send. An ambiguous steer must never be replayed.
-          steerTurn=await activeTurn(rpc,native).catch(()=>undefined)
-          if (store.brief.plans.mode(action.projectId)!=='create') steerTurn=undefined
+        const automatic=action.mode==='auto' && store.brief.plans.mode(action.projectId)==='create'
+        if (action.mode==='steer' || automatic) {
+          try {
+            if (!native) throw new WorkbenchError(409,'当前没有进行中的对话')
+            steerTurn=owner?.turnId ?? await activeTurn(rpc,native,'status' in session && session.status==='notLoaded')
+          } catch (error) {
+            if (!automatic) throw error instanceof SteerRefused ? new WorkbenchError(409,error.message) : error
+            queuedInstead=error instanceof SteerRefused
+          }
+          if (automatic && store.brief.plans.mode(action.projectId)!=='create') steerTurn=undefined
         }
       }
       const result = store.action(request,{path,session,steerTurn})
@@ -481,20 +491,30 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
           await steer(rpc,native!,steerTurn,result.id,hint+action.text)
           if (!closed) store.finishSteer(result.id,'steered')
         } catch (error) {
-          const refused = error instanceof WorkbenchError && error.status === 502
+          const refused = error instanceof SteerRefused || (error instanceof WorkbenchError && error.status===502)
+          const reason = error instanceof SteerRefused ? error.message : 'Codex 未接受插话，请改用排队发送'
           if (!closed) {
-            if (refused) store.finishSteer(result.id,'failed','Codex 未接受插话，请改用排队发送。')
+            if (action.mode==='auto' && error instanceof SteerRefused &&
+                store.queueRejectedSteer(action.projectId,session.id,result.id)) {
+              return {...result,queuedInstead:true}
+            }
+            if (refused) store.finishSteer(result.id,'failed',reason+'。')
             else store.finishSteer(result.id,'unknown','无法确认插话结果，请在原会话核实。')
             changed()
           }
-          if (refused) throw new WorkbenchError(409,'当前轮已结束或 Desktop 不支持插话，请改用排队发送')
+          if (refused) throw new WorkbenchError(409,reason)
         }
         return result
       }
       const d = store.pending().find(row => row.messageId === result.id)!
-      if (d.delivery === 'sending') await submitCoordinator(rpc,d,action.text)
-      return result
-    })
+      const delivery=d.delivery==='sending' ? await submitCoordinator(rpc,d,action.text) : d.delivery
+      if (queuedInstead && delivery==='failed') {
+        changed()
+        throw new WorkbenchError(409,'当前轮无法插话，Codex 也未接受排队请求')
+      }
+      return queuedInstead && (delivery==='scheduled'||delivery==='queued') ? {...result,queuedInstead:true} : result
+    }
+    return owner ? send(owner.rpc) : connectDesktop(socketPath,send)
   }
 
   const server = createServer(async (request, response) => {
@@ -565,8 +585,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       }
       if (request.method === 'POST' && (path === '/api/action' || path === '/api/send' || path === '/api/action/images')) {
         const action = await readJson(request, response, path === '/api/action/images' ? 7*1024*1024 : maxRequestBytes)
-        const {id, changed:updated} = await act(action)
-        sendJson(response, 200, {id})
+        const result = await act(action)
+        const {id,changed:updated}=result
+        sendJson(response,200,{id,...('queuedInstead' in result && result.queuedInstead ? {queuedInstead:true} : {})})
         if (updated) changed()
         return
       }

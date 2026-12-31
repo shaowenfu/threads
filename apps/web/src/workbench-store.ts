@@ -832,6 +832,28 @@ export function openWorkbench(home: string) {
     receipt,
     checkCoordinatorBinding,hasCoordinatorConflict,requireUniqueCoordinator,
     bindings: () => (bindings.all() as Binding[]).filter(b=>!hasCoordinatorConflict(b.projectId,b.sessionId)),
+    recoverSteers() {
+      transaction(()=>{
+        const {changes}=db.prepare(`UPDATE deliveries SET delivery='unknown',error='工作台重启前未收到插话回执，请在原会话核实。'
+          WHERE source='steer' AND delivery='steering'`).run()
+        if (changes) db.exec('UPDATE state SET version=version+1')
+      })
+    },
+    queueRejectedSteer(projectId:string,sessionId:string,id:string) {
+      return transaction(()=>{
+        // Retain the same message, FIFO position and request receipt. A late
+        // response cannot move a confirmed steer or follow a changed binding.
+        if (coordinatorFor(projectId)?.id!==sessionId || hasCoordinatorConflict(projectId,sessionId)) return false
+        const scheduled=pending.all().filter(row=>row.sessionId===sessionId && row.delivery==='scheduled')
+        if (scheduled.length>=12) return false
+        const {changes}=db.prepare(`UPDATE deliveries SET delivery='scheduled',source=NULL,turn_id=NULL,error=NULL
+          WHERE message_id=? AND session_id=? AND source='steer' AND delivery='steering'
+            AND EXISTS (SELECT 1 FROM messages WHERE id=deliveries.message_id AND project_id=? AND thread_id IS NULL)`)
+          .run(id,sessionId,projectId)
+        if (changes) db.exec('UPDATE state SET version=version+1')
+        return !!changes
+      })
+    },
     finishSteer(id:string, delivery:'steered'|'unknown'|'failed', error?:string) {
       transaction(() => {
         if (finishSteer.run(delivery,error ?? null,id).changes) db.exec('UPDATE state SET version=version+1')

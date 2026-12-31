@@ -61,7 +61,7 @@ export async function codexCapabilities(rpc:Call) {
   return {models,available:limits?.ordinaryUsageAllowed??null,windows,asOf:Date.now()}
 }
 
-type TurnHooks = {delegate?:Delegate;manage?:(action:string,threadId:string,requestId:string,state?:string,reason?:string)=>unknown;started?:(turnId:string)=>void}
+type TurnHooks = {delegate?:Delegate;manage?:(action:string,threadId:string,requestId:string,state?:string,reason?:string)=>unknown;started?:(turnId:string,rpc:Call)=>void}
 export function codexRunner(socket:string|undefined) {
   // Cache per workbench, never across servers. The explicit capabilities
   // endpoint still reads fresh data. Do not cache a denial or unknown result.
@@ -161,7 +161,7 @@ export function codexRunner(socket:string|undefined) {
         ...(job.effort!=='default'?{effort:job.effort}:{}),input:[{type:'text',text:job.text,text_elements:[]}]})
       turnId=started.turn?.id
       if (!turnId) throw nativeError()
-      hooks.started?.(turnId)
+      hooks.started?.(turnId,rpc)
       const cancel=()=>{void rpc('turn/interrupt',{threadId,turnId}).catch(()=>{});finish()}
       signal.addEventListener('abort',cancel,{once:true})
       try {

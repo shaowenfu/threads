@@ -23,7 +23,9 @@ Choose **… → 删除项目** next to a project and enter its exact name. Acti
 
 Drag a column divider to resize the workbench. Double-click it or press Home while focused to reset it. Widths adapt to the window and the browser remembers your choices. Narrow screens use slide-out panels.
 
-In the default creative mode, **Enter** adds input to an active Codex turn or queues it when idle. Click **排队** to explicitly queue a new turn. In work mode and bound child conversations, **Enter** queues a message. **Shift+Enter** inserts a line break. Click **撤回** to withdraw a waiting message. In the Codex center pane, **插话** or **Ctrl+Enter** (⌘+Enter on Mac) adds input to the active turn. This requires Desktop support for [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn). A refusal leaves the draft in place. Claude and Antigravity wait for an idle session.
+In creative mode, **Enter** tries to add input to the active Codex turn. If Desktop owns the turn in a different process, the web page queues the message and tells you. Use **排队** for the next turn. In work mode and bound child conversations, **Enter** queues a message. **Shift+Enter** inserts a line break. Use **撤回** to withdraw a waiting message.
+
+**插话** or **Ctrl+Enter** (⌘+Enter on Mac) targets only the current turn. A workbench-created Coordinator uses the connection that started that turn. An existing Desktop chat can accept [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn) only if the connected server controls that turn. If a separate Desktop process owns it, the draft stays in the browser. Use the original window for immediate input or choose **排队**. Threads never retries an uncertain delivery. Check Desktop before sending it again. Claude and Antigravity wait for an idle session.
 
 Paste images in the right-hand input, with or without text. Each message can include up to four PNG, JPEG, WebP or GIF images totaling 5 MiB. Unsent images stay in this tab until reload. Submitted images remain in the private workbench directory. A connected child receives local file paths and needs read access to view them.
 

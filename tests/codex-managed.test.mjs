@@ -49,6 +49,13 @@ async function fixture(t) {
         jobs.push({role,key,...p})
         return ok({thread:{cwd:p.cwd,id:flags.wrong?randomUUID():key},model:p.model??'test-sol',sandbox:{type:role?'readOnly':'workspaceWrite',networkAccess:false}})
       }
+      if(method==='turn/steer') {
+        assert.equal(client,flags.owner.client)
+        assert.equal(p.threadId,flags.owner.threadId)
+        assert.equal(p.expectedTurnId,flags.owner.turnId)
+        flags.steers.push(p)
+        return ok({turnId:p.expectedTurnId})
+      }
       if(method==='turn/interrupt') {interrupts.push(p);return ok({})}
       if(method!=='turn/start') return ok({data:[]})
       const turnId=randomUUID()
@@ -56,6 +63,13 @@ async function fixture(t) {
       turns.push({turnId,role,...p})
       const post=(method,data,request)=>send({method,id:request,params:{threadId:p.threadId,turnId,...data}})
       ok({turn:{id:turnId}})
+      if(role && flags.holdLeader) {
+        flags.owner={client,turnId,threadId:p.threadId,finish(){
+          post('item/completed',{item:{type:'agentMessage',phase:'final_answer',text:'combined'}})
+          post('turn/completed',{turn:{id:turnId,status:'completed'}})
+        }}
+        return
+      }
       if(!role && flags.pause) return
       if(role && turns.length===1) {
         const tool={tool:'threads_delegate',callId:'repeat',arguments:{title:'new module',agent:'codex-cli',goal:'create a module',mode:'workspace',difficulty:'routine'}}
@@ -235,4 +249,27 @@ test('a restarted lead sees waiting members and delegates back to their original
   assert.ok(prompt.includes(threadId))
   assert.match(prompt,/waiting_user.*Please confirm/)
   assert.doesNotMatch(prompt,/private command|task-workspaces/)
+})
+
+test('managed Coordinator steers through the owning connection even before history is available',async t=>{
+  const f=await fixture(t)
+  f.flags.holdLeader=true
+  f.flags.steers=[]
+  await f.ask('original')
+  const project=await wait(f.state,p=>p.messages.some(m=>m.delivery==='running'))
+  for (const mode of ['auto','steer']) {
+    const data={mode,sessionId:project.coordinator.id,text:mode,requestId:randomUUID()}
+    const id=await f.act('sendCoordinator',data)
+    assert.equal(await f.act('sendCoordinator',data),id)
+    assert.equal(f.flags.steers.at(-1).clientUserMessageId,id)
+    assert.equal(f.flags.steers.at(-1).input[0].text,mode)
+  }
+  assert.equal(f.flags.steers.length,2)
+  assert.equal(f.turns.length,1)
+  f.flags.owner.finish()
+  const after=await wait(f.state,p=>p.messages.some(m=>m.delivery==='answered'))
+  assert.equal(after.messages.filter(m=>m.delivery==='steered').length,2)
+  assert.equal(after.messages.filter(m=>m.text==='combined').length,1)
+  await assert.rejects(f.act('sendCoordinator',{sessionId:project.coordinator.id,text:'late',mode:'steer'}),/当前没有/)
+  assert.equal(f.turns.length,1)
 })

@@ -218,6 +218,7 @@ async function change(type, details, projectIdForSend = projectId, pictureKeys) 
   }
   await refresh()
   pending.delete(key)
+  if (result.queuedInstead && projectIdForSend===projectId) notify('这一轮无法插话，消息已排队。')
   return result.id
 }
 function select(id, child = null, reveal = false) {
@@ -700,7 +701,7 @@ function updateSendButton(area) {
   send.disabled = (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
   form.querySelectorAll('.send-option').forEach(button => {button.disabled = send.disabled})
   send.title = status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
-    : send.value === 'auto' ? 'Enter 发送，忙碌时插话，Shift + Enter 换行'
+    : send.value === 'auto' ? 'Enter 优先插话，当前轮无法接收时排队。Ctrl + Enter 只插话，Shift + Enter 换行'
       : coordinator || sessionId ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
 }
 function updateComposer(area) {
