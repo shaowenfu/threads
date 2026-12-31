@@ -23,7 +23,11 @@ npm start
 
 Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App Server](https://developers.openai.com/codex/app-server/) 本机接口。需要支持 [Codex 消息队列](https://developers.openai.com/codex/cli/reference/#codex-queue)和消息编号。Threads 不启动第二个 Codex 进程，也不会在另一进程中恢复同一会话。消息还在排队时可以撤回。若一直排队，请在 Desktop 中打开原会话，未加载的会话不保证自动唤醒。
 
-工作台只保存绑定的会话编号、标题、从网页发出的消息和匹配的最终回复，不同步 Desktop 历史。修改项目目录会解除绑定。请在可信的本机环境使用。
+中栏也会显示你在 Desktop 发送的消息和 Codex 的最终回复。首次同步所选会话最近 10 轮，页面打开时每 3 秒检查一次更新，中断后最多补齐最近 100 轮。需要 Desktop 支持读取对话摘要。工具日志和中间推理不进入时间线。相同内容发两次会保留两条，从网页发送的消息只显示一次。
+
+绑定信息和同步的消息保存在本机。更换或解除绑定会清除从 Desktop 导入的消息，修改项目目录也会解除绑定。网页发出的消息、对应回复和本地记录仍保留在原项目。请在可信的本机环境使用。
+
+紧凑时间线支持 Markdown 表格、列表、引用、链接、公式和代码高亮。可以复制代码、文稿或原始 Markdown。点击项目内的图片或支持的 Desktop 图片附件可放大预览。支持 5 MiB 以内的 PNG、JPEG、GIF 和 WebP。外部图片显示为链接，渲染所需的库全部由本机提供。
 
 不同标签页会自动同步。项目、消息和任务状态默认保存在 `~/.threads-local/workbench/workbench.sqlite`，重启后仍保留。可通过 `THREADS_HOME` 指定其他私有目录的绝对路径。输入中的草稿只保留在当前浏览器标签页。
 

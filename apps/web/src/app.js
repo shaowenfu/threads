@@ -1,3 +1,5 @@
+import {mediaUrl, renderMessage} from '/rich.js'
+
 const $ = selector => document.querySelector(selector)
 const app = $('#app'), modal = $('#modal')
 const icon = name => `<svg aria-hidden="true"><use href="/icons.svg#${name}"/></svg>`
@@ -15,7 +17,7 @@ const deliveryLabels = {
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
-const coordinatorScope = '工作台仅显示从网页发出的消息及其对应回复。'
+const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新，工具记录不显示。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 function stamp(time) {
@@ -119,58 +121,86 @@ function render() {
     ${project.branch ? `<span>·</span><button data-action="edit">${icon('branch')}${text(project.branch)}</button>` : ''}`
   const entries = project.messages.filter(m => !m.threadId || m.kind !== 'message')
   $('#center').classList.toggle('empty', !entries.length)
-  feed($('#timeline'), entries)
   composer($('#write'))
+  feed($('#timeline'), entries)
   renderWorkers()
   connection(connected)
 }
 function feedEntry(m) {
+  const template = document.createElement('template')
   if (m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply') {
     const prompt = m.kind === 'prompt'
     const reply = m.kind === 'reply'
+    const desktop = m.source === 'desktop'
     const session = m.sessionName ? 'Codex Desktop · ' + m.sessionName : 'Codex Desktop'
+    const author = reply ? 'Codex' : prompt && desktop ? '我 · Desktop' : '我'
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
-    return `<article class="note${reply ? ' reply' : ''}" data-entry="${esc(m.id)}">
-      <div class="line"><strong class="truncate">${esc(reply ? session : '我')}</strong>${stamp(m.createdAt)}${button('copy','copy','复制',m.id)}</div>
-      <div class="bubble">${esc(m.text)}</div>
-      ${prompt ? `<div class="delivery" data-delivery="${delivery}">
+    const sent = prompt && (!desktop || m.delivery)
+    template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
+      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || desktop ? session : author)}">${author}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原始 Markdown',m.id)}</div>
+      <div class="bubble rich-message"></div>
+      ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
         <span>${deliveryLabels[delivery]}</span>
         ${delivery === 'queued' ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
       </div>` : ''}
-      ${prompt && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
+      ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
+    </article>`
+    template.content.querySelector('.rich-message').append(renderMessage(m))
+  } else {
+    const t = project.threads.find(t => t.id === m.threadId)
+    template.innerHTML = `<article class="event" data-entry="${esc(m.id)}">
+      ${t ? `<button data-action="thread" data-id="${esc(t.id)}">${status(t)}<small>${verbs[m.kind]}</small>${text(t.title)}${icon('back')}</button>` : text(m.text)}
+      ${stamp(m.createdAt)}
     </article>`
   }
-  const t = project.threads.find(t => t.id === m.threadId)
-  return `<article class="event" data-entry="${esc(m.id)}">
-    <div class="line"><img src="/icon.svg" width="19" height="19" alt=""><strong>Coordinator</strong>${stamp(m.createdAt)}</div>
-    <button data-action="thread" data-id="${t.id}">${status(t)}<small>${verbs[m.kind]}</small>${text(t.title)}${icon('back')}</button>
-  </article>`
+  return template.content.firstElementChild
 }
 const feedEntries = new WeakMap()
+function needsUpdate(message, before) {
+  return message.kind !== before.kind || message.source !== before.source || message.createdAt !== before.createdAt ||
+    message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
+    message.text !== before.text || JSON.stringify(message.attachments) !== JSON.stringify(before.attachments) ||
+    JSON.stringify(message.media) !== JSON.stringify(before.media)
+}
 function feed(el, entries) {
   const sameProject = el.dataset.project === projectId
   const atEnd = !sameProject || el.scrollHeight - el.scrollTop - el.clientHeight < 60
-  const previous = feedEntries.get(el) || []
-  const append = sameProject && previous.length <= entries.length &&
-    previous.every((message, i) => message.id === entries[i].id)
-  const start = append ? previous.length : 0
-  el.dataset.project = projectId
-  feedEntries.set(el, entries)
-  if (append) {
-    for (let i = 0; i < start; i++) {
-      const m = entries[i], before = previous[i]
-      if (m.kind !== 'prompt' && m.kind !== 'reply') continue
-      if (m.delivery !== before.delivery || m.error !== before.error ||
-          m.sessionName !== before.sessionName || m.text !== before.text) {
-        el.children[i].outerHTML = feedEntry(m)
-      }
-    }
-  } else {
-    el.replaceChildren()
+  const previous = sameProject ? feedEntries.get(el) || new Map() : new Map()
+  const next = new Map()
+  for (const message of entries) {
+    if (!next.has(message.id)) next.set(message.id, message)
   }
-  if (entries.length > start) el.insertAdjacentHTML('beforeend', entries.slice(start).map(feedEntry).join(''))
+
+  const scrollTop = el.scrollTop
+  const viewport = el.getBoundingClientRect()
+  const anchor = atEnd ? null : Array.from(el.children).find(item =>
+    next.has(item.dataset.entry) && item.getBoundingClientRect().bottom > viewport.top)
+  const offset = anchor?.getBoundingClientRect().top
+  for (const item of Array.from(el.children)) {
+    if (!sameProject || !next.has(item.dataset.entry)) item.remove()
+  }
+  let cursor = el.firstElementChild
+  let nextAnchor
+  for (const [id, message] of next) {
+    const before = previous.get(id)
+    let item = before?.node
+    if (!item || needsUpdate(message, before.message)) {
+      const replacement = feedEntry(message)
+      if (item === cursor) cursor = item.nextElementSibling
+      item?.remove()
+      item = replacement
+    }
+    if (item !== cursor) el.insertBefore(item, cursor)
+    cursor = item.nextElementSibling
+    next.set(id, {message, node: item})
+    if (anchor?.dataset.entry === id) nextAnchor = item
+  }
+  el.dataset.project = projectId
+  feedEntries.set(el, next)
   if (atEnd) el.scrollTop = el.scrollHeight
+  else if (nextAnchor) el.scrollTop += nextAnchor.getBoundingClientRect().top - offset
+  else el.scrollTop = scrollTop
 }
 function composer(el, id = '') {
   const dest = project.threads.find(t => t.id === target)
@@ -186,7 +216,7 @@ function composer(el, id = '') {
         <div class="target"></div>
         <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
         <div class="tools">
-          ${main ? button('create','plus','创建子会话') + button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
+          ${main ? button('create','plus','创建子会话') + button('mention','at','指定子会话') + button('split','fork','拆分任务') + '<span class="rule"></span>' : ''}
           ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
             : `<span class="mode local-mode">${icon('pc')}本地记录</span>`}
           <button class="send" type="submit">${icon('arrow')}</button>
@@ -345,7 +375,7 @@ function search() {
     for (const p of state.projects) {
       const add = (label, description, id = '', message = '') => {
         if (matches.length === 60 || !label.toLocaleLowerCase().includes(term)) return
-        matches.push(`<button data-action="result" data-id="${p.id}" data-child="${id}" data-entry="${message}">
+        matches.push(`<button data-action="result" data-id="${esc(p.id)}" data-child="${esc(id)}" data-entry="${esc(message)}">
           ${icon(message || id ? 'thread' : 'folder')}<span>${text(label)}<small>${esc(description)}</small></span></button>`)
       }
       add(p.name, p.environment)
@@ -478,12 +508,12 @@ async function handle(action, el) {
     case 'search': search(); break
     case 'history':
       dialog('项目动态', `<div class="results">${project.messages.toReversed().slice(0,100).map(m => `
-        <button data-action="result" data-id="${projectId}" data-child="${m.threadId || ''}" data-entry="${m.id}">
+        <button data-action="result" data-id="${esc(projectId)}" data-child="${esc(m.threadId)}" data-entry="${esc(m.id)}">
           ${icon(m.threadId ? 'thread' : 'layers')}${text((verbs[m.kind] || '') + ' ' + m.text)}${stamp(m.createdAt)}</button>`).join('') || '<p class="hint">还没有项目动态</p>'}</div>`)
       break
     case 'result': {
       select(id, child || null)
-      const item = entry && app.querySelector(`[data-entry="${entry}"]`)
+      const item = entry && app.querySelector(`[data-entry="${CSS.escape(entry)}"]`)
       if (item) {
         item.scrollIntoView({block:'center'})
         item.classList.remove('highlight')
@@ -516,6 +546,25 @@ async function handle(action, el) {
       await navigator.clipboard.writeText(project.messages.find(m => m.id === id).text)
       notify('已复制')
       break
+    case 'copy-code':
+      await navigator.clipboard.writeText(el.closest('.code-block').querySelector('code').textContent)
+      notify('已复制代码')
+      break
+    case 'copy-writing':
+      await navigator.clipboard.writeText(el.closest('.writing-block').querySelector('.writing-content').innerText)
+      notify('已复制文稿')
+      break
+    case 'preview-image': {
+      const image = el.querySelector('img')
+      if (!mediaUrl(image?.getAttribute('src'))) break
+      dialog('图片预览', '')
+      modal.className = 'image-preview'
+      const preview = document.createElement('img')
+      preview.src = image.src
+      preview.alt = image.alt
+      modal.append(preview)
+      break
+    }
   }
 }
 

@@ -11,7 +11,7 @@ const defaultSocket = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 
 const unavailable = () => new WorkbenchError(503, '无法连接本机 Codex。请确认同一环境中的 Codex Desktop 正在运行。')
 const unsupported = () => new WorkbenchError(502, '本机 Codex 暂不支持此操作。请检查 Desktop 版本和会话状态。')
 
-type Call = <T>(method:string, params:object) => Promise<T>
+export type Call = <T>(method:string, params:object) => Promise<T>
 type Page<T> = {data:T[]; nextCursor?:string | null}
 type Session = {id:string; name?:string; cwd:string; source:string; status?:{type:string}}
 type Item = {type:string; clientId?:string; text?:string; phase?:string}

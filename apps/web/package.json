@@ -4,7 +4,11 @@
   "type": "module",
   "description": "显示项目、会话、在线状态和消息，提供人工管理入口。",
   "dependencies": {
+    "@highlightjs/cdn-assets": "11.13.0",
     "@threads/protocol": "*",
+    "dompurify": "3.4.17",
+    "katex": "0.16.47",
+    "marked": "18.1.1",
     "ws": "8.23.2"
   },
   "devDependencies": {

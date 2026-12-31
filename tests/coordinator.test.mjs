@@ -64,6 +64,22 @@ test('Desktop binding scopes each queue entry and reply to an existing conversat
       assert.equal(params.queuedSubmissionId,queue[0].id)
       queue.shift()
       result={deleted:true}
+    } else if (method==='thread/turns/list' && params.itemsView==='summary') {
+      assert.equal(params.threadId,sessionId)
+      assert.equal(params.deferImages,true)
+      result={data:current ? [
+        {id:'match',items:[
+          {id:'u',type:'userMessage',clientId:current.clientUserMessageId,content:[{type:'text',text:send.text}]},
+          {id:'a',type:'agentMessage',phase:'final_answer',text:'对应的回复'}
+        ]},
+        {id:'native',startedAt:1,items:[
+          {id:'p',type:'userMessage',content:[{type:'text',text:'来自桌面'},{type:'image'}]},
+          {id:'r',type:'agentMessage',phase:'final_answer',text:'**桌面回复**'}
+        ]}
+      ] : []}
+    } else if (method==='thread/images/read') {
+      assert.deepEqual(params,{threadId:sessionId,turnId:'native',itemId:'p',index:0})
+      result={url:'data:image/png;base64,iVBORw0KGgo='}
     } else if (method==='thread/turns/list') {
       assert.equal(params.itemsView,'notLoaded')
       result={data:[{id:'other',status:'completed'},{id:'match',status:'completed'}]}
@@ -110,16 +126,24 @@ test('Desktop binding scopes each queue entry and reply to an existing conversat
   await once(service.server,'close')
   origin = await listen()
   assert.equal((await project()).coordinator.id,sessionId)
-  for (let i=0;i<60 && (await project()).messages.at(-1).kind!=='reply';i++) await wait(100)
+  for (let i=0;i<60 && !(await project()).messages.some(m=>m.source==='desktop');i++) await wait(100)
   const restored=await project()
   assert.equal(restored.messages.at(-2).delivery,'answered')
   assert.equal(restored.messages.at(-1).kind,'reply')
   assert.equal(restored.messages.at(-1).text,'对应的回复')
+  assert.equal(restored.messages.filter(m=>m.text==='对应的回复').length,1)
+  const native = restored.messages.filter(m=>m.source==='desktop')
+  assert.deepEqual(native.map(m=>m.text),['来自桌面','**桌面回复**'])
+  const imagePath = native[0].attachments[0].url
+  assert.match(imagePath,/^\/api\/media\/[0-9a-f]{64}$/u)
+  assert.equal((await fetch(origin+imagePath)).headers.get('content-type'),'image/png')
   assert.equal(JSON.stringify(restored).includes('PRIVATE'),false)
   assert.equal(submissions,2)
   assert.ok(!requests.some(m=>['thread/start','thread/resume','turn/start','turn/steer'].includes(m)))
   await post({type:'editProject',name:'工作区',path:home})
   assert.equal((await project()).coordinator,null)
+  assert.equal((await project()).messages.some(m=>m.source==='desktop'),false)
+  assert.equal((await fetch(origin+imagePath)).status,404)
 })
 
 test('an in-progress Desktop turn observed from a different server is not a failed turn', async () => {

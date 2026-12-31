@@ -23,7 +23,11 @@ In WSL, click the mode button below the center input and select an existing Code
 
 Threads connects only to the existing Codex [App Server](https://developers.openai.com/codex/app-server/) Unix socket under `CODEX_HOME` (default `~/.codex`). It requires support for the [Codex queue](https://developers.openai.com/codex/cli/reference/#codex-queue) and matching user message IDs. Threads never starts another Codex process or resumes the conversation in a second process. A queued message can be withdrawn while waiting. If it stays queued, open the conversation in Desktop. Delivery to an unloaded conversation and automatic wake-up are not guaranteed.
 
-Threads stores only the selected conversation ID and name, prompts from this workbench and their matched final replies. It does not mirror Desktop history. Project bindings are cleared if the project directory changes. Use the workbench on a trusted local machine.
+The center column also shows messages sent from Desktop and final replies. The first sync reads the last 10 turns of the selected conversation. While the page is open, Threads checks for updates every three seconds. After a pause it can catch up on up to 100 turns. This requires Desktop support for turn summaries. Tool logs and intermediate reasoning stay out of the timeline. Sending the same text twice preserves both messages, and a message sent from the web appears only once.
+
+Threads stores the binding and synced messages locally. Changing or removing the binding clears the imported messages. Changing the project directory also removes the binding. Web submissions, their replies and local notes stay in the project. Use the workbench on a trusted local machine.
+
+The compact timeline renders Markdown tables, lists, quotes, links, math and highlighted code. Copy code, a writing block or the original Markdown. Click a project image or supported Desktop attachment to enlarge it. Image previews support PNG, JPEG, GIF and WebP up to 5 MiB. External images appear as links. All rendering libraries are served locally.
 
 Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
 

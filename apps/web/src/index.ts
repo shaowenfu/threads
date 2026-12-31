@@ -6,16 +6,25 @@ import {homedir} from 'node:os'
 import {join} from 'node:path'
 import {WorkbenchError, openWorkbench, readRequest} from './workbench-store.ts'
 import {connectDesktop, inspectDelivery, sessions, submit, withdraw} from './codex-desktop.ts'
+import {history} from './desktop-history.ts'
+import {createMedia} from './media.ts'
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/rich.js', ['rich.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']],
   ['/icons.svg', ['icons.svg', 'image/svg+xml']],
   ['/art.svg', ['art.svg', 'image/svg+xml']],
 ])
+for (const [path, location] of [
+  ['marked', new URL('marked.umd.js', import.meta.resolve('marked')).href],
+  ['purify', new URL('purify.min.js', import.meta.resolve('dompurify')).href],
+  ['highlight', import.meta.resolve('@highlightjs/cdn-assets/highlight.min.js')],
+  ['katex', new URL('katex.min.js', import.meta.resolve('katex')).href],
+]) assets.set('/vendor/' + path + '.js', [location, 'text/javascript; charset=utf-8'])
 const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const maxRequestBytes = 256 * 1024
 
@@ -93,20 +102,26 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
 export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
   socketPath?:string) {
   const store = openWorkbench(home)
+  const media = createMedia(socketPath)
   const subscribers = new Set<ServerResponse>()
   function notifySubscribers(frame: string) {
     for (const subscriber of subscribers) {
       if (!subscriber.write(frame)) subscriber.destroy()
     }
   }
-  const changed = () => notifySubscribers('data: change\n\n')
+  const changed = () => {
+    media.invalidate()
+    notifySubscribers('data: change\n\n')
+  }
   let closed = false
   let checking = false
   const inFlight = new Set<string>()
+  let lastRead = 0
   async function reconcile() {
     if (closed || checking) return
     const pending = store.pending().filter(d => !inFlight.has(d.messageId))
-    if (!pending.length) return
+    const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
+    if (!pending.length && !bindings.length) return
     checking = true
     try {
       await connectDesktop(socketPath, async rpc => {
@@ -114,6 +129,16 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
           if (closed) return
           const update = await inspectDelivery(rpc,d)
           if (!closed && update && store.update(d,update)) changed()
+        }
+        if (bindings.length) lastRead = Date.now()
+        for (const binding of bindings) {
+          if (closed) return
+          try {
+            const snapshot = await history(rpc,binding)
+            if (!closed && snapshot && store.sync(binding,snapshot)) changed()
+          } catch {
+            // One unavailable conversation must not stop the remaining projects.
+          }
         }
       })
     } catch {
@@ -178,14 +203,20 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         return
       }
       if (request.method === 'GET' && path === '/api/state') {
-        sendJson(response, 200, store.state())
+        sendJson(response, 200, media.present(store.state()))
+        return
+      }
+      if (request.method === 'GET' && /^\/api\/media\/[0-9a-f]{64}$/u.test(path)) {
+        const image = await media.read(path)
+        response.writeHead(200, {'Content-Type':image.mime, 'Content-Length':image.bytes.length})
+        response.end(image.bytes)
         return
       }
       if (request.method === 'POST' && path === '/api/action') {
         const action = await readJson(request, response)
-        const {id, changed} = await act(action)
+        const {id, changed:updated} = await act(action)
         sendJson(response, 200, {id})
-        if (changed) notifySubscribers('data: change\n\n')
+        if (updated) changed()
         return
       }
       if (request.method === 'GET' && path === '/api/events') {
@@ -193,6 +224,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         response.on('close', () => subscribers.delete(response))
         subscribers.add(response)
         response.write(': connected\n\n')
+        if (!lastRead || Date.now()-lastRead > 3000) void reconcile()
         return
       }
       const asset = assets.get(path)

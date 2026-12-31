@@ -3,6 +3,8 @@
   --paper: #fff; --sidebar: #f7f8fa; --soft: #f4f5f9; --hover: #edeff4;
   --ink: #1a1d27; --low: #596170; --muted: #788091; --line: #e7e9ee; --edge: #dbdfe8;
   --accent: #4d55db; --chosen: #e9ecff; --blue: #515ce6; --green: #20ad79;
+  --syntax-comment: #5d687a; --syntax-keyword: #7f3699; --syntax-string: #18704b;
+  --syntax-number: #9b4b17; --syntax-name: #285caa;
   --shadow: 0 8px 28px #2738680c, 0 2px 5px #1c275109;
   font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Droid Sans Fallback", sans-serif;
   color: var(--ink); background: var(--paper); -webkit-font-smoothing: antialiased;
@@ -12,6 +14,8 @@
   --paper: #1d1e25; --sidebar: #17181e; --soft: #262832; --hover: #2d2f39;
   --ink: #f0f1f7; --low: #bcc1d0; --muted: #949bb0; --line: #31333f; --edge: #404354;
   --accent: #a5acff; --chosen: #32365e; --blue: #6972ff; --shadow: 0 8px 32px #0002;
+  --syntax-comment: #a2abba; --syntax-keyword: #e5a7ff; --syntax-string: #a1dbb4;
+  --syntax-number: #f9bd8b; --syntax-name: #9ec9ff;
 }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--edge) transparent }
 body, h1, h2, p { margin: 0 }
@@ -76,7 +80,7 @@ h1 { font-size: clamp(25px, 2.1vw, 34px); line-height: 1.45; font-weight: 620; l
 #context { margin: 9px auto 29px; display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--muted) }
 #context button { padding: 2px 4px; gap: 6px; font-size: 13px; max-width: 44% }
 #context svg { width: 15px; height: 15px }
-#write, #timeline { width: min(100%, 800px); margin-inline: auto }
+#write, #timeline { width: min(100%, 860px); margin-inline: auto }
 .empty #write { max-width: 740px }
 .composer { border: 1px solid var(--edge); border-radius: 19px; background: var(--paper); padding: 17px 13px 12px 16px; box-shadow: var(--shadow); transition: border-color .2s, box-shadow .2s }
 .composer:focus-within { border-color: #929af5; box-shadow: 0 0 0 3px #6972ff0d, var(--shadow) }
@@ -133,19 +137,76 @@ time { font-size: 12px; color: var(--muted); white-space: nowrap; font-weight: 4
 h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 .detail-head .line { font-size: 12px; color: var(--low); margin-top: 10px }
 .detail-head .secondary { margin-left: auto; font-size: 12px; padding: 4px 9px }
-.timeline { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 4px; scroll-padding-block: 25px }
-.timeline article { animation: grow .25s ease; margin-bottom: 24px }
+.timeline { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; padding: 14px 4px; scroll-padding-block: 14px }
+.timeline > article { margin-bottom: 15px }
+.timeline > article:last-child { margin-bottom: 0 }
 @keyframes grow { from { opacity: 0; transform: translateY(6px) } }
-.timeline strong { font-weight: 550; font-size: 13px }
-.timeline .line { margin-bottom: 5px }
-.note .line { justify-content: flex-end }
-.note .icon { order: -1; width: 23px; height: 23px; opacity: .55 }
-.note .icon svg { width: 14px }
-.bubble { margin-left: auto; width: fit-content; max-width: 88%; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.75; padding: 10px 16px; border-radius: 16px 4px 16px 16px; background: var(--soft) }
-.reply .line { justify-content: flex-start }
+.entry-meta { gap: 6px; margin-bottom: 2px; justify-content: flex-end; color: var(--low) }
+.entry-meta strong, .entry-meta time { font-size: 11px }
+.note .icon { order: -1; width: 21px; height: 21px; opacity: .72 }
+.note .icon svg { width: 13px }
+.bubble { margin-left: auto; width: fit-content; max-width: 91%; padding: 7px 12px; border-radius: 12px 4px 12px 12px; background: var(--soft) }
+.reply .entry-meta { justify-content: flex-start }
 .reply .icon { order: 0 }
-.reply .bubble { margin-inline: 0 auto; border: 1px solid var(--line); border-radius: 4px 16px 16px; background: var(--paper) }
-.delivery { display: flex; justify-content: flex-end; align-items: baseline; gap: 8px; margin-top: 5px; color: var(--low); font-size: 12px }
+.reply .bubble { width: 100%; max-width: 100%; margin-inline: 0; padding: 0; border-radius: 0; background: none }
+.rich-message { line-height: 1.58; overflow-wrap: anywhere; user-select: text }
+.rich-message > :first-child, .writing-content > :first-child { margin-top: 0 }
+.rich-message > :last-child, .writing-content > :last-child { margin-bottom: 0 }
+.rich-message p, .rich-message ul, .rich-message ol, .rich-message blockquote { margin: 0 0 .55em }
+.rich-message h1, .rich-message h2, .rich-message h3, .rich-message h4, .rich-message h5, .rich-message h6 {
+  margin: 1em 0 .35em; font-size: 1em; line-height: 1.35; font-weight: 650; letter-spacing: normal;
+}
+.rich-message h1 { font-size: 1.36em }
+.rich-message h2 { font-size: 1.2em }
+.rich-message h3 { font-size: 1.08em }
+.rich-message ul, .rich-message ol { padding-inline-start: 1.45em }
+.rich-message li + li { margin-top: .14em }
+.rich-message li > ul, .rich-message li > ol, .rich-message li > p:last-child { margin-bottom: 0 }
+.rich-message li:has(> input[type=checkbox], > p > input[type=checkbox]) { list-style: none }
+.rich-message input[type=checkbox] { accent-color: var(--accent); margin: 0 .32em 0 -1.3em; vertical-align: -.12em }
+.rich-message blockquote { border-inline-start: 2px solid var(--edge); color: var(--low); padding: .12em .8em }
+.rich-message blockquote > :last-child { margin-bottom: 0 }
+.rich-message a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px }
+.rich-message hr { border: 0; border-top: 1px solid var(--line); margin: .7em 0 }
+.message-plain { white-space: pre-wrap }
+.rich-message code { font: .9em/1.55 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace }
+.rich-message :not(pre) > code { padding: .08em .3em; border-radius: 4px; background: var(--hover) }
+.code-block, .writing-block {
+  min-width: 0; margin: .55em 0; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--paper);
+}
+.code-toolbar, .writing-title {
+  min-height: 27px; display: flex; align-items: center; gap: 8px; justify-content: space-between; background: var(--soft);
+  color: var(--low); padding: 1px 9px; font-size: 11px; border-bottom: 1px solid var(--line);
+}
+.code-copy { padding: 2px 6px; border-radius: 4px; flex: none; user-select: none }
+.code-block pre { margin: 0; padding: 8px 10px; overflow-x: auto; background: var(--paper); font-size: 13px; line-height: 1.55 }
+.code-block pre:focus-visible { outline-offset: -2px }
+.code-block pre > code { display: block; width: max-content; min-width: 100%; font-size: inherit; white-space: pre; overflow-wrap: normal }
+.hljs-comment, .hljs-quote { color: var(--syntax-comment) }
+.hljs-keyword, .hljs-selector-tag, .hljs-meta .hljs-keyword, .hljs-doctag { color: var(--syntax-keyword) }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-template-tag { color: var(--syntax-string) }
+.hljs-number, .hljs-literal, .hljs-attribute, .hljs-deletion { color: var(--syntax-number) }
+.hljs-title, .hljs-name, .hljs-built_in, .hljs-type, .hljs-attr, .hljs-symbol { color: var(--syntax-name) }
+.table-scroll { max-width: 100%; overflow-x: auto; margin: .55em 0 }
+.rich-message table { width: max-content; max-width: 100%; border-collapse: collapse; font-size: .93em }
+.rich-message td, .rich-message th { padding: 4px 9px; border: 1px solid var(--edge); overflow-wrap: normal }
+.rich-message th { background: var(--soft); font-weight: 620 }
+.rich-message th[align=left], .rich-message td[align=left] { text-align: left }
+.rich-message th[align=right], .rich-message td[align=right] { text-align: right }
+.rich-message th[align=center], .rich-message td[align=center] { text-align: center }
+.writing-content { padding: 8px 10px }
+.math-display { overflow-x: auto; margin: .55em 0; padding: 2px 0; text-align: center }
+.rich-message math { font-size: 1.05em }
+.image-button { display: inline-block; width: min(320px, 100%); margin-block: 2px; vertical-align: top }
+.message-image {
+  display: block; width: min(320px, 100%); aspect-ratio: 16 / 10; object-fit: contain; max-width: 100%;
+  border: 1px solid var(--edge); border-radius: 8px; background: var(--paper); color: var(--low);
+}
+.image-button .message-image { width: 100% }
+.image-preview { width: fit-content; max-width: 94vw; padding: 12px }
+.image-preview header { margin-bottom: 8px }
+.image-preview > img { display: block; max-width: 100%; max-height: 72dvh; object-fit: contain }
+.delivery { display: flex; justify-content: flex-end; align-items: baseline; gap: 6px; margin-top: 3px; color: var(--low); font-size: 11px }
 .delivery .truncate { min-width: 0 }
 .delivery span:nth-child(2) { flex-shrink: 0; max-width: 55%; text-align: right }
 .delivery button { flex: none; padding: 1px 5px; color: var(--accent) }
@@ -155,14 +216,15 @@ h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 :root[data-theme="dark"] .delivery[data-delivery="failed"],
 :root[data-theme="dark"] .delivery-error { color: #ff9e99 }
 .delivery-error { margin-top: 3px; font-size: 12px; text-align: right; white-space: pre-wrap; overflow-wrap: anywhere }
-.event button { max-width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 11px; animation: grow .32s ease-out }
+.event { display: flex; align-items: center; gap: 7px }
+.event button { min-width: 0; max-width: 100%; padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px }
 .event small { flex: none; font-size: 12px; color: var(--muted) }
-.event .truncate { color: var(--accent); font-size: 14px }
+.event .truncate { color: var(--accent); font-size: 13px }
 .event button > svg { width: 14px; transform: rotate(180deg); color: var(--muted) }
-#workers .timeline { padding: 20px }
+#workers .timeline { padding: 13px 16px }
 .no-messages:after, .hint { color: var(--muted); font-size: 13px; text-align: center; display: block; margin: 30px 0 }
 .no-messages:after { content:'还没有消息' }
-.child-write:not(:empty) { margin: 14px 16px 24px }
+.child-write:not(:empty) { margin: 7px 16px 12px }
 .child-write .composer { padding: 13px 10px 10px; border-radius: 15px }
 .child-write textarea { font-size: 14px; min-height: 45px }
 .child-write .send { width: 30px; height: 30px; border-radius: 10px }
@@ -243,6 +305,20 @@ dialog .error { color: #df5955 }
 @media (prefers-reduced-motion:reduce) {
   *, *:before, *:after { animation: none !important; transition: none !important }
 }
-#center:not(.empty) #write { display: flex; flex-direction: column-reverse }
-#center:not(.empty) .suggestions { justify-content: flex-start; margin: 8px 0 10px }
-#center:not(.empty) .suggestions button { font-size: 12px; padding: 5px 8px; gap: 5px; border: 0; box-shadow: none }
+#center:not(.empty) { padding-bottom: max(10px, env(safe-area-inset-bottom)) }
+#center:not(.empty) #write { padding-top: 6px }
+#center:not(.empty) .suggestions, #center.empty .composer [data-action=split] { display: none }
+#center:not(.empty) .composer { padding: 7px 9px 6px; border-radius: 13px }
+#center:not(.empty) textarea { min-height: 29px; margin-bottom: 2px }
+#center:not(.empty) .composer .target button { margin-bottom: 3px }
+#center:not(.empty) .tools .icon { width: 26px; height: 27px }
+#center:not(.empty) .tools .send { width: 30px; height: 30px; border-radius: 9px }
+.tools .mode { min-width: 0 }
+@media (max-width: 540px) {
+  .timeline { padding-inline: 0; padding-block: 10px }
+  .timeline > article { margin-bottom: 12px }
+  .bubble { padding: 6px 9px; max-width: 95% }
+  .rich-message { font-size: 14px }
+  .tools .rule { margin-inline: 3px }
+  .code-copy, .note .icon { min-height: 26px; min-width: 26px }
+}

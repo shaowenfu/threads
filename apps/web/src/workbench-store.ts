@@ -5,6 +5,7 @@ import {release} from 'node:os'
 import {isAbsolute, join, resolve} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
+import type {Attachment, Binding, History} from './desktop-history.ts'
 
 type ThreadStatus = 'open' | 'done'
 type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply'
@@ -20,7 +21,10 @@ export type DeliveryUpdate = {
 }
 
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number}
-type Message = {id: string; threadId: string | null; kind: MessageKind; text: string; createdAt: number}
+export type Message = {
+  id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
+  source?:'desktop'; sessionName?:string; images?:Attachment[]
+}
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Action = {type: 'createProject'; project: ProjectDetails}
@@ -225,6 +229,18 @@ export function openWorkbench(home: string) {
           session_id TEXT NOT NULL,
           name TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS desktop_sync (
+          project_id TEXT PRIMARY KEY REFERENCES coordinators(project_id) ON DELETE CASCADE,
+          last_turn TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS desktop_items (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES coordinators(project_id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK (kind IN ('prompt','reply')),
+          text TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          images TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS deliveries (
           message_id TEXT PRIMARY KEY REFERENCES messages(id),
           session_id TEXT NOT NULL,
@@ -250,6 +266,15 @@ export function openWorkbench(home: string) {
 
   const findProject = db.prepare('SELECT path FROM projects WHERE id = ?')
   const findCoordinator = db.prepare('SELECT session_id AS id, name FROM coordinators WHERE project_id=?')
+  const bindings = db.prepare(`
+    SELECT c.project_id AS projectId, c.session_id AS sessionId, p.path, s.last_turn AS lastTurn
+    FROM coordinators c JOIN projects p ON p.id=c.project_id LEFT JOIN desktop_sync s ON s.project_id=p.id`)
+  const webTurn = db.prepare(`SELECT d.message_id AS id FROM deliveries d JOIN messages m ON m.id=d.message_id
+    WHERE m.project_id=? AND d.session_id=? AND (d.turn_id=? OR d.message_id IN (SELECT value FROM json_each(?)))`)
+  const saveDesktop = db.prepare(`
+    INSERT INTO desktop_items (id,project_id,kind,text,created_at,images) VALUES (?,?,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET text=excluded.text,images=excluded.images,created_at=excluded.created_at
+    WHERE text<>excluded.text OR images<>excluded.images OR created_at<>excluded.created_at`)
   const pending = db.prepare(`
     SELECT d.message_id AS messageId, m.project_id AS projectId, d.session_id AS sessionId,
       m.created_at AS createdAt, d.delivery, d.queue_id AS queueId, d.turn_id AS turnId
@@ -304,6 +329,7 @@ export function openWorkbench(home: string) {
         throw new WorkbenchError(409,'项目目录或 Codex 会话已变化，请重新选择')
       }
       if (action.type === 'bindCoordinator') {
+        if (findCoordinator.get(projectId)?.id === sessionId) return {id:projectId,changed:false}
         db.prepare('INSERT OR REPLACE INTO coordinators VALUES (?, ?, ?)').run(projectId,sessionId,checked.session.name)
         return {id:projectId, changed:true}
       }
@@ -367,6 +393,31 @@ export function openWorkbench(home: string) {
   return {
     location,
     receipt,
+    bindings: () => bindings.all() as Binding[],
+    sync(binding:Binding, snapshot:History) {
+      return transaction(() => {
+        const {projectId,sessionId} = binding
+        if (findCoordinator.get(projectId)?.id !== sessionId || location(projectId) !== binding.path) return false
+        let changed = false
+        for (const turn of snapshot.turns) {
+          // Web submissions already have their own delivery record and reply.
+          // Do not compare text: intentionally repeated prompts are distinct.
+          const web = webTurn.get(projectId,sessionId,turn.id,JSON.stringify(turn.clients))
+          const original = web && (turn.entries.find(e=>e.clientId===web.id) ?? turn.entries.find(e=>e.kind==='prompt'))
+          for (const entry of turn.entries) {
+            // Additional prompts typed in Desktop can share a web-initiated turn.
+            if (web && (entry === original || entry.kind === 'reply')) continue
+            const {changes} = saveDesktop.run(entry.id,projectId,entry.kind,entry.text,entry.createdAt,JSON.stringify(entry.attachments))
+            if (changes) changed = true
+          }
+        }
+        if (binding.lastTurn !== snapshot.latest) {
+          db.prepare('INSERT OR REPLACE INTO desktop_sync VALUES (?,?)').run(projectId,snapshot.latest)
+        }
+        if (changed) db.exec('UPDATE state SET version=version+1')
+        return changed
+      })
+    },
     pending: () => pending.all() as Delivery[],
     update(d:Delivery, change:DeliveryUpdate) {
       return transaction(() => {
@@ -395,7 +446,7 @@ export function openWorkbench(home: string) {
       const {version, projects} = transaction(() => {
         const {version} = db.prepare('SELECT version FROM state').get() as {version: number}
         const projects = (db.prepare('SELECT id, name, path, environment FROM projects ORDER BY rowid').all() as Project[])
-          .map(project => ({...project, coordinator:findCoordinator.get(project.id) ?? null, threads: [] as Thread[], messages: [] as Message[]}))
+          .map(project => ({...project, coordinator:(findCoordinator.get(project.id) as Coordinator|undefined) ?? null, threads: [] as Thread[], messages: [] as Message[]}))
         const byId = new Map(projects.map(project => [project.id, project]))
         const threads = db.prepare(`
           SELECT id, project_id AS projectId, title, status, created_at AS createdAt FROM threads ORDER BY rowid
@@ -405,9 +456,17 @@ export function openWorkbench(home: string) {
             CASE WHEN d.message_id IS NOT NULL THEN 'prompt' WHEN r.reply_id IS NOT NULL THEN 'reply' ELSE m.kind END AS kind,
             d.delivery, d.error, coalesce(d.session_name,r.session_name) AS sessionName
           FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id LEFT JOIN deliveries r ON r.reply_id=m.id ORDER BY m.rowid
-        `).all() as (Message & {projectId: string})[]
+        `).all() as (Omit<Message,'images'> & {projectId: string})[]
         for (const {projectId, ...thread} of threads) byId.get(projectId)?.threads.push(thread)
         for (const {projectId, ...message} of messages) byId.get(projectId)?.messages.push(message)
+        const desktop = db.prepare(`
+          SELECT i.project_id AS projectId, i.id, i.kind, i.text, i.created_at AS createdAt, i.images,
+            c.name AS sessionName FROM desktop_items i JOIN coordinators c ON c.project_id=i.project_id ORDER BY i.rowid
+        `).all() as {projectId:string; id:string; kind:'prompt'|'reply'; text:string; createdAt:number; images:string; sessionName:string}[]
+        for (const {projectId,images,...item} of desktop) {
+          byId.get(projectId)?.messages.push({...item,threadId:null,source:'desktop',images:JSON.parse(images)})
+        }
+        for (const project of projects) project.messages.sort((a,b) => a.createdAt-b.createdAt)
         return {version, projects}
       }, 'BEGIN')
       return {version, projects: projects.map(project => ({...project, branch: getBranch(project.path)}))}
