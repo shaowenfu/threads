@@ -3,7 +3,7 @@ import type {DatabaseSync} from 'node:sqlite'
 import {installReview,deliveryReview} from './delivery-review.ts'
 import {installPlanning,planning} from './work-plan.ts'
 import {installContext,sharedContext,type ContextRef} from './shared-context.ts'
-import {readId,readText,WorkbenchError} from './workbench-store.ts'
+import {coordinatorUnbindHint,readId,readText,WorkbenchError} from './workbench-store.ts'
 
 type Params = Record<string,unknown>
 export type Retry = {taskId:string;version:number}
@@ -128,6 +128,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
   function scope(value:unknown) {
     const coordinator=readId(value,'Coordinator')
     const rows=projects.all(coordinator)
+    if (rows.length>1) throw new WorkbenchError(409,'此 Codex 会话绑定了多个项目。'+coordinatorUnbindHint)
     if (rows.length!==1) throw new WorkbenchError(403,'需要唯一、已绑定的项目。')
     return {projectId:String(rows[0].id),coordinator}
   }

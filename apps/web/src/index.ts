@@ -391,6 +391,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       return store.action(request)
     }
     const path = store.location(action.projectId)
+    if (action.type === 'bindCoordinator' && store.checkCoordinatorBinding(action.projectId,action.sessionId)) {
+      return store.action(request)
+    }
     return connectDesktop(socketPath, async rpc => {
       const session = (await sessions(rpc,path)).find(item => item.id === action.sessionId)
       if (!session) throw new WorkbenchError(409,'当前项目中找不到该 Codex Desktop 会话')

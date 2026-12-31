@@ -14,6 +14,7 @@ import type {Activity} from './desktop-activity.ts'
 import type {ChildTurn, ChildStep} from '../../../packages/adapters/src/child-activity.ts'
 
 export type ChildProvider = 'antigravity'|'claude'
+export const coordinatorUnbindHint = '请在冲突项目的 Coordinator 会话选择器中选「本地记录」解除绑定，或为该项目选择其他会话。'
 type ThreadStatus = 'open' | 'done'
 type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity' | 'report'
 type Coordinator = {id:string; name:string}
@@ -277,6 +278,7 @@ export function openWorkbench(home: string) {
           session_id TEXT NOT NULL,
           name TEXT NOT NULL
         ) STRICT;
+        CREATE INDEX IF NOT EXISTS coordinator_by_session ON coordinators(session_id);
         CREATE TABLE IF NOT EXISTS desktop_sync (
           project_id TEXT PRIMARY KEY REFERENCES coordinators(project_id) ON DELETE CASCADE,
           last_turn TEXT NOT NULL
@@ -369,6 +371,9 @@ export function openWorkbench(home: string) {
   const brief = projectBrief(db,transaction,home)
   const findProject = db.prepare('SELECT path FROM projects WHERE id = ?')
   const findCoordinator = db.prepare('SELECT session_id AS id, name FROM coordinators WHERE project_id=?')
+  const otherCoordinatorProject = db.prepare(`
+    SELECT p.name FROM coordinators c JOIN projects p ON p.id=c.project_id
+    WHERE c.session_id=? AND c.project_id<>? LIMIT 1`)
   const bindings = db.prepare(`
     SELECT c.project_id AS projectId, c.session_id AS sessionId, p.path, s.last_turn AS lastTurn
     FROM coordinators c JOIN projects p ON p.id=c.project_id LEFT JOIN desktop_sync s ON s.project_id=p.id`)
@@ -476,6 +481,15 @@ export function openWorkbench(home: string) {
     return row.path as string
   }
 
+  function checkCoordinatorBinding(projectId:string, sessionId:string) {
+    if (findCoordinator.get(projectId)?.id === sessionId) return true
+    const owner = otherCoordinatorProject.get(sessionId,projectId)
+    if (owner) {
+      throw new WorkbenchError(409,`该 Codex 会话已绑定项目「${owner.name}」。请选择其他会话，或先到「${owner.name}」的 Coordinator 会话选择器中选「本地记录」解除绑定。`)
+    }
+    return false
+  }
+
   function applyAction(action: Action, requestId:string, checked?:Check) {
     if (action.type === 'createProject') {
       const {name, path, environment} = action.project
@@ -499,14 +513,18 @@ export function openWorkbench(home: string) {
     if (action.type === 'bindCoordinator' || action.type === 'sendCoordinator') {
       const {sessionId} = action
       if (sessionId === null) {
-        db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
-        return {id:projectId, changed:true}
+        const {changes} = db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
+        return {id:projectId, changed:Boolean(changes)}
+      }
+      // The write transaction serializes the ownership check and insert.
+      // A non-unique index lets existing duplicate bindings open for repair.
+      if (action.type === 'bindCoordinator' && checkCoordinatorBinding(projectId,sessionId)) {
+        return {id:projectId,changed:false}
       }
       if (!checked || checked.path !== pathNow || sessionId !== checked.session.id) {
         throw new WorkbenchError(409,'项目目录或 Codex 会话已变化，请重新选择')
       }
       if (action.type === 'bindCoordinator') {
-        if (findCoordinator.get(projectId)?.id === sessionId) return {id:projectId,changed:false}
         db.prepare('INSERT OR REPLACE INTO coordinators VALUES (?, ?, ?)').run(projectId,sessionId,checked.session.name)
         return {id:projectId, changed:true}
       }
@@ -642,6 +660,7 @@ export function openWorkbench(home: string) {
     cli:cliTasks(db,transaction,createThread,record,brief),
     location,
     receipt,
+    checkCoordinatorBinding,
     bindings: () => bindings.all() as Binding[],
     finishSteer(id:string, delivery:'steered'|'unknown'|'failed', error?:string) {
       transaction(() => {

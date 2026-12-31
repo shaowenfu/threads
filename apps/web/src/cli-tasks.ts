@@ -3,7 +3,7 @@ import type {DatabaseSync} from 'node:sqlite'
 import {ClaudeFailure,claudeModels,claudeEfforts,type RunClaude,type ClaudeRun} from '../../../packages/adapters/src/claude-cli.ts'
 import {AgyFailure,runAgy,type RunAgy} from '../../../packages/adapters/src/agy-run.ts'
 import {buildAgyArgs,isValidAgyConversationId,type AgyEffort} from '../../../packages/adapters/src/agy-cli.ts'
-import {WorkbenchError, readId, readText} from './workbench-store.ts'
+import {WorkbenchError, coordinatorUnbindHint, readId, readText} from './workbench-store.ts'
 import type {Activity} from './desktop-activity.ts'
 import {contextRef} from './shared-context.ts'
 import {retrySpec,type projectBrief} from './project-brief.ts'
@@ -83,6 +83,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
   function enqueue(op:string,p:Params,specification?:string):{receipt:Record<string,unknown>;task?:Task} {
     const coordinator = readId(p.coordinatorId,'Coordinator')
     const matches = owner.all(coordinator) as Owner[]
+    if (matches.length>1) throw new WorkbenchError(409,'此 Codex 会话绑定了多个项目。'+coordinatorUnbindHint)
     if (matches.length!==1 || !matches[0].path) throw new WorkbenchError(403,'需要唯一、已绑定的本地项目。')
     const {projectId,path} = matches[0]
     const requestId = readId(p.requestId,'请求编号')
