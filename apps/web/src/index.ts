@@ -1,3 +1,5 @@
+import {createCliRunner} from './cli-tasks.ts'
+import {runClaude} from '../../../packages/adapters/src/claude-cli.ts'
 import {constants} from 'node:fs'
 import {open} from 'node:fs/promises'
 import {createServer} from 'node:http'
@@ -106,7 +108,7 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
 }
 
 export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
-  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots) {
+  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots, run=runClaude) {
   const store = openWorkbench(home)
   const media = createMedia(socketPath,home)
   const subscribers = new Set<ServerResponse>()
@@ -120,6 +122,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     notifySubscribers('data: change\n\n')
   }
   let closed = false
+  const cli = createCliRunner(store.cli,run,changed)
   const claude = createClaudeDesktop(store,changed,claudeRegistry)
   const readProgress = createChildActivityReader(activityRoots)
   function captureProgress() {
@@ -168,11 +171,13 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
+    if (method.startsWith('team/')) return cli.request(method.slice(5),params)
     if (method === 'threads/list') return {threads:store.children(coordinatorId)}
     if (method === 'threads/result') return store.result(coordinatorId,String(params.messageId)) ?? null
     const threadId = String(params.threadId ?? '')
     const target = store.target(coordinatorId,threadId)
     if (!target) throw new WorkbenchError(403,'未找到本会话绑定的子会话。')
+    if (target.provider==='claude-cli') throw new WorkbenchError(400,'请使用 team.ts follow。')
     if (method === 'threads/status') {
       const status = target.provider === 'claude' ? claude.session(store.location(target.projectId),target.sessionId)?.status
         : (await antigravity.session(target.sessionId))?.status
@@ -182,7 +187,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId)
     if (result.changed) changed()
     return {messageId:result.id}
-  },changed)
+  },changed,()=>{ store.cli.recover(); changed() })
   let checking = false
   const inFlight = new Set<string>()
   async function submitCoordinator(rpc:Call, d:Delivery, text:string) {
@@ -245,7 +250,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (checking) return
     const all = store.pending().filter(d => !inFlight.has(d.messageId))
     const pending = all.filter(d=>!d.threadId)
-    const overdue = all.filter(d=>d.threadId && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
+    const overdue = all.filter(d=>d.threadId && d.provider!=='claude-cli' && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
     const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
     if (!pending.length && !bindings.length && !overdue.length) return
     checking = true
@@ -455,6 +460,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   heartbeat.unref()
   server.once('close', () => {
     closed = true
+    cli.close()
     claude.close()
     antigravity.close()
     clearInterval(monitor)

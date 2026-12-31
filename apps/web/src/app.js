@@ -21,7 +21,8 @@ const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认�
 const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
 const childProviders = {antigravity: 'Antigravity', claude: 'Claude Desktop'}
-const externalProvider = thread => Object.hasOwn(childProviders, thread?.provider) ? thread.provider : ''
+const isCli = thread => thread?.provider === 'claude-cli'
+const externalProvider = thread => isCli(thread) || Object.hasOwn(childProviders, thread?.provider) ? thread.provider : ''
 const externalSession = thread => externalProvider(thread) ? thread.sessionId : ''
 const antigravityStatus = (connected, waiting = false) => !connected ? 'Antigravity 未连接'
   : waiting ? 'Antigravity 处理中' : 'Antigravity 已连接'
@@ -31,6 +32,13 @@ const waitingThreads = new Set()
 const runningChildren = new Map()
 function childConnection(thread) {
   if (!externalSession(thread)) return null
+  if (isCli(thread)) {
+    const busy = thread.lastDelivery === 'running'
+    const state = thread.status === 'done' ? '已归档' : busy ? '执行中'
+      : thread.lastDelivery === 'unknown' ? '中断 · 待核对' : thread.lastDelivery === 'failed' ? '执行失败'
+      : thread.lastDelivery === 'cancelled' ? '已核对结束' : thread.lastDelivery==='answered' ? '已回报' : '等待确认'
+    return {online:busy || state==='已回报', busy, label:'Claude Code CLI · ' + state}
+  }
   const waiting = waitingThreads.has(thread.id)
   if (thread.provider === 'antigravity') {
     const online = Boolean(state.antigravityConnected)
@@ -44,7 +52,7 @@ function childConnection(thread) {
     : busy ? '处理中 · 可排队' : thread.sessionStatus === 'idle' ? '空闲' : '状态未知'
   return {online, waiting, busy, label: 'Claude Desktop ' + label}
 }
-const isConversationEntry = m => m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply'
+const isConversationEntry = m => ['message','prompt','reply','report'].includes(m.kind)
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 function stamp(time) {
   const d = new Date(time), label = dateTime.format(d)
@@ -200,7 +208,7 @@ function render() {
   if (threadId) sessionStorage.setItem('thread', threadId)
   else sessionStorage.removeItem('thread')
   target = sessionStorage.getItem('target:' + projectId)
-  if (!project.threads.some(t => t.id === target)) target = null
+  if (!project.threads.some(t => t.id === target && !isCli(t))) target = null
   document.title = project.name === 'Threads' ? 'Threads · Coordinator' : project.name + ' · Threads'
   $('#projects').innerHTML = state.projects.map(p => `
     <div class="project-row ${p.id === projectId ? 'selected' : ''}">
@@ -321,22 +329,22 @@ function feedEntry(m) {
     updateActivityEntry(template.content.firstElementChild, m.activity)
   } else if (isConversationEntry(m)) {
     const prompt = m.kind === 'prompt'
-    const reply = m.kind === 'reply'
+    const reply = m.kind === 'reply' || m.kind === 'report'
     const desktop = m.source === 'desktop'
     const providerId = m.threadId ? externalProvider(m) : ''
-    const provider = childProviders[providerId] || 'Codex Desktop'
+    const provider = isCli(m) ? 'Claude Code CLI' : childProviders[providerId] || 'Codex Desktop'
     const inbound = prompt && Object.hasOwn(childProviders, m.sender)
     const session = m.sessionName ? provider + ' · ' + m.sessionName : provider
-    const author = reply ? (providerId ? provider : 'Codex')
+    const author = m.reportStatus ? 'Claude Code CLI · ' + m.sessionName + (m.reportStatus==='answered' ? ' · 任务回报' : ' · 状态通知') : reply ? (providerId ? provider : 'Codex')
       : inbound ? [childProviders[m.sender] + ' 主动来信', m.senderTitle].filter(Boolean).join(' · ')
       : prompt && m.sender === 'coordinator' ? 'Coordinator'
       : prompt && desktop ? (providerId ? '我 · ' + provider : '我 · Desktop') : '我'
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
-    const deliveryLabel = providerId && delivery === 'running' ? provider + ' 处理中'
+    const deliveryLabel = isCli(m) && delivery==='running' ? '执行中' : providerId && delivery === 'running' ? provider + ' 处理中'
       : providerId && delivery === 'cancelled' ? '已取消'
       : providerId === 'antigravity' && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]
     const sent = prompt && (!desktop || m.delivery)
-    const collapsible = !reply && !inbound && m.sender !== 'coordinator'
+    const collapsible = !reply && !inbound
     const expanded = collapsible && expandedMessages.has(messageKey(m.id))
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
       <div class="line entry-meta"><strong class="truncate" title="${esc(reply || (desktop && !inbound) ? session : author)}">${esc(author)}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
@@ -364,7 +372,7 @@ function feedEntry(m) {
 }
 const feedEntries = new WeakMap()
 function needsUpdate(message, before) {
-  return message.kind !== before.kind || message.source !== before.source || message.sender !== before.sender ||
+  return message.kind !== before.kind || message.reportStatus !== before.reportStatus || message.source !== before.source || message.sender !== before.sender ||
     message.senderTitle !== before.senderTitle ||
     message.provider !== before.provider || message.createdAt !== before.createdAt ||
     message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
@@ -435,7 +443,7 @@ function composer(el, id = '') {
         ${main ? '' : '<div class="draft-images"></div>'}
         <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
         <div class="tools">
-          ${main ? button('create','plus','创建子会话') + button('mention','at','指定子会话') + button('split','fork','拆分任务') + '<span class="rule"></span>' : ''}
+          ${main ? button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
           ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
           ${coordinator ? '<button class="steer" type="submit" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>' : ''}
@@ -443,8 +451,6 @@ function composer(el, id = '') {
         </div>
       </form>
       ${main ? `<div class="suggestions">
-        <button data-action="create">${icon('thread')}新建子会话</button>
-        <button data-action="split">${icon('fork')}拆分任务</button>
         <button data-action="board">${icon('board')}查看看板</button>
       </div>` : ''}`
     el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
@@ -513,19 +519,18 @@ function renderWorkers() {
     pane.dataset.view = ''
     const list = threads.filter(t => filter === 'all' || t.status === filter)
     pane.innerHTML = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
-      <div class="spacer"></div>${button('create','plus','新建子会话')}<span class="mobile">${close}</span></header>
+      <div class="spacer"></div><span class="mobile">${close}</span></header>
       ${threads.length ? `<nav class="tabs">${[['all','全部'],['open','待处理'],['done','已完成']].map(([value,label]) =>
         `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label}</button>`).join('')}</nav>
         <div class="thread-list">${rows(list) || '<p class="hint">没有符合条件的子会话</p>'}</div>`
       : `<div class="worker-empty">
         <div class="sketch"><i></i><b><em></em></b></div>
         <strong>还没有子会话</strong>
-        <p>把任务拆开，在这里分别跟进</p>
-        <button class="secondary" data-action="create">${icon('plus')}新建子会话</button>
+        <p>向 Coordinator 交代任务后，在这里跟进成员进度</p>
       </div>`}`
     return
   }
-  const key = projectId + ':' + active.id + ':' + active.status
+  const key = [projectId, active.id, active.status,active.model,active.effort,active.lastDelivery].join(':')
   const done = active.status === 'done'
   if (pane.dataset.view !== key) {
     const log = pane.querySelector('.timeline')
@@ -535,16 +540,18 @@ function renderWorkers() {
       ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
       <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
       </header><div class="detail-head"><h2>${esc(active.title)}</h2>
-      <div class="line">${status(active)}${done ? '已完成' : '待处理'}
-        <button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>
+      <div class="line">${status(active)}${isCli(active) ? (done ? '已归档' : 'Coordinator 派发') : (done ? '已完成' : '待处理')}
+        ${isCli(active) ? `<button class="secondary cli-choice" data-action="cli-settings" ${done?'disabled':''}>${active.lastDelivery==='running'?'下轮 · ':''}${esc(active.model)} · ${esc(active.effort)}</button>` :
+          `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`}
       </div>
       <div class="thread-connection">
         <span class="thread-session-status" role="status" hidden></span>
-        ${done ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
+        ${done && !isCli(active) ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
       </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
       <div class="child-write"></div>`
   }
-  if (!done) composer(pane.querySelector('.child-write'), active.id)
+  if (!done && !isCli(active)) composer(pane.querySelector('.child-write'), active.id)
+  if (isCli(active)) pane.querySelector('.child-write').innerHTML = '<p class="hint">'+(done?'归档记录 · 不会自动启动':'由 Coordinator 分派和追问 · 只读评审')+'</p>'
   const binding = pane.querySelector('.thread-session-status')
   const sessionId = externalSession(active)
   const connection = childConnection(active)
@@ -596,37 +603,6 @@ function projectForm(p) {
     if (!p) select(id)
   })
 }
-function createThread(initial = '') {
-  dialog('新建子会话', `<label>任务名称<input required name="title" maxlength="200" placeholder="例如，检查页面在窄屏下的布局"></label>
-    <label>任务说明<textarea name="text" rows="4" maxlength="32000" placeholder="补充目标和要求（可选）">${esc(initial)}</textarea></label>`,
-  '创建子会话', async fields => {
-    const id = await change('createThread', fields)
-    filter = 'all'
-    if (initial) clearMain()
-    select(projectId, id)
-  })
-}
-function clearMain() {
-  target = null
-  sessionStorage.removeItem('target:' + projectId)
-  const input = $('#write textarea')
-  input.value = ''
-  updateComposer(input)
-  composer($('#write'))
-}
-function splitTasks() {
-  const draft = $('#write textarea').value
-  dialog('拆分任务', `<label>每行创建一个子会话，最多 12 个<textarea rows="6" required name="tasks"
-    placeholder="设计工作台布局&#10;验证会话恢复">${esc(draft)}</textarea></label><p>确认后会分别列在右侧，等待你跟进。</p>`,
-  '创建子会话', async ({tasks}) => {
-    const titles = tasks.split('\n').map(s => s.trim()).filter(Boolean)
-    await change('split', {titles})
-    clearMain()
-    filter = 'all'
-    select(projectId, null, true)
-    notify(`已创建 ${titles.length} 个子会话`)
-  })
-}
 function search() {
   dialog('搜索', '<input id="query" type="search" placeholder="搜索项目、子会话和消息" aria-label="搜索工作台"><div id="results" class="results"></div>')
   const query = $('#query')
@@ -642,7 +618,7 @@ function search() {
       add(p.name, p.environment)
       for (const t of p.threads) add(t.title, p.name, t.id)
       if (term) for (const m of p.messages.toReversed()) {
-        if (m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply') {
+        if (isConversationEntry(m)) {
           add(m.text, p.name + ' / ' + (p.threads.find(t => t.id === m.threadId)?.title || 'Coordinator'), m.threadId || '', m.id)
         }
       }
@@ -656,16 +632,16 @@ function board() {
     const list = project.threads.filter(t => t.status === key).reverse()
     return `<section><div class="line">${label}<span class="count">${list.length}</span></div>
       ${rows(list) || '<p class="hint">暂无任务</p>'}</section>`
-  }).join('')}</div><footer><button class="primary" data-action="create">${icon('plus')}新建子会话</button></footer>`)
+  }).join('')}</div>`)
   modal.className = 'wide'
 }
 function mention() {
-  const threads = project.threads.filter(t => t.status === 'open')
+  const threads = project.threads.filter(t => t.status === 'open' && !isCli(t))
   dialog('指定子会话', `<p>${project.coordinator
     ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
     : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity 或 Claude Desktop，请使用右侧子会话的输入框。</p>
     <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${status(t)}${text(t.title)}</button>`).join('')}
-    <button data-action="create">${icon('plus')}新建子会话</button></div>`)
+    </div>`)
 }
 async function coordinators() {
   const selectedProject = project
@@ -783,7 +759,7 @@ function settings() {
   dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
     <div class="setting"><span>外观</span><button class="secondary" data-action="theme">${theme() === 'dark' ? '切换到浅色' : '切换到深色'}</button></div>
     <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.coordinator ? 'Codex Desktop · ' + project.coordinator.name : '本地记录')}${icon('down')}</button></div>
-    <p>${coordinatorScope} 子会话和拆分的任务保存在本机。</p>
+    <p>${coordinatorScope} 子会话由 Coordinator 创建，任务保存在本机。</p>
     <p>${coordinatorWake}</p>
     <p>Enter 发送或保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。</p>`)
 }
@@ -868,8 +844,6 @@ async function handle(action, el) {
       }
       break
     }
-    case 'create': createThread(el.closest('.composer') ? $('#write textarea').value : ''); break
-    case 'split': splitTasks(); break
     case 'mention': mention(); break
     case 'target':
     case 'unmention':
@@ -886,6 +860,17 @@ async function handle(action, el) {
     case 'expand':
       el.innerHTML = icon(app.classList.toggle('expanded') ? 'shrink' : 'expand')
       break
+    case 'cli-settings': {
+      const member = active, project = projectId
+      if (!isCli(member) || member.status!=='open') break
+      const options = (choices,selected)=>choices.map(x=>`<option ${x===selected?'selected':''}>${x}</option>`).join('')
+      dialog('Claude Code CLI',`
+        <p>Agent 已固定。调整从下一轮开始生效，不打断当前任务。</p>
+        <label>模型<select name="model">${options(['haiku','sonnet','opus'],member.model)}</select></label>
+        <label>推理等级<select name="effort">${options(['low','medium','high'],member.effort)}</select></label>`,
+        '保存',data=>change('cliSettings',{threadId:member.id,...data},project))
+      break
+    }
     case 'status':
       await change('setStatus', {threadId, status: active.status === 'open' ? 'done' : 'open'})
       break

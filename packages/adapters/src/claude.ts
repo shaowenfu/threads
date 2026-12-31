@@ -88,6 +88,24 @@ function readRecord(path: string, limit: number, mask = 0o022) {
   }
 }
 
+// A resumed process may belong to Desktop or another terminal. Detect
+// the exact id even if the other owner has no usable messaging socket.
+export function claudeSessionBusy(id:string, options:ClaudeRegistryOptions={}) {
+  const dir=options.dir ?? defaultSessionsDir()
+  const running=options.isRunning ?? isRunning
+  let files:string[]
+  try { files=readdirSync(dir) } catch (err) { return (err as NodeJS.ErrnoException).code!=='ENOENT' }
+  for (const file of files) {
+    if (!/^[1-9]\d*\.json$/u.test(file)) continue
+    try {
+      const row=readRecord(join(dir,file),65_536)
+      if (row && row.pid===Number(file.slice(0,-5)) && String(row.sessionId).toLowerCase()===id &&
+          running(Number(row.pid),typeof row.procStart==='string'?row.procStart:undefined)) return true
+    } catch { /* Ignore stale or incomplete records. */ }
+  }
+  return false
+}
+
 function sessionStatus(status: unknown): ClaudeSessionStatus {
   if (status === 'idle') return 'idle'
   if (status === 'busy' || status === 'active' || status === 'running') return 'active'

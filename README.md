@@ -15,7 +15,7 @@ npm start
 
 Open [localhost:4317](http://localhost:4317) or [127.0.0.1:4317](http://127.0.0.1:4317). One process serves the page, local API and live updates. It listens only on IPv4 loopback. Keep it running while you work, or run the same command under your user service manager. Set `PORT` to change the port.
 
-Threads opens its own repository first. Choose a project on the left, enter one task per line in the center and click **拆分任务** to create up to 12 conversations. Open one on the right, save a note, mark it complete or reopen it. Use **@** to direct a note to a specific conversation and **Ctrl+K** to search. Environment labels group projects. They do not connect to remote machines.
+Use the center conversation to give the Coordinator a task. Open the assigned conversations on the right. The workbench no longer creates threads from a plus button or by splitting pasted lines. **Ctrl+K** searches local records. Environment labels group projects.
 
 Drag a column divider to resize the workbench. Double-click it or press Home while focused to reset it. Widths adapt to the window and the browser remembers your choices. Narrow screens use slide-out panels.
 
@@ -25,7 +25,7 @@ Paste images in the right-hand input, with or without text. Each message can inc
 
 ### Continue a Codex Desktop conversation
 
-In WSL, click the mode button below the center input and select an existing Codex Desktop conversation for the project directory. Keep the original conversation open. Enter submits to that conversation using its model and quota. Switch back to **本地记录** to keep notes locally. Child threads start in local mode. Splitting tasks and directing a note with **@** stay local.
+In WSL, click the mode button below the center input and select an existing Codex Desktop conversation for the project directory. Keep the original conversation open. Enter submits to that conversation using its model and quota. Switch back to **本地记录** to keep notes locally. Notes addressed with **@** stay local.
 
 Threads connects only to the existing Codex [App Server](https://developers.openai.com/codex/app-server/) Unix socket under `CODEX_HOME` (default `~/.codex`). It requires support for the [Codex queue](https://developers.openai.com/codex/cli/reference/#codex-queue) and matching user message IDs. Threads never starts another Codex process or resumes the conversation in a second process. A queued message can be withdrawn while waiting. If it stays queued, open the conversation in Desktop. Delivery to an unloaded conversation and automatic wake-up are not guaranteed.
 
@@ -38,6 +38,26 @@ Threads stores the binding and synced messages locally. Changing or removing the
 Your messages and local notes display as plain text, preserving line breaks and Markdown characters. Text longer than three lines starts collapsed. Copy always includes the full text. Attached images remain available for preview. Assistant replies and progress updates render Markdown tables, lists, quotes, links, math and highlighted code. Copy code, a writing block or the original Markdown. Click a project image or supported Desktop attachment to enlarge it. Image previews support PNG, JPEG, GIF and WebP up to 5 MiB. External images appear as links. All rendering libraries are served locally.
 
 Tabs update automatically. Saved records survive restarts in `~/.threads-local/workbench/workbench.sqlite`. Set `THREADS_HOME` to an absolute private directory to choose a different location. Drafts stay in the current browser tab.
+
+### Delegate a review to Claude Code CLI
+
+The bound Coordinator can run these commands in the project. Install and sign in to [Claude Code](https://code.claude.com/docs/en/cli-reference) in the same environment as the server. The bridge trusts local processes under the same OS user. The first release supports text reviews only, with tools disabled and a five-minute limit. A dispatch uses the selected provider's quota. Replies over 100,000 UTF-16 code units are labelled as excerpts. Keep the original session for the full reply.
+
+To use an existing gateway profile, set `THREADS_CLAUDE_SETTINGS` on the workbench service to an absolute path to a trusted Claude settings JSON file accessible from its environment. Restart the service. Threads passes the path to Claude Code with `--settings` and `--restricted`. The provider may map the displayed model alias to another model. Do not put credentials in tasks or the repository.
+
+```sh
+printf '%s' 'Review the supplied acceptance criteria for ambiguities.' | node apps/client/src/team.ts start 'Review' sonnet medium
+node apps/client/src/team.ts result MESSAGE_ID
+node apps/client/src/team.ts archive THREAD_ID
+node apps/client/src/team.ts restore THREAD_ID
+printf '%s' 'Which item needs clarification?' | node apps/client/src/team.ts follow THREAD_ID
+```
+
+Replace the IDs with the returned `threadId` and `messageId`. Each distinct request starts one turn. To retry a lost receipt, reuse the printed `THREADS_REQUEST_ID` and identical inputs. A report appears in the web Coordinator timeline without triggering another model call. Use `result` to retrieve it from the original Coordinator.
+
+The right pane streams public text, then folds the steps when a result arrives. The user can change the model alias and effort for the next turn, subject to account support. The agent stays fixed. Archive preserves the native session ID. Restore reopens the record. Follow-up resumes that exact session in the original working directory. Keep its local session file. A restart does not replay interrupted work. After checking the outcome, the Coordinator can run `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` to close an uncertain request without a retry. This does not approve a result. A workbench restart requires the service to be started again. Windows login startup is not installed.
+
+The Antigravity CLI adapter currently covers argument construction and event parsing only. The existing Antigravity App integration remains separate.
 
 ### Follow child activity
 

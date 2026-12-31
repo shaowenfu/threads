@@ -8,7 +8,7 @@ const unavailable = () => new WorkbenchError(503, '无法连接本机 Antigravit
 
 export type BridgeRpcHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>
 
-export function createAntigravityBridge(socketPath: string, onClientRpc: BridgeRpcHandler, onChange:()=>void) {
+export function createAntigravityBridge(socketPath: string, onClientRpc: BridgeRpcHandler, onChange:()=>void, onOwner?:()=>void) {
   let sidecar: Socket | null = null
   let serial = 0
   const waiting = new Map<number, {
@@ -115,7 +115,10 @@ export function createAntigravityBridge(socketPath: string, onClientRpc: BridgeR
     console.error('Antigravity 连接不可用，请检查工作台目录和现有服务。')
   })
   function listen() {
-    if (!closed) server.listen(socketPath, () => chmodSync(socketPath,0o600))
+    if (!closed) server.listen(socketPath, () => {
+      chmodSync(socketPath,0o600)
+      if (!closed) onOwner?.()
+    })
   }
   try {
     const existing = lstatSync(socketPath)

@@ -1,3 +1,4 @@
+import {cliTasks,settings} from './cli-tasks.ts'
 import {execFileSync} from 'node:child_process'
 import {createHash, randomUUID} from 'node:crypto'
 import {closeSync, lstatSync, mkdirSync, openSync, readFileSync, statSync} from 'node:fs'
@@ -12,12 +13,12 @@ import type {ChildTurn, ChildStep} from '../../../packages/adapters/src/child-ac
 
 export type ChildProvider = 'antigravity'|'claude'
 type ThreadStatus = 'open' | 'done'
-type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity'
+type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity' | 'report'
 type Coordinator = {id:string; name:string}
 type Check = {path:string; session:Coordinator; coordinatorId?:string; steerTurn?:string}
 export type Delivery = {
   messageId:string; projectId:string; threadId:string|null; sessionId:string; createdAt:number
-  provider?:ChildProvider; delivery:'withdrawn'|'scheduled'|'steering'|'steered'|'native'|'held'|'sent'|'waiting'|'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
+  provider?:ChildProvider|'claude-cli'; delivery:'withdrawn'|'scheduled'|'steering'|'steered'|'native'|'held'|'sent'|'waiting'|'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
   queueId:string|null; turnId:string|null
 }
 export type DeliveryUpdate = {
@@ -25,15 +26,16 @@ export type DeliveryUpdate = {
 }
 
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number;
-  provider?:ChildProvider; sessionId?:string; sessionName?:string; sessionStatus?:string}
+  provider?:ChildProvider|'claude-cli'; sessionId?:string; sessionName?:string; sessionStatus?:string}
 export type Message = {
   id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
-  source?:'desktop'; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
+  source?:'desktop'; reportStatus?:string; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
 }
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
-type Action = {type: 'createProject'; project: ProjectDetails}
+type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
+  | {type: 'createProject'; project: ProjectDetails}
   | {type: 'bindCoordinator'; projectId:string; sessionId:string|null}
   | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
@@ -74,7 +76,7 @@ function detectEnvironment() {
   return distro ? `WSL · ${distro}` : 'WSL'
 }
 
-function readText(value: unknown, label: string, limit: number, optional = false) {
+export function readText(value: unknown, label: string, limit: number, optional = false) {
   if (value === undefined && optional) return ''
   if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\0') || value.length > limit) {
     throw new WorkbenchError(400, `${label}格式无效，最多允许 ${limit} 个字符。`)
@@ -84,7 +86,7 @@ function readText(value: unknown, label: string, limit: number, optional = false
   return text
 }
 
-function readId(value: unknown, label: string) {
+export function readId(value: unknown, label: string) {
   if (typeof value !== 'string' || value.length !== 36 || !uuidPattern.test(value)) {
     throw new WorkbenchError(400, `${label}格式无效。`)
   }
@@ -115,6 +117,8 @@ function readAction(input: Record<string, unknown>): Action {
   if (mode !== undefined && mode !== 'queue' && !(mode === 'steer' && type === 'sendCoordinator')) {
     throw new WorkbenchError(400,'此会话不支持这种发送方式。')
   }
+  if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
+    threadId:readId(input.threadId,'会话编号'),...settings(input.model,input.effort)}
   if (type === 'bindCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     sessionId:input.sessionId === null ? null : readId(input.sessionId,'Codex 会话编号')}
   if (type === 'sendCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
@@ -310,6 +314,12 @@ export function openWorkbench(home: string) {
           session_id TEXT NOT NULL UNIQUE,
           session_name TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS cli_members (
+          thread_id TEXT PRIMARY KEY REFERENCES threads(id),
+          coordinator_id TEXT NOT NULL,
+          model TEXT NOT NULL, effort TEXT NOT NULL,
+          confirmed INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS child_reports (
           message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id),
           thread_id TEXT NOT NULL REFERENCES threads(id),
@@ -417,7 +427,7 @@ export function openWorkbench(home: string) {
       AND b.session_id=d.session_id AND b.provider=d.provider`
   const activeChildren = db.prepare(`SELECT d.provider,d.session_id AS sessionId,d.message_id AS messageId,d.turn_id AS turnId,
     p.path,a.started_at AS startedAt,d.delivery ${boundActivity}
-    JOIN projects p ON p.id=m.project_id WHERE a.status='running'`)
+    JOIN projects p ON p.id=m.project_id WHERE a.status='running' AND d.provider!='claude-cli'`)
   const saveSteps = db.prepare(`UPDATE child_activity SET steps=? WHERE message_id=? AND status='running' AND steps<>?
     AND EXISTS (SELECT 1 ${boundActivity} WHERE a.message_id=? AND d.session_id=? AND d.turn_id IS ?)`)
   const claudeTurn = db.prepare(deliveryQuery + `
@@ -461,6 +471,13 @@ export function openWorkbench(home: string) {
     }
     const projectId = action.projectId
     const pathNow = location(projectId)
+    if ('threadId' in action && action.threadId && db.prepare('SELECT 1 FROM cli_members WHERE thread_id=?').get(action.threadId)) {
+      const thread = requireThread(projectId,action.threadId)
+      if (action.type!=='cliSettings' || thread.status!=='open') throw new WorkbenchError(403,'CLI 子会话由 Coordinator 管理。')
+      db.prepare('UPDATE cli_members SET model=?,effort=? WHERE thread_id=?').run(action.model,action.effort,action.threadId)
+      return {id:action.threadId,changed:true}
+    }
+    if (action.type==='cliSettings') throw new WorkbenchError(400,'不是托管的 CLI 会话。')
     if (action.type === 'bindCoordinator' || action.type === 'sendCoordinator') {
       const {sessionId} = action
       if (sessionId === null) {
@@ -549,6 +566,9 @@ export function openWorkbench(home: string) {
       const {name, path, environment} = action.project
       checkProjectDirectory(path)
       if (path !== pathNow) {
+        if (db.prepare('SELECT 1 FROM cli_members x JOIN threads t ON t.id=x.thread_id WHERE t.project_id=?').get(projectId)) {
+          throw new WorkbenchError(409,'此项目有固定工作目录的 CLI 会话，请另建项目。')
+        }
         if (pending.all().some(d=>d.projectId===projectId && d.threadId && d.delivery !== 'scheduled')) throw new WorkbenchError(409,'子会话仍在等待回复。')
         db.prepare('DELETE FROM child_bindings WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)').run(projectId)
         db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
@@ -590,6 +610,7 @@ export function openWorkbench(home: string) {
   }
 
   return {
+    cli:cliTasks(db,transaction,createThread,record),
     location,
     receipt,
     bindings: () => bindings.all() as Binding[],
@@ -705,7 +726,7 @@ export function openWorkbench(home: string) {
     childDelivery: (sessionId:string) => latestChildDelivery.get(sessionId) as Delivery|undefined,
     children: (coordinatorId:string) => listChildren.all(coordinatorId),
     target(coordinatorId:string, threadId:string) {
-      return findTarget.get(coordinatorId,threadId) as {projectId:string;sessionId:string;provider:ChildProvider}|undefined
+      return findTarget.get(coordinatorId,threadId) as {projectId:string;sessionId:string;provider:ChildProvider|'claude-cli'}|undefined
     },
     // Only the private child connection can provide a reporter. The HTTP
     // request parser deliberately accepts neither reporter nor a target override.
@@ -778,9 +799,11 @@ export function openWorkbench(home: string) {
         const byId = new Map(projects.map(project => [project.id, project]))
         const threads = db.prepare(`
           SELECT t.id, t.project_id AS projectId, t.title, t.status, t.created_at AS createdAt,
-            b.provider,b.session_id AS sessionId, b.session_name AS sessionName
-          FROM threads t LEFT JOIN child_bindings b ON b.thread_id=t.id ORDER BY t.rowid
-        `).all() as (Thread & {projectId: string})[]
+            b.provider,b.session_id AS sessionId, b.session_name AS sessionName,
+            x.model,x.effort,x.confirmed,
+            CASE WHEN x.thread_id IS NOT NULL THEN (SELECT delivery FROM deliveries WHERE session_id=b.session_id ORDER BY rowid DESC LIMIT 1) END AS lastDelivery
+          FROM threads t LEFT JOIN child_bindings b ON b.thread_id=t.id LEFT JOIN cli_members x ON x.thread_id=t.id ORDER BY t.rowid
+        `).all() as (Thread & {projectId: string;model:string;effort:string;confirmed:number;lastDelivery:string})[]
         const messages = db.prepare(`
           SELECT m.id, m.project_id AS projectId, m.thread_id AS threadId, m.text, m.created_at AS createdAt,
             CASE WHEN d.message_id IS NOT NULL THEN 'prompt' WHEN r.reply_id IS NOT NULL THEN 'reply' ELSE m.kind END AS kind,
@@ -796,8 +819,8 @@ export function openWorkbench(home: string) {
               AND b.session_id=coalesce(d.session_id,r.session_id))
           ORDER BY m.rowid
         `).all() as (Omit<Message,'images'|'activity'|'pictures'> & {projectId: string})[]
-        for (const {projectId,provider,sessionId,sessionName,...thread} of threads) {
-          byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId,sessionName} : thread)
+        for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
+          byId.get(projectId)?.threads.push(sessionId ? {...thread,provider,sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery}:{})} : thread)
         }
         const pictures = new Map<string,string[]>()
         for (const row of db.prepare('SELECT message_id,name FROM pasted_images ORDER BY rowid').all()) {
@@ -806,6 +829,17 @@ export function openWorkbench(home: string) {
         }
         for (const {projectId, ...message} of messages) {
           byId.get(projectId)?.messages.push({...message,pictures:pictures.get(message.id)})
+        }
+        // Mirror one durable answer to the originating coordinator. This never
+        // queues a model turn, and a different coordinator cannot inherit it.
+        for (const row of db.prepare(`SELECT m.id,m.project_id,coalesce(r.text,d.error) AS text,
+            coalesce(r.created_at,a.completed_at,m.created_at) AS created_at,t.title,d.delivery FROM coordinator_requests cr
+            JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
+            LEFT JOIN messages r ON r.id=d.reply_id LEFT JOIN child_activity a ON a.message_id=m.id
+            JOIN threads t ON t.id=m.thread_id JOIN coordinators c ON c.project_id=t.project_id
+            WHERE d.provider='claude-cli' AND c.session_id=cr.coordinator_id AND (r.id IS NOT NULL OR d.error IS NOT NULL)`).all()) {
+          byId.get(String(row.project_id))?.messages.push({id:'report-'+row.id,threadId:null,kind:'report',
+            text:String(row.text),createdAt:Number(row.created_at),sessionName:String(row.title),reportStatus:String(row.delivery)})
         }
         const desktop = db.prepare(`
           SELECT i.project_id AS projectId, i.id, i.kind, i.text, i.created_at AS createdAt, i.images,

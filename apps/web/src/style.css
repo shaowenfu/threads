@@ -391,3 +391,6 @@ dialog .error { color: #df5955 }
 #workers [data-activity-status="running"] .activity-state { color: var(--accent) }
 #workers [data-activity-status="running"] .activity-steps:empty { display: block; padding-block: 3px; font-size: 12px }
 #workers [data-activity-status="running"] .activity-steps:empty::before { content: '等待会话返回执行步骤…' }
+
+.detail-head .cli-choice { font-variant: tabular-nums; text-transform: capitalize; color: var(--accent) }
+#dialog-form select { background: var(--surface,transparent); color: inherit; font: inherit; padding: 8px; border: 1px solid var(--edge); border-radius: 8px; text-transform: capitalize }

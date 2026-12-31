@@ -15,7 +15,7 @@ npm start
 
 打开 [localhost:4317](http://localhost:4317) 或 [127.0.0.1:4317](http://127.0.0.1:4317)。网页、数据接口和实时更新由同一个进程提供，只监听本机 IPv4 回环地址。使用时保持进程运行，也可以用当前用户的服务管理器常驻运行。用 `PORT` 可以更换端口。
 
-默认打开 Threads 自己的仓库。左侧切换项目，中间每行输入一个任务，点**拆分任务**可一次创建最多 12 个子会话。右侧点开子会话，可以保存消息、标记完成或重新打开。用 **@** 指定消息归属，用 **Ctrl+K** 搜索。环境标签用于归类项目，暂不连接远程机器。
+在中栏把任务交给 Coordinator，在右栏查看它安排的子会话。网页不再提供手动新建和按行拆分入口。按 **Ctrl+K** 搜索本地记录。环境标签用于归类项目。
 
 拖动两侧分隔线调整栏宽。双击分隔线或选中后按 Home 恢复默认。浏览器会记住比例，窗口缩小时自动调整，窄屏改用侧滑面板。
 
@@ -25,7 +25,7 @@ npm start
 
 ### 连接已有的 Codex Desktop 对话
 
-在 WSL 中，点击中间输入框下方的模式按钮，选择同一项目目录中的已有对话。保持原会话打开。按 Enter 会把消息交给该会话，使用它的模型和额度。切回「本地记录」即可只在网页中保存。右侧子会话默认使用本地记录。拆分任务和用 **@** 指定的记录只保存在本地。
+在 WSL 中，点击中间输入框下方的模式按钮，选择同一项目目录中的已有对话。保持原会话打开。按 Enter 会把消息交给该会话，使用它的模型和额度。切回「本地记录」即可只在网页中保存。用 **@** 指定的记录只保存在本地。
 
 Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App Server](https://developers.openai.com/codex/app-server/) 本机接口。需要支持 [Codex 消息队列](https://developers.openai.com/codex/cli/reference/#codex-queue)和消息编号。Threads 不启动第二个 Codex 进程，也不会在另一进程中恢复同一会话。消息还在排队时可以撤回。若一直排队，请在 Desktop 中打开原会话，未加载的会话不保证自动唤醒。
 
@@ -38,6 +38,26 @@ Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App 
 你发的消息和本地记录默认按原文显示，保留换行和 Markdown 符号。超过三行的文字默认收起，复制时保留全文。图片附件仍可预览。助手回复和进度说明支持 Markdown 表格、列表、引用、链接、公式和代码高亮。可以复制代码、文稿或原始 Markdown。点击项目内的图片或支持的 Desktop 图片附件可放大预览。支持 5 MiB 以内的 PNG、JPEG、GIF 和 WebP。外部图片显示为链接，渲染所需的库全部由本机提供。
 
 不同标签页会自动同步。项目、消息和任务状态默认保存在 `~/.threads-local/workbench/workbench.sqlite`，重启后仍保留。可通过 `THREADS_HOME` 指定其他私有目录的绝对路径。输入中的草稿只保留在当前浏览器标签页。
+
+### 由 Coordinator 向 Claude Code CLI 派发评审
+
+在工作台服务所在环境安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。以下命令由已绑定的 Coordinator 在项目中运行。本机通信信任同一操作系统用户的进程。当前只支持文字评审，禁用工具，最长五分钟。真实派单会使用所选服务商的额度。超过 10 万个 UTF-16 单元的回复会标明为节选，原文保留在 Claude Code 原会话。
+
+使用已有的第三方网关时，在工作台服务中将 `THREADS_CLAUDE_SETTINGS` 设为可信 Claude 设置文件的绝对路径，确保服务能访问该 JSON 文件，然后重启服务。Threads 通过 `--settings` 和 `--restricted` 把路径交给 Claude Code。网关可能将界面上的模型别名映射到其他模型。请勿把密钥写进任务或仓库。
+
+```sh
+printf '%s' 'Review the supplied acceptance criteria for ambiguities.' | node apps/client/src/team.ts start 'Review' sonnet medium
+node apps/client/src/team.ts result MESSAGE_ID
+node apps/client/src/team.ts archive THREAD_ID
+node apps/client/src/team.ts restore THREAD_ID
+printf '%s' 'Which item needs clarification?' | node apps/client/src/team.ts follow THREAD_ID
+```
+
+用返回的 `threadId` 和 `messageId` 替换命令中的编号。收据丢失时，复用命令报出的 `THREADS_REQUEST_ID` 和完全相同的参数，避免重复执行。结果和失败通知显示在工作台中栏，原 Coordinator 可用 `result` 查询，不会自动消耗另一轮模型调用。
+
+右栏实时显示公开文字，结束时自动折叠过程。Agent 固定，用户可修改下一轮的模型和推理等级，实际可用选项取决于账号。归档保留原编号。恢复仅重新打开记录，下一次追问才按原编号继续。请保留原工作目录和 Claude 的本地会话文件。重启不重发执行结果不明的任务。核实后，Coordinator 可用 `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` 结束待核对的派单，不会将其标为成功。电脑重启后需启动工作台服务，本版不设置 Windows 登录启动。
+
+Antigravity CLI 适配目前覆盖参数构造和事件解析，桌面应用沿用原接入方式。
 
 ### 查看子会话执行过程
 
