@@ -41,7 +41,7 @@ Tabs update automatically. Saved records survive restarts in `~/.threads-local/w
 
 ### Delegate a review to Claude Code CLI
 
-The bound Coordinator can run these commands in the project. Install and sign in to [Claude Code](https://code.claude.com/docs/en/cli-reference) in the same environment as the server. The bridge trusts local processes under the same OS user. The first release supports text reviews only, with tools disabled and a five-minute limit. A dispatch uses the selected provider's quota. Replies over 100,000 UTF-16 code units are labelled as excerpts. Keep the original session for the full reply.
+The bound Coordinator can run these commands in the project. Install and sign in to [Claude Code](https://code.claude.com/docs/en/cli-reference) in the same environment as the server. The bridge trusts local processes under the same OS user. Text reviews and scoped code deliveries run with tools disabled and a five-minute limit per turn. A dispatch uses the selected provider's quota. Replies over 100,000 UTF-16 code units are labelled as excerpts. Keep the original session for the full reply.
 
 To use an existing gateway profile, set `THREADS_CLAUDE_SETTINGS` on the workbench service to an absolute path to a trusted Claude settings JSON file accessible from its environment. Restart the service. Threads passes the path to Claude Code with `--settings` and `--restricted`. The provider may map the displayed model alias to another model. Do not put credentials in tasks or the repository.
 
@@ -53,7 +53,7 @@ node apps/client/src/team.ts restore THREAD_ID
 printf '%s' 'Which item needs clarification?' | node apps/client/src/team.ts follow THREAD_ID
 ```
 
-Replace the IDs with the returned `threadId` and `messageId`. Each distinct request starts one turn. To retry a lost receipt, reuse the printed `THREADS_REQUEST_ID` and identical inputs. A report appears in the web Coordinator timeline without triggering another model call. Use `result` to retrieve it from the original Coordinator.
+Replace the IDs with the returned `threadId` and `messageId`. An ordinary dispatch starts one turn. An authorized question can add a peer turn and a continuation. To retry a lost receipt, reuse the printed `THREADS_REQUEST_ID` and identical inputs. A report appears in the web Coordinator timeline without triggering another model call. Use `result` to retrieve it from the original Coordinator.
 
 The right pane streams public text, then folds the steps when a result arrives. The user can change the model alias and effort for the next turn, subject to account support. The agent stays fixed. Archive preserves the native session ID. Restore reopens the record. Follow-up resumes that exact session in the original working directory. Keep its local session file. A restart does not replay interrupted work. After checking the outcome, the Coordinator can run `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` to close an uncertain request without a retry. This does not approve a result. A workbench restart requires the service to be started again. Windows login startup is not installed.
 
@@ -69,7 +69,7 @@ printf '%s' 'What is the first constraint?' | node apps/client/src/team.ts follo
 
 Optionally supply a model and effort after `--agy`. Omit them or use `default` for the CLI defaults. Change next-turn settings in the right pane. The first launch waits for a native conversation ID. Follow-ups resume that exact ID. Use the archive, restore and resolve commands above. Archiving closes the record in Threads only. Without a confirmed ID, the thread cannot resume. Check uncertain deliveries before retrying. Threads never resends them automatically.
 
-Currently limited to text reviews with prompts sent on standard input. Use trusted local environments. Existing hooks and extensions remain under the native clients' control. Codex Desktop acts as Coordinator. Starting a Codex CLI member from the workbench is not supported yet.
+Text reviews and scoped code deliveries receive prompts on standard input. Use trusted local environments. Existing hooks and extensions remain under the native clients' control. Codex Desktop acts as Coordinator. Starting a Codex CLI member from the workbench is not supported yet.
 
 ### Project briefing and task review
 
@@ -117,6 +117,24 @@ The center header saves a mode per project. In creative mode the Coordinator can
 ```json
 {"goal":"Check concurrent claims","steps":[{"id":"test","title":"Reproduce","owner":"Antigravity","critical":false,"status":"pending"},{"id":"check","title":"Review","owner":"Coordinator","critical":true,"status":"pending","dependsOn":["test"]}]}
 ```
+
+### Parallel code delivery and independent review
+
+This path supports small, pure JavaScript regressions. Use `team.ts list` to select two idle, confirmed CLI members in the same project. Give the implementation and the test distinct file grants. The workbench reads only the assigned files at the specified current Git commit. Members return complete file contents. Their separate copies and the combined candidate stay in private workbench storage. Project files, the index and branches stay untouched.
+
+Pipe this structure to `node apps/client/src/team.ts develop "$(git rev-parse HEAD)"`, substituting both member IDs. Optionally add a top-level `"context":{"name":"contract","version":1}` for an existing version both members may read. Reuse the same `THREADS_REQUEST_ID` when retrying a request.
+
+```json
+{"members":[
+  {"threadId":"CODE_ID","role":"code","paths":["tests/fixtures/coordination/claim.mjs"],"text":"Allow only the first concurrent claimant to win."},
+  {"threadId":"TEST_ID","role":"test","paths":["tests/fixtures/coordination/claim.test.mjs"],"text":"Import Claim from ./claim.mjs, call take concurrently and check the first owner wins and persists."}
+]}
+```
+
+1. The command returns a `batchId` and task IDs. Each member may deliver only their assigned files. A conflicting path, invalid member or stale context rolls back the whole dispatch. Read `brief` for status and open the right pane to inspect files.
+2. After all replies arrive, run `node apps/client/src/team.ts verify BATCH_ID`. The same independent test must fail an assertion on the original commit and pass on the candidate. The response includes a local candidate directory and digests. The Coordinator checks code, tests and evidence, then runs `review` for each task. The workbench rechecks the attempts, requirements, context and baseline. Nothing is merged or published automatically.
+3. A green baseline, missing input, absent assertions, runtime errors or unsupported host all block acceptance. For rework, use `review … return`, optionally `revise`, then supply the original `taskId` and current `version` per member in a new batch. Check the brief after restarting. Interrupted work is never replayed automatically.
+4. Use 2–8 members, existing pure `.mjs` implementations and one independent `*.test.mjs` file. The runner supports relative imports within the batch, `test(name, fn)` and common equality and truth assertions from `node:assert/strict`. It requires Linux x86-64, Node 24, `prlimit` and `setpriv` with Landlock and seccomp support. External packages, file I/O and networking are unavailable. The fixture intentionally retains a race so the baseline remains reproducible.
 
 ### Follow child activity
 

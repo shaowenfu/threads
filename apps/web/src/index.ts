@@ -187,6 +187,12 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       changed()
       return receipt
     }
+    if (method==='team/develop') return cli.develop(params)
+    if (method==='team/verify') {
+      const result=await store.brief.delivery.verify(params)
+      changed()
+      return result
+    }
     if (method==='team/follow') {
       const target=store.target(coordinatorId,String(params.threadId ?? ''))
       if (target && !isCliProvider(target.provider)) method='threads/sendToThread'

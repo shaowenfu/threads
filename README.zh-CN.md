@@ -41,7 +41,7 @@ Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App 
 
 ### 由 Coordinator 向 Claude Code CLI 派发评审
 
-在工作台服务所在环境安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。以下命令由已绑定的 Coordinator 在项目中运行。本机通信信任同一操作系统用户的进程。当前只支持文字评审，禁用工具，最长五分钟。真实派单会使用所选服务商的额度。超过 10 万个 UTF-16 单元的回复会标明为节选，原文保留在 Claude Code 原会话。
+在工作台服务所在环境安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。以下命令由已绑定的 Coordinator 在项目中运行。本机通信信任同一操作系统用户的进程。支持文字评审和限定文件的代码交付，禁用工具，每轮最长五分钟。真实派单会使用所选服务商的额度。超过 10 万个 UTF-16 单元的回复会标明为节选，原文保留在 Claude Code 原会话。
 
 使用已有的第三方网关时，在工作台服务中将 `THREADS_CLAUDE_SETTINGS` 设为可信 Claude 设置文件的绝对路径，确保服务能访问该 JSON 文件，然后重启服务。Threads 通过 `--settings` 和 `--restricted` 把路径交给 Claude Code。网关可能将界面上的模型别名映射到其他模型。请勿把密钥写进任务或仓库。
 
@@ -69,7 +69,7 @@ printf '%s' 'What is the first constraint?' | node apps/client/src/team.ts follo
 
 `--agy` 后可选模型和推理等级，省略或使用 `default` 时沿用 CLI 默认值。右栏可改下一轮设置。首次执行时等待 CLI 报告原生会话编号，追问只按完整编号续接。归档、恢复和中断核对沿用上方命令。归档只关闭 Threads 中的记录。未确认编号时不能续聊，结果不明时须先核对，不自动重发。
 
-当前仅派发文字评审，任务通过标准输入提交。请使用可信的本机环境，现有本机扩展和钩子仍由各自的客户端管理。Codex Desktop 目前担任 Coordinator，尚不支持由工作台新建 Codex CLI 子会话。
+文字评审和限定文件的代码交付通过标准输入派发。请使用可信的本机环境，现有本机扩展和钩子仍由各自的客户端管理。Codex Desktop 目前担任 Coordinator，尚不支持由工作台新建 Codex CLI 子会话。
 
 ### 项目简报与验收
 
@@ -117,6 +117,24 @@ printf '%s' '设计边界用例。' | node apps/client/src/team.ts start '用例
 ```json
 {"goal":"核对并发领取","steps":[{"id":"test","title":"独立复现","owner":"Antigravity","critical":false,"status":"pending"},{"id":"check","title":"复核结果","owner":"Coordinator","critical":true,"status":"pending","dependsOn":["test"]}]}
 ```
+
+### 并行代码交付与独立复核
+
+这条路径只处理小范围的纯 JavaScript 回归修复。Coordinator 先用 `team.ts list` 选择同一项目内两位已经确认身份的空闲 CLI 成员，分别给出实现和测试的文件范围。工作台只从指定的当前 Git 提交读取授权文件。成员返回完整文件内容，工作台在私有数据目录生成独立副本和候选副本，不改项目文件、暂存区或分支。
+
+将下列结构通过标准输入传给 `node apps/client/src/team.ts develop "$(git rev-parse HEAD)"`，替换两个成员编号。需要共同约定时，在顶层加 `"context":{"name":"约定","version":1}` 指向已发布的版本。只用允许双方看到的资料。请求重试时复用同一个 `THREADS_REQUEST_ID`。
+
+```json
+{"members":[
+  {"threadId":"CODE_ID","role":"code","paths":["tests/fixtures/coordination/claim.mjs"],"text":"修复并发领取，只允许第一位成功。"},
+  {"threadId":"TEST_ID","role":"test","paths":["tests/fixtures/coordination/claim.test.mjs"],"text":"从 ./claim.mjs 导入 Claim，并发调用 take，断言第一位成功且 owner 保持不变。"}
+]}
+```
+
+1. 派发返回 `batchId` 和每项任务编号。不同成员只能交付各自获准的文件。文件冲突、无效成员或资料过期会取消整批派发。用 `brief` 查看状态，右栏可看源码和当前交付。
+2. 全部回信后执行 `node apps/client/src/team.ts verify BATCH_ID`。用相同的独立测试分别检查原提交和候选实现。只有旧版断言失败且候选通过，才允许 Coordinator 核对源码、测试和证据后逐项 `review`。校验返回本机候选目录与摘要。成员回复、需求、资料和基线的有效性会再次核对。不会自动合并或发布。
+3. 原版也通过、缺少文件、未执行断言、运行异常或环境不支持均不能通过。需要返工时用 `review … return` 退回，必要时 `revise` 修订，然后在新批次的成员项带上原 `taskId` 和最新 `version`。重启后先读简报，待核对任务不能自动重放。
+4. 限 2 至 8 位成员，现有纯 `.mjs` 实现和一位独立成员的一份 `*.test.mjs`。仅支持批内相对导入、`test(name, fn)`、`node:assert/strict` 常用相等及真假断言。运行环境需要 Linux x86-64、Node 24、`prlimit` 和支持 Landlock、seccomp 的 `setpriv`。不开放外部依赖、文件访问或联网。测试目录中故意保留有并发缺陷的示例，便于在固定提交上复现。
 
 ### 查看子会话执行过程
 

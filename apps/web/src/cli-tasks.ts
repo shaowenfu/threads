@@ -80,6 +80,79 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     bump()
     return true
   }
+  function enqueue(op:string,p:Params,specification?:string):{receipt:Record<string,unknown>;task?:Task} {
+    const coordinator = readId(p.coordinatorId,'Coordinator')
+    const matches = owner.all(coordinator) as Owner[]
+    if (matches.length!==1 || !matches[0].path) throw new WorkbenchError(403,'需要唯一、已绑定的本地项目。')
+    const {projectId,path} = matches[0]
+    const requestId = readId(p.requestId,'请求编号')
+    const id = op==='start' ? '' : readId(p.threadId,'子会话')
+    const text = op==='start' || op==='follow' ? readText(p.text,'任务',32000) : ''
+    const title = op==='start' ? readText(p.title,'任务名称',120) : ''
+    const agy=op==='start' && p.provider==='agy-cli'
+    const launch = op==='start' ? settings(p.model,p.effort,p.provider) : null
+    const resolution = op==='resolve' ? readId(p.messageId,'派发编号') : null
+    const account = !!resolution && p.reason==='account'
+    const retry=retrySpec(p), ref=contextRef(p.context)
+    const peerId=p.askPeer===undefined ? undefined : readId(p.askPeer,'问答目标成员')
+    if (ref && !text) throw new WorkbenchError(400,'只能在派发任务时指定资料。')
+    if (peerId && !text) throw new WorkbenchError(400,'只能在派发 CLI 任务时指定问答目标。')
+    if (retry && op!=='follow') throw new WorkbenchError(400,'请使用 follow 重派。')
+    const fingerprint = createHash('sha256').update(JSON.stringify(['cli',coordinator,projectId,op,id,text,title,launch,
+      ...(ref?[ref]:[]),...(agy?['agy-cli']:[]),...(retry?[retry]:[]),...(resolution?[resolution,account]:[]),
+      ...(peerId?[{askPeer:peerId}]:[])])).digest('hex')
+    const prior = db.prepare('SELECT fingerprint,result_id FROM receipts WHERE request_id=?').get(requestId)
+    if (prior) {
+      if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
+      const priorId = String(prior.result_id)
+      const threadId = text ? String(db.prepare('SELECT thread_id FROM messages WHERE id=?').get(priorId)?.thread_id) : priorId
+      requireMember(coordinator,projectId,threadId)
+      return {receipt:text?{threadId,messageId:priorId}:{threadId}}
+    }
+    const threadId = launch ? createThread(projectId,title) : id
+    if (launch) {
+      db.prepare('INSERT INTO child_bindings VALUES (?,?,?,?)').run(threadId,agy?'pending:'+threadId:randomUUID(),
+        agy?'Antigravity CLI':'Claude Code CLI',agy?'agy-cli':'claude-cli')
+      db.prepare('INSERT INTO cli_members(thread_id,coordinator_id,model,effort) VALUES (?,?,?,?)')
+        .run(threadId,coordinator,launch.model,launch.effort)
+    }
+    const m = requireMember(coordinator,projectId,threadId)
+    if (busy.get(m.sessionId)) throw new WorkbenchError(409,'任务运行中，请等结果后再操作。')
+    let task:Task|undefined
+    if (text) {
+      const peer=peerId ? requireMember(coordinator,projectId,peerId) : undefined
+      if (peer && (peer.id===threadId || peer.status!=='open' || !peer.confirmed)) {
+        throw new WorkbenchError(409,'请选择同项目中已打开、核实身份的另一名 CLI 成员。')
+      }
+      if (m.status!=='open' || (!launch && !m.confirmed)) throw new WorkbenchError(409,'请先恢复已核实身份的原会话。')
+      if (!launch && blocked.get(m.sessionId)?.delivery==='unknown') throw new WorkbenchError(409,'上次执行中断，需先核对原任务并确认恢复。')
+      const messageId = record(projectId,threadId,'message',text)
+      launchDelivery(messageId,m.sessionId,m.provider,m.model,m.effort)
+      db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(messageId,coordinator)
+      let prompt=brief.attach(projectId,coordinator,threadId,messageId,text,retry,title,ref,!!specification)
+      if (specification) prompt=readText(prompt+'\n\n'+specification,'交付要求与源码合计',32000)
+      if (peer) exchange.authorize(messageId,projectId,threadId,peer)
+      task = {provider:m.provider,threadId,messageId,projectId,path,text:peer?allowMemberQuestion(prompt):prompt,
+        sessionId:m.sessionId,model:m.model,effort:m.effort,resume:!launch,...(peer?{askPeer:true as const}:{})}
+    } else if (op==='resolve') {
+      const row = db.prepare("SELECT message_id,delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(m.sessionId)
+      if (row?.delivery!=='unknown' || row.message_id!==resolution) throw new WorkbenchError(409,'没有待核对的任务。')
+      db.prepare("UPDATE deliveries SET delivery=?,error=? WHERE message_id=?").run(account?'failed':'cancelled',
+        account ? (m.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message) : '已由 Coordinator 核对并结束，未重发。',row.message_id)
+      db.prepare('UPDATE child_activity SET status=? WHERE message_id=?').run(account?'failed':'interrupted',row.message_id)
+    } else {
+      if (op!=='archive' && op!=='restore') throw new WorkbenchError(400,'未知操作。')
+      const status = op==='archive'?'done':'open'
+      if (op==='archive' && blocked.get(m.sessionId)?.delivery==='unknown') throw new WorkbenchError(409,'请先核对中断任务。')
+      if (status!==m.status) {
+        db.prepare('UPDATE threads SET status=? WHERE id=?').run(status,threadId)
+        record(projectId,threadId,status==='done'?'done':'reopened',status==='done'?'已归档':'已恢复')
+      }
+    }
+    db.prepare('INSERT INTO receipts VALUES (?,?,?)').run(requestId,fingerprint,task?.messageId ?? threadId)
+    bump()
+    return {receipt:task?{threadId,messageId:task.messageId}:{threadId},task}
+  }
   return {
     finish(id:string,state:'answered'|'unknown'|'failed',reply?:string,reason?:string) {
       return transaction(()=>saveFinish(id,state,reply,reason))
@@ -197,78 +270,14 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
         return true
       })
     },
-    request(op:string,p:Params):{receipt:Record<string,unknown>;task?:Task} {
-      return transaction(()=>{
-        const coordinator = readId(p.coordinatorId,'Coordinator')
-        const matches = owner.all(coordinator) as Owner[]
-        if (matches.length!==1 || !matches[0].path) throw new WorkbenchError(403,'需要唯一、已绑定的本地项目。')
-        const {projectId,path} = matches[0]
-        const requestId = readId(p.requestId,'请求编号')
-        const id = op==='start' ? '' : readId(p.threadId,'子会话')
-        const text = op==='start' || op==='follow' ? readText(p.text,'任务',32000) : ''
-        const title = op==='start' ? readText(p.title,'任务名称',120) : ''
-        const agy=op==='start' && p.provider==='agy-cli'
-        const launch = op==='start' ? settings(p.model,p.effort,p.provider) : null
-        const resolution = op==='resolve' ? readId(p.messageId,'派发编号') : null
-        const account = !!resolution && p.reason==='account'
-        const retry=retrySpec(p), ref=contextRef(p.context)
-        const peerId=p.askPeer===undefined ? undefined : readId(p.askPeer,'问答目标成员')
-        if (ref && !text) throw new WorkbenchError(400,'只能在派发任务时指定资料。')
-        if (peerId && !text) throw new WorkbenchError(400,'只能在派发 CLI 任务时指定问答目标。')
-        if (retry && op!=='follow') throw new WorkbenchError(400,'请使用 follow 重派。')
-        const fingerprint = createHash('sha256').update(JSON.stringify(['cli',coordinator,projectId,op,id,text,title,launch,
-          ...(ref?[ref]:[]),...(agy?['agy-cli']:[]),...(retry?[retry]:[]),...(resolution?[resolution,account]:[]),
-          ...(peerId?[{askPeer:peerId}]:[])])).digest('hex')
-        const prior = db.prepare('SELECT fingerprint,result_id FROM receipts WHERE request_id=?').get(requestId)
-        if (prior) {
-          if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
-          const priorId = String(prior.result_id)
-          const threadId = text ? String(db.prepare('SELECT thread_id FROM messages WHERE id=?').get(priorId)?.thread_id) : priorId
-          requireMember(coordinator,projectId,threadId)
-          return {receipt:text?{threadId,messageId:priorId}:{threadId}}
-        }
-        const threadId = launch ? createThread(projectId,title) : id
-        if (launch) {
-          db.prepare('INSERT INTO child_bindings VALUES (?,?,?,?)').run(threadId,agy?'pending:'+threadId:randomUUID(),
-            agy?'Antigravity CLI':'Claude Code CLI',agy?'agy-cli':'claude-cli')
-          db.prepare('INSERT INTO cli_members(thread_id,coordinator_id,model,effort) VALUES (?,?,?,?)')
-            .run(threadId,coordinator,launch.model,launch.effort)
-        }
-        const m = requireMember(coordinator,projectId,threadId)
-        if (busy.get(m.sessionId)) throw new WorkbenchError(409,'任务运行中，请等结果后再操作。')
-        let task:Task|undefined
-        if (text) {
-          const peer=peerId ? requireMember(coordinator,projectId,peerId) : undefined
-          if (peer && (peer.id===threadId || peer.status!=='open' || !peer.confirmed)) {
-            throw new WorkbenchError(409,'请选择同项目中已打开、核实身份的另一名 CLI 成员。')
-          }
-          if (m.status!=='open' || (!launch && !m.confirmed)) throw new WorkbenchError(409,'请先恢复已核实身份的原会话。')
-          if (!launch && blocked.get(m.sessionId)?.delivery==='unknown') throw new WorkbenchError(409,'上次执行中断，需先核对原任务并确认恢复。')
-          const messageId = record(projectId,threadId,'message',text)
-          launchDelivery(messageId,m.sessionId,m.provider,m.model,m.effort)
-          db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(messageId,coordinator)
-          const prompt=brief.attach(projectId,coordinator,threadId,messageId,text,retry,title,ref)
-          if (peer) exchange.authorize(messageId,projectId,threadId,peer)
-          task = {provider:m.provider,threadId,messageId,projectId,path,text:peer?allowMemberQuestion(prompt):prompt,
-            sessionId:m.sessionId,model:m.model,effort:m.effort,resume:!launch,...(peer?{askPeer:true as const}:{})}
-        } else if (op==='resolve') {
-          const row = db.prepare("SELECT message_id,delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(m.sessionId)
-          if (row?.delivery!=='unknown' || row.message_id!==resolution) throw new WorkbenchError(409,'没有待核对的任务。')
-          db.prepare("UPDATE deliveries SET delivery=?,error=? WHERE message_id=?").run(account?'failed':'cancelled',
-            account ? (m.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message) : '已由 Coordinator 核对并结束，未重发。',row.message_id)
-          db.prepare('UPDATE child_activity SET status=? WHERE message_id=?').run(account?'failed':'interrupted',row.message_id)
-        } else {
-          if (op!=='archive' && op!=='restore') throw new WorkbenchError(400,'未知操作。')
-          const status = op==='archive'?'done':'open'
-          if (op==='archive' && blocked.get(m.sessionId)?.delivery==='unknown') throw new WorkbenchError(409,'请先核对中断任务。')
-          if (status!==m.status) {
-            db.prepare('UPDATE threads SET status=? WHERE id=?').run(status,threadId)
-            record(projectId,threadId,status==='done'?'done':'reopened',status==='done'?'已归档':'已恢复')
-          }
-        }
-        db.prepare('INSERT INTO receipts VALUES (?,?,?)').run(requestId,fingerprint,task?.messageId ?? threadId)
-        bump()
-        return {receipt:task?{threadId,messageId:task.messageId}:{threadId},task}
+    request(op:string,p:Params) {
+      return transaction(()=>enqueue(op,p))
+    },
+    develop(p:Params) {
+      return brief.delivery.develop<Task>(p,member=>{
+        const {task}=enqueue('follow',member,String(member.specification))
+        if (!task) throw new WorkbenchError(409,'成员未接单。')
+        return task
       })
     },
   }
@@ -350,6 +359,12 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     }
   }
   return {
+    async develop(p:Params) {
+      const {receipt,tasks}=await store.develop(p)
+      for (const task of tasks) void execute({task})
+      changed()
+      return receipt
+    },
     request(op:string,p:Params) {
       const {receipt,task} = store.request(op,p)
       if (task) void execute({task})

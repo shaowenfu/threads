@@ -31,7 +31,7 @@ type Thread = {id: string; title: string; status: ThreadStatus; createdAt: numbe
   provider?:ChildProvider|CliProvider; sessionId?:string; sessionName?:string; sessionStatus?:string}
 export type Message = {
   id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
-  taskId?:string; taskVersion?:number; stale?:boolean
+  taskId?:string; taskVersion?:number; assignmentMessageId?:string|null; stale?:boolean
   source?:'desktop'; provider?:ChildProvider|CliProvider; reportStatus?:string; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
 }
 type Project = {id: string; name: string; path: string; environment: string}
@@ -366,7 +366,7 @@ export function openWorkbench(home: string) {
     throw error
   }
 
-  const brief = projectBrief(db,transaction)
+  const brief = projectBrief(db,transaction,home)
   const findProject = db.prepare('SELECT path FROM projects WHERE id = ?')
   const findCoordinator = db.prepare('SELECT session_id AS id, name FROM coordinators WHERE project_id=?')
   const bindings = db.prepare(`
@@ -857,6 +857,7 @@ export function openWorkbench(home: string) {
             coalesce(d.provider,r.provider) AS provider,nullif(coalesce(d.source,r.source),'steer') AS source,
             CASE WHEN cr.message_id IS NOT NULL THEN 'coordinator' ELSE a.provider END AS sender,
             t.title AS senderTitle,x.task_id AS taskId,x.version AS taskVersion,
+            (SELECT g.message_id FROM delivery_grants g WHERE g.message_id=x.message_id) AS assignmentMessageId,
             CASE WHEN x.task_id IS NOT NULL THEN x.version<>p.version OR x.attempt<>p.attempt OR ctx.version IS NOT ctx.latest
               OR b.session_id IS NOT r.session_id OR b.provider IS NOT r.provider END AS stale,
             CASE WHEN d.source IS NOT 'desktop' THEN d.delivery END AS delivery, d.error, coalesce(d.session_name,r.session_name) AS sessionName
@@ -879,9 +880,9 @@ export function openWorkbench(home: string) {
           const id = row.message_id as string
           pictures.set(id,[...pictures.get(id) ?? [],String(row.name)])
         }
-        for (const {projectId,taskId,taskVersion,stale,...message} of messages) {
+        for (const {projectId,taskId,taskVersion,assignmentMessageId,stale,...message} of messages) {
           byId.get(projectId)?.messages.push({...message,pictures:pictures.get(message.id),
-            ...(taskId?{taskId,taskVersion,stale:!!stale}:{})})
+            ...(taskId?{taskId,taskVersion,stale:!!stale}:{}),...(assignmentMessageId?{assignmentMessageId}:{})})
         }
         // Mirror one durable answer to the originating coordinator. This never
         // queues a model turn, and a different coordinator cannot inherit it.

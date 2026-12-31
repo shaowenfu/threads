@@ -242,10 +242,14 @@ function render() {
   renderProjectMode()
   $('#context').innerHTML = `<button data-action="edit" title="${esc(project.path || '项目设置')}">${icon('folder')}${text(project.name)}</button>
     ${project.branch ? `<span>·</span><button data-action="edit">${icon('branch')}${text(project.branch)}</button>` : ''}`
-  const taskVersions = new Map(project.brief?.tasks.map(task => [task.id, task.version]))
-  const entries = project.messages.filter(m => !m.threadId || Object.hasOwn(verbs, m.kind)).map(m =>
-    m.taskId && m.taskVersion != null && taskVersions.has(m.taskId) && m.taskVersion !== taskVersions.get(m.taskId)
-      ? {...m, stale: true} : m)
+  const tasks = new Map(project.brief?.tasks.map(task => [task.id, task]))
+  indexBatchReplies(tasks)
+  const entries = project.messages.filter(m => !m.threadId || Object.hasOwn(verbs, m.kind)).map(m => {
+    const task = tasks.get(m.taskId)
+    const stale = m.taskVersion != null && task && m.taskVersion !== task.version
+    const batchReport = m.kind === 'report' && m.reportStatus === 'answered' && batchTask(task)
+    return stale || batchReport ? {...m, stale: m.stale || stale, batchReport} : m
+  })
   $('#center').classList.toggle('empty', !entries.length)
   composer($('#write'))
   const timeline = $('#timeline')
@@ -341,6 +345,71 @@ function updateActivityEntry(entry, activity, before) {
 }
 const expandedMessages = new Set()
 const messageKey = id => JSON.stringify([projectId, id])
+const batchRoles = {test: '测试交付', code: '开发交付'}
+const batchTask = task => task?.batchId && Object.hasOwn(batchRoles, task.assignment?.role)
+const batchReplies = new Map()
+const currentBatchReplies = new Map()
+const batchResultLabel = result => {
+  if (result?.status === 'ready') return `候选交付 · ${result.files.length} 个文件`
+  if (result?.status === 'invalid') return '交付格式或文件范围不匹配'
+  if (result?.status === 'old') return '旧派单交付 · 仅供参考'
+  if (result?.status === 'unmatched') return '无法确认交付对应的派单'
+  return '等待本次交付'
+}
+function parseBatchFiles(text, paths) {
+  if (!Array.isArray(paths) || !paths.length || paths.some(path => typeof path !== 'string' || !path)) return
+  const remaining = new Set(paths)
+  if (remaining.size !== paths.length) return
+  const fence = /^```json[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```$/i.exec(text.trim())
+  try {
+    const {files} = JSON.parse(fence?.[1] ?? text)
+    if (Array.isArray(files) && files.length === paths.length && files.every(file =>
+      file && typeof file.content === 'string' && remaining.delete(file.path))) return files
+  } catch {
+    // A malformed result remains available via Copy original.
+  }
+}
+function indexBatchReplies(tasks) {
+  batchReplies.clear()
+  currentBatchReplies.clear()
+  for (const message of project.messages) {
+    if (message.kind !== 'reply') continue
+    const task = tasks.get(message.taskId)
+    if (!batchTask(task)) {
+      if (message.assignmentMessageId) batchReplies.set(message.id, {status:'unmatched', id:message.id})
+      continue
+    }
+    const sameDispatch = message.threadId === task.threadId && message.assignmentMessageId && message.assignmentMessageId === task.messageId
+    const stale = message.stale || task.status === 'stale' || message.taskVersion !== task.version
+      || (task.runVersion != null && task.runVersion !== task.version)
+    const files = sameDispatch && !stale ? parseBatchFiles(message.text, task.assignment.paths) : undefined
+    const status = !message.assignmentMessageId || message.threadId !== task.threadId ? 'unmatched'
+      : stale || !sameDispatch ? 'old' : files ? 'ready' : 'invalid'
+    const result = {status, files, id:message.id}
+    batchReplies.set(message.id, result)
+    if (sameDispatch) currentBatchReplies.set(task.id, result)
+  }
+}
+function renderBatchReply(bubble, result) {
+  const title = document.createElement('p')
+  title.className = 'batch-reply-label'
+  title.dataset.status = result.status
+  title.textContent = batchResultLabel(result)
+  bubble.append(title)
+  if (result.status !== 'ready') return
+  const template = document.createElement('template')
+  template.innerHTML = `<details class="batch-file code-block">
+    <summary>${icon('down')}<code></code></summary>
+    <div class="code-toolbar"><span>源码预览</span><button type="button" class="code-copy" data-action="copy-code">复制代码</button></div>
+    <pre tabindex="0"><code></code></pre>
+  </details>`
+  for (const {path, content} of result.files) {
+    const file = template.content.cloneNode(true)
+    file.querySelector('summary code').textContent = path
+    file.querySelector('pre code').textContent = content
+    bubble.append(file)
+  }
+}
 function updateMessageToggles(toggles) {
   // Measure the whole batch before changing any button's visibility.
   const hidden = Array.from(toggles, toggle => {
@@ -400,7 +469,10 @@ function feedEntry(m) {
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
     const bubble = template.content.querySelector('.rich-message')
-    bubble.append(renderMessage(m))
+    if (m.batchReply) renderBatchReply(bubble, m.batchReply)
+    else if (m.batchReport) {
+      bubble.innerHTML = `<button type="button" class="batch-report" data-action="brief-task" data-id="${esc(m.taskId)}">${icon('board')}查看交付与验收</button>`
+    } else bubble.append(renderMessage(m))
     if (collapsible) bubble.querySelector('.message-plain').toggleAttribute('data-collapsed', !expanded)
   } else {
     const t = project.threads.find(t => t.id === m.threadId)
@@ -417,6 +489,7 @@ function needsUpdate(message, before) {
     message.senderTitle !== before.senderTitle || message.taskId !== before.taskId || message.taskVersion !== before.taskVersion || message.stale !== before.stale ||
     message.provider !== before.provider || message.createdAt !== before.createdAt ||
     message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
+    message.batchReply?.status !== before.batchReply?.status || message.batchReport !== before.batchReport ||
     message.text !== before.text || JSON.stringify(message.attachments) !== JSON.stringify(before.attachments) ||
     JSON.stringify(message.media) !== JSON.stringify(before.media)
 }
@@ -559,8 +632,10 @@ function rows(threads) {
   return threads.map(t => {
     const latest = project.messages.findLast(m => m.threadId === t.id && m.kind !== 'activity')
     const progress = runningChildren.get(t.id)
+    const candidate = batchReplies.get(latest?.id)
     const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
-      : latest && isConversationEntry(latest) ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : (t.status === 'open' ? '待处理' : '已完成')
+      : candidate ? batchResultLabel(candidate) : latest && isConversationEntry(latest)
+        ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : (t.status === 'open' ? '待处理' : '已完成')
     const binding = childConnection(t)
     const taskState = latestTasks.get(t.id)?.status
     const taskLabel = Object.hasOwn(taskLabels, taskState) ? taskLabels[taskState] : ''
@@ -654,9 +729,11 @@ function renderWorkers(preserveScroll = false) {
     label.dataset.status = task.status
     briefText(taskPanel, '.truncate', task.title)
     briefText(taskPanel, '.brief-status', Object.hasOwn(taskLabels, task.status) ? taskLabels[task.status] : '状态未知')
-    briefText(taskPanel, '.thread-task-result', task.status === 'stale' ? '' : task.summary || '')
+    briefText(taskPanel, '.thread-task-result', batchTask(task) ? batchResultLabel(currentBatchReplies.get(task.id))
+      : task.status === 'stale' ? '' : task.summary || '')
   }
   const notes = project.messages.filter(m => m.threadId === active.id && (isConversationEntry(m) || m.kind === 'activity'))
+    .map(m => batchReplies.has(m.id) ? {...m, batchReply:batchReplies.get(m.id)} : m)
   const log = pane.querySelector('.timeline')
   feed(log, notes, preserveScroll)
   log.classList.toggle('no-messages', !notes.length)
@@ -825,6 +902,8 @@ function briefItem(task) {
       ${task ? `<dl>
         <div class="brief-requirement"><dt>当前要求</dt><dd></dd></div>
         <div class="brief-context-reference" hidden><dt>引用的共享资料</dt><dd></dd></div>
+        <div class="brief-batch-paths" hidden><dt>授权文件</dt><dd><code></code></dd></div>
+        <div class="brief-batch-base" hidden><dt>原始基线</dt><dd><code></code></dd></div>
         <div class="brief-result"><dt></dt><dd></dd></div>
         <div class="brief-evidence"><dt></dt><dd></dd></div>
       </dl>
@@ -839,15 +918,18 @@ function briefItem(task) {
       </section>` : '<p class="brief-letter"></p>'}
       <div class="brief-footer">
         <time></time>
-        <button type="button" data-action="result">${icon('chats')}打开子会话</button>
+        <button type="button" data-action="result">${icon('chats')}<span>打开子会话</span></button>
       </div>
     </div>`
   return row
 }
 function updateBriefItem(row, entry, task, threads) {
+  const assignment = task && batchTask(entry) ? entry.assignment : null
+  const candidate = assignment ? currentBatchReplies.get(entry.id) : null
   briefText(row, '.brief-identity strong', task ? entry.title : entry.owner)
   briefText(row, '.brief-meta', task
-    ? [entry.owner, `要求 v${entry.version}`, entry.attempt > 0 ? `第 ${entry.attempt} 次派发` : ''].filter(Boolean).join(' · ') : '')
+    ? [entry.owner, `要求 v${entry.version}`, entry.attempt > 0 ? `第 ${entry.attempt} 次派发` : '',
+      assignment ? `${batchRoles[assignment.role]} · ${assignment.paths.length} 个授权文件` : ''].filter(Boolean).join(' · ') : '')
   const label = row.querySelector('.brief-status')
   const status = task ? entry.status : entry.delivery
   label.dataset.status = status
@@ -866,8 +948,20 @@ function updateBriefItem(row, entry, task, threads) {
         ? ` · 最新 v${latest}，请按最新版重新核对。` : ''
       briefText(reference, 'dd', `「${name}」v${version}${update}`)
     }
-    briefText(row, '.brief-result dt', (outdated ? '过期结果 · 仅供参考' : '结果摘要') + run)
-    briefText(row, '.brief-result dd', entry.summary || '暂无结果。')
+    row.querySelector('.brief-batch-paths').hidden = !assignment
+    row.querySelector('.brief-batch-base').hidden = !assignment
+    if (assignment) {
+      briefText(row, '.brief-batch-paths code', assignment.paths.join('\n'))
+      briefText(row, '.brief-batch-base code', assignment.baseline)
+      briefText(row, '.brief-result dt', '候选摘要' + run)
+      const candidateSummary = candidate?.status === 'ready'
+        ? candidate.files.map(file => `${file.path} · ${file.content.length} 字符`).join('\n')
+        : batchResultLabel(candidate)
+      briefText(row, '.brief-result dd', candidateSummary)
+    } else {
+      briefText(row, '.brief-result dt', (outdated ? '过期结果 · 仅供参考' : '结果摘要') + run)
+      briefText(row, '.brief-result dd', entry.summary || '暂无结果。')
+    }
     briefText(row, '.brief-evidence dt', outdated ? '过期结果的证据' : '验收证据')
     briefText(row, '.brief-evidence dd', entry.evidence || '')
     row.querySelector('.brief-evidence').hidden = !entry.evidence
@@ -903,7 +997,8 @@ function updateBriefItem(row, entry, task, threads) {
   link.hidden = !threads.has(entry.threadId)
   link.dataset.id = projectId
   link.dataset.child = entry.threadId
-  link.dataset.entry = task ? entry.messageId || '' : ''
+  link.dataset.entry = candidate?.id || (task ? entry.messageId || '' : '')
+  briefText(link, 'span', candidate ? '查看成员交付' : '打开子会话')
 }
 function syncBriefItems(id, entries, task, threads) {
   const list = $(id)
@@ -1257,7 +1352,7 @@ async function handle(action, el) {
       break
     }
     case 'copy-code':
-      await navigator.clipboard.writeText(el.closest('.code-block').querySelector('code').textContent)
+      await navigator.clipboard.writeText(el.closest('.code-block').querySelector('pre code').textContent)
       notify('已复制代码')
       break
     case 'copy-writing':

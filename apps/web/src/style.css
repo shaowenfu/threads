@@ -221,6 +221,18 @@ h2 { font-size: 18px; font-weight: 600; overflow-wrap: anywhere }
 .code-block pre { margin: 0; padding: 8px 10px; overflow-x: auto; background: var(--paper); font-size: 13px; line-height: 1.55 }
 .code-block pre:focus-visible { outline-offset: -2px }
 .code-block pre > code { display: block; width: max-content; min-width: 100%; font-size: inherit; white-space: pre; overflow-wrap: normal }
+.batch-reply-label { color: var(--low); font-size: 13px }
+.batch-reply-label[data-status=ready] { color: var(--accent); font-weight: 550 }
+.batch-reply-label[data-status=invalid], .batch-reply-label[data-status=old] { color: var(--brief-alert) }
+.batch-file summary { display: flex; align-items: center; gap: 6px; min-height: 32px; padding: 6px 8px; cursor: pointer; list-style: none }
+.batch-file summary:hover { background: var(--hover) }
+.batch-file summary::-webkit-details-marker { display: none }
+.batch-file summary svg { width: 14px; height: 14px; color: var(--muted) }
+.batch-file[open] summary svg { transform: rotate(180deg) }
+.batch-file summary code { min-width: 0; padding: 0; background: none; overflow-wrap: anywhere }
+.batch-file pre { max-height: min(40vh, 24em); overflow: auto }
+.batch-report { min-height: 30px; padding: 3px 7px; gap: 5px; color: var(--accent); font-size: 13px }
+.batch-report svg { width: 16px; height: 16px }
 .hljs-comment, .hljs-quote { color: var(--syntax-comment) }
 .hljs-keyword, .hljs-selector-tag, .hljs-meta .hljs-keyword, .hljs-doctag { color: var(--syntax-keyword) }
 .hljs-string, .hljs-regexp, .hljs-addition, .hljs-template-tag { color: var(--syntax-string) }
@@ -387,7 +399,8 @@ dialog .error { color: #df5955 }
 .brief-context-heading span { color: var(--low); font-size: 12px }
 .brief-context-list p { margin: 3px 0 0; color: var(--ink) }
 .brief-context-list p:empty { display: none }
-.brief-context-reference dd { overflow-wrap: anywhere }
+.brief-context-reference dd, .brief-batch-paths dd, .brief-batch-base dd { overflow-wrap: anywhere }
+.brief-batch-paths code, .brief-batch-base code { font-size: 12px }
 .brief-footer { display: flex; gap: 5px 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 10px }
 .brief-footer button { padding: 4px 5px; color: var(--accent); gap: 4px; font-size: 12px }
 .brief-footer button[hidden] { display: none }

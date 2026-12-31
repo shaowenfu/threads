@@ -45,9 +45,9 @@ const coordinatorId = process.env.CODEX_THREAD_ID
 const requestId = process.env.THREADS_REQUEST_ID || randomUUID()
 try {
   if (!coordinatorId) throw Error('请通过已绑定的 Coordinator 操作。')
-  if (!['start','follow','result','archive','restore','resolve','list','brief','task','context','publish','revise','review','plan'].includes(action) ||
+  if (!['start','follow','result','archive','restore','resolve','list','brief','task','context','publish','revise','review','plan','develop','verify'].includes(action) ||
       !['list','brief'].includes(action) && !subject) {
-    throw Error('team.ts start TITLE [--agy] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | result MESSAGE | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
+    throw Error('team.ts start TITLE [--agy] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | result MESSAGE | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | develop BASE | verify BATCH | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
   }
   const method = ['result','list','brief','task','context'].includes(action) ? 'threads/'+action : 'team/'+action
   const params:Record<string,unknown> = {coordinatorId,requestId}
@@ -70,6 +70,11 @@ try {
     if (!Number.isSafeInteger(offset)||offset<0||args.length>1) throw Error('请核对简报偏移量。')
     params.after=Number(subject ?? 0)
   }
+  else if (action==='develop') {
+    const {members,context}=JSON.parse(await readStdinText())
+    Object.assign(params,{base:subject,members,context})
+  }
+  else if (action==='verify') params.batchId=subject
   else if (action==='plan') {
     params.version=Number(subject)
     params.plan=JSON.parse(await readStdinText())
@@ -96,11 +101,11 @@ try {
     Object.assign(params,{taskId:args[0],version:Number(args[1])})
   }
   if (['start','follow','revise','review','publish'].includes(action)) params.text = await readStdinText()
-  const data = await callBridgeRpc(process.env.THREADS_BRIDGE_SOCKET || defaultBridgeSocketPath(),method,params)
+  const data = await callBridgeRpc(process.env.THREADS_BRIDGE_SOCKET || defaultBridgeSocketPath(),method,params,action==='verify'?30000:undefined)
   if (!data) throw Error('没有找到这条派发记录。')
   console.log(JSON.stringify(action==='brief'?summary(data as Brief,subject!==undefined,offset):data))
 } catch (error) {
   console.error(error instanceof Error ? error.message : '无法联系工作台。')
-  if (['start','follow','revise','review','publish','plan'].includes(action)) console.error('核对请求时请复用 THREADS_REQUEST_ID='+requestId)
+  if (['start','follow','revise','review','publish','plan','develop','verify'].includes(action)) console.error('核对请求时请复用 THREADS_REQUEST_ID='+requestId)
   process.exitCode=1
 }
