@@ -14,16 +14,33 @@ const isMobile = () => matchMedia('(max-width: 900px)').matches
 const verbs = {created: '创建了子会话', done: '标记为已完成', reopened: '重新打开了子会话'}
 const deliveryLabels = {
   sending: '发送中', waiting: '等待 Codex 当前轮结束', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
+  held: '等待在 Claude Desktop 中批准', sent: '已发送，等待 Claude Desktop 接收',
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
 const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
 const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
-const antigravitySession = thread => thread?.provider === 'antigravity' ? thread.sessionId : null
+const childProviders = {antigravity: 'Antigravity', claude: 'Claude Desktop'}
+const externalProvider = thread => Object.hasOwn(childProviders, thread?.provider) ? thread.provider : ''
+const externalSession = thread => externalProvider(thread) ? thread.sessionId : ''
 const antigravityStatus = (connected, waiting = false) => !connected ? 'Antigravity 未连接'
   : waiting ? 'Antigravity 处理中' : 'Antigravity 已连接'
 const pendingDeliveries = new Set(['sending', 'queued', 'running'])
+const claudePendingDeliveries = new Set([...pendingDeliveries, 'held', 'sent'])
 const waitingThreads = new Set()
+function childConnection(thread) {
+  if (!externalSession(thread)) return null
+  const waiting = waitingThreads.has(thread.id)
+  if (thread.provider === 'antigravity') {
+    const online = Boolean(state.antigravityConnected)
+    return {online, waiting, label: antigravityStatus(online, waiting)}
+  }
+  const online = thread.sessionStatus !== 'offline'
+  const busy = thread.sessionStatus === 'active'
+  const label = !online ? '未连接' : waiting ? '等待回复'
+    : busy ? '处理中 · 可发至下一轮' : thread.sessionStatus === 'idle' ? '空闲' : '状态未知'
+  return {online, waiting, busy, label: 'Claude Desktop ' + label}
+}
 const isConversationEntry = m => m.kind === 'message' || m.kind === 'prompt' || m.kind === 'reply'
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
 function stamp(time) {
@@ -32,6 +49,7 @@ function stamp(time) {
 }
 
 let state, project, active = null, target = null, filter = 'all', timer, connected = false
+let refreshSequence = 0, appliedRefresh = 0
 let projectId = sessionStorage.getItem('project')
 let threadId = sessionStorage.getItem('thread')
 const draftKey = (id = '') => 'draft:' + projectId + ':' + id
@@ -59,11 +77,19 @@ function connection(ok) {
   })
 }
 async function refresh() {
+  const sequence = ++refreshSequence
   const response = await fetch('/api/state', {cache:'no-store'})
   if (!response.ok) throw Error('无法加载工作台')
   const next = await response.json()
-  if (state && (next.version < state.version ||
-    (next.version === state.version && next.antigravityConnected === state.antigravityConnected))) return
+  if (state && next.version < state.version) return
+  if (state && next.version === state.version) {
+    if (sequence < appliedRefresh) return
+    appliedRefresh = sequence
+    const statusChanged = next.projects.some((p, i) => p.threads.some((t, j) =>
+      t.sessionStatus !== state.projects[i]?.threads[j]?.sessionStatus))
+    if (!statusChanged && next.antigravityConnected === state.antigravityConnected) return
+  }
+  appliedRefresh = Math.max(appliedRefresh, sequence)
   state = next
   render()
 }
@@ -106,7 +132,9 @@ function render() {
   project = state.projects.find(p => p.id === projectId) || state.projects[0]
   waitingThreads.clear()
   for (const m of project.messages) {
-    if (m.kind === 'prompt' && m.provider === 'antigravity' && pendingDeliveries.has(m.delivery)) {
+    if (m.threadId && m.kind === 'prompt' && m.source !== 'desktop' &&
+      ((m.provider === 'antigravity' && pendingDeliveries.has(m.delivery)) ||
+        (m.provider === 'claude' && claudePendingDeliveries.has(m.delivery)))) {
       waitingThreads.add(m.threadId)
     }
   }
@@ -240,29 +268,30 @@ function feedEntry(m) {
     const prompt = m.kind === 'prompt'
     const reply = m.kind === 'reply'
     const desktop = m.source === 'desktop'
-    const antigravity = m.provider === 'antigravity'
-    const fromAntigravity = prompt && m.sender === 'antigravity'
-    const provider = antigravity ? 'Antigravity' : 'Codex Desktop'
+    const providerId = m.threadId ? externalProvider(m) : ''
+    const provider = childProviders[providerId] || 'Codex Desktop'
+    const inbound = prompt && Object.hasOwn(childProviders, m.sender)
     const session = m.sessionName ? provider + ' · ' + m.sessionName : provider
-    const author = reply ? (antigravity ? 'Antigravity' : 'Codex')
-      : fromAntigravity ? ['Antigravity 主动来信', m.senderTitle].filter(Boolean).join(' · ')
+    const author = reply ? (providerId ? provider : 'Codex')
+      : inbound ? [childProviders[m.sender] + ' 主动来信', m.senderTitle].filter(Boolean).join(' · ')
       : prompt && m.sender === 'coordinator' ? 'Coordinator'
-      : prompt && desktop ? '我 · Desktop' : '我'
+      : prompt && desktop ? (providerId ? '我 · ' + provider : '我 · Desktop') : '我'
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
+    const deliveryLabel = providerId && delivery === 'running' ? provider + ' 处理中'
+      : providerId && delivery === 'cancelled' ? '已取消'
+      : providerId === 'antigravity' && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]
     const sent = prompt && (!desktop || m.delivery)
-    const collapsible = !reply && !fromAntigravity && m.sender !== 'coordinator'
+    const collapsible = !reply && !inbound && m.sender !== 'coordinator'
     const expanded = collapsible && expandedMessages.has(messageKey(m.id))
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
-      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || (desktop && !fromAntigravity) ? session : author)}">${esc(author)}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
+      <div class="line entry-meta"><strong class="truncate" title="${esc(reply || (desktop && !inbound) ? session : author)}">${esc(author)}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
         ${collapsible ? `<button type="button" class="message-toggle" data-action="toggle-message" data-id="${esc(m.id)}" aria-expanded="${expanded}" hidden>${expanded ? '收起' : '展开'}</button>` : ''}
       </div>
       <div class="bubble rich-message"></div>
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
-        <span>${antigravity && delivery === 'running' ? 'Antigravity 处理中'
-          : antigravity && delivery === 'cancelled' ? '已取消'
-          : antigravity && delivery === 'queued' ? '等待 Antigravity 会话' : deliveryLabels[delivery]}</span>
-        ${(delivery === 'waiting' || delivery === 'queued') && !antigravity ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
+        <span>${deliveryLabel}</span>
+        ${(delivery === 'waiting' || delivery === 'queued') && !m.threadId ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
       </div>` : ''}
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
@@ -337,10 +366,12 @@ function composer(el, id = '') {
   const main = !id
   const coordinator = main && !dest ? project.coordinator : null
   const thread = main ? null : project.threads.find(t => t.id === id)
-  const externalSession = antigravitySession(thread)
+  const sessionId = externalSession(thread)
+  const provider = externalProvider(thread)
+  const providerName = childProviders[provider]
   const key = main && project.coordinator
     ? draftKey(dest ? 'target:' + dest.id : 'coordinator:' + coordinator.id)
-    : draftKey(externalSession ? id + ':antigravity:' + externalSession : id)
+    : draftKey(sessionId ? id + ':' + provider + ':' + sessionId : id)
   if (el.dataset.key !== key) {
     el.dataset.key = key
     el.innerHTML = `
@@ -364,35 +395,37 @@ function composer(el, id = '') {
   const area = el.querySelector('textarea')
   area.placeholder = main && coordinator ? '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
-    : externalSession ? '发给 Antigravity 会话…' : '写给这个子会话…'
+    : sessionId ? `发给 ${providerName} 会话…` : '写给这个子会话…'
   const form = area.form
   form.dataset.draft = key
   form.dataset.coordinator = coordinator?.id || ''
-  form.dataset.externalSession = externalSession || ''
+  form.dataset.externalSession = sessionId || ''
+  form.dataset.externalProvider = provider
   const send = form.querySelector('.send')
-  send.setAttribute('aria-label', coordinator ? '发给 Codex Desktop' : externalSession ? '发给 Antigravity' : '保存消息')
+  send.setAttribute('aria-label', coordinator ? '发给 Codex Desktop' : sessionId ? '发给 ' + providerName : '保存消息')
   updateSendButton(area)
   const mode = form.querySelector('.mode')
   const label = coordinator ? 'Codex Desktop · ' + coordinator.name
-    : externalSession ? 'Antigravity · ' + (thread.sessionName || externalSession.slice(-8)) : '本地记录'
+    : sessionId ? providerName + ' · ' + (thread.sessionName || sessionId.slice(-8)) : '本地记录'
   if (mode.title !== label) {
     mode.title = label
     mode.innerHTML = `${icon('pc')}${text(label)}${icon('down')}`
   }
-  mode.classList.toggle('bound', Boolean(coordinator || externalSession))
+  mode.classList.toggle('bound', Boolean(coordinator || sessionId))
   if (main) el.querySelector('.target').innerHTML = dest
     ? `<button type="button" data-action="unmention" title="取消指定子会话">@${text(dest.title)}${icon('x')}</button>` : ''
 }
 function updateSendButton(area) {
   const form = area.form
-  const {draft, coordinator, externalSession, thread} = form.dataset
-  const disconnected = externalSession && !state.antigravityConnected
-  const waiting = externalSession && waitingThreads.has(thread)
+  const {draft, coordinator, externalSession: sessionId, externalProvider: provider, thread} = form.dataset
+  const status = sessionId ? childConnection(project.threads.find(t => t.id === thread)) : null
+  const disconnected = status?.online === false
   const send = form.querySelector('.send')
-  send.disabled = !area.value.trim() || sendingDrafts.has(draft) || Boolean(disconnected || waiting)
-  send.title = disconnected ? 'Antigravity 未连接，草稿会保留'
-    : waiting ? '等待 Antigravity 回复，草稿会保留'
-    : coordinator || externalSession ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
+  send.disabled = !area.value.trim() || sendingDrafts.has(draft) || Boolean(disconnected || status?.waiting)
+  send.title = disconnected ? `${childProviders[provider]} 未连接，草稿会保留`
+    : status?.waiting ? `等待 ${childProviders[provider]} 回复，草稿会保留`
+    : status?.busy ? 'Enter 发送至 Claude Desktop 下一轮，Shift + Enter 换行'
+    : coordinator || sessionId ? 'Enter 发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
 }
 function updateComposer(area) {
   updateSendButton(area)
@@ -401,12 +434,11 @@ function updateComposer(area) {
 function rows(threads) {
   return threads.map(t => {
     const latest = project.messages.findLast(m => m.threadId === t.id)
-    const bound = antigravitySession(t)
-    const waiting = Boolean(bound && state.antigravityConnected && waitingThreads.has(t.id))
+    const binding = childConnection(t)
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${status(t)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
-      ${bound ? `<span class="antigravity-status" data-connected="${Boolean(state.antigravityConnected)}"
-        data-waiting="${waiting}">${antigravityStatus(state.antigravityConnected, waiting)}</span>` : ''}
+      ${binding ? `<span class="thread-session-status${t.provider === 'antigravity' ? ' antigravity-status' : ''}"
+        data-connected="${binding.online}" data-waiting="${Boolean(binding.online && (binding.waiting || binding.busy))}">${binding.label}</span>` : ''}
       <span class="preview">${esc(latest && isConversationEntry(latest) ? latest.text : (t.status === 'open' ? '待处理' : '已完成'))}</span></button>`
   }).join('')
 }
@@ -446,22 +478,22 @@ function renderWorkers() {
         <button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>
       </div>
       <div class="thread-connection">
-        <span class="antigravity-status" role="status" hidden></span>
+        <span class="thread-session-status" role="status" hidden></span>
         ${done ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
       </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
       <div class="child-write"></div>`
   }
   if (!done) composer(pane.querySelector('.child-write'), active.id)
-  const binding = pane.querySelector('.antigravity-status')
-  const sessionId = antigravitySession(active)
-  binding.hidden = !sessionId
-  if (sessionId) {
-    const waiting = state.antigravityConnected && waitingThreads.has(active.id)
-    binding.dataset.connected = Boolean(state.antigravityConnected)
-    binding.dataset.waiting = waiting
+  const binding = pane.querySelector('.thread-session-status')
+  const sessionId = externalSession(active)
+  const connection = childConnection(active)
+  binding.hidden = !connection
+  binding.classList.toggle('antigravity-status', active.provider === 'antigravity')
+  if (connection) {
+    binding.dataset.connected = connection.online
+    binding.dataset.waiting = Boolean(connection.online && (connection.waiting || connection.busy))
     binding.title = active.sessionName ? active.sessionName + ' · ' + sessionId : sessionId
-    const label = antigravityStatus(state.antigravityConnected, waiting)
-    if (binding.textContent !== label) binding.textContent = label
+    if (binding.textContent !== connection.label) binding.textContent = connection.label
   }
   const notes = project.messages.filter(m => m.threadId === active.id && isConversationEntry(m))
   const log = pane.querySelector('.timeline')
@@ -568,7 +600,7 @@ function mention() {
   const threads = project.threads.filter(t => t.status === 'open')
   dialog('指定子会话', `<p>${project.coordinator
     ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
-    : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity，请使用右侧子会话的输入框。</p>
+    : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity 或 Claude Desktop，请使用右侧子会话的输入框。</p>
     <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${status(t)}${text(t.title)}</button>`).join('')}
     <button data-action="create">${icon('plus')}新建子会话</button></div>`)
 }
@@ -600,7 +632,7 @@ async function coordinators() {
     if (list.isConnected && modal.open) list.textContent = error.message
   }
 }
-async function bindThread(options, threadId, sessionId) {
+async function bindThread(options, threadId, provider, sessionId) {
   if (options.dataset.busy) return
   const errorLine = modal.querySelector('.error')
   options.dataset.busy = 'yes'
@@ -608,7 +640,7 @@ async function bindThread(options, threadId, sessionId) {
   try {
     await change('bindThread', {
       threadId,
-      provider: sessionId ? 'antigravity' : null,
+      provider,
       sessionId: sessionId || null,
     })
     if (options.isConnected && modal.open) {
@@ -625,14 +657,19 @@ async function bindThread(options, threadId, sessionId) {
 async function threadSessions(id) {
   const thread = project.threads.find(t => t.id === id)
   if (!thread) return
-  const bound = antigravitySession(thread)
-  dialog('选择子会话接入', `<p>绑定后，右侧输入框会发送到指定的 Antigravity 会话。发送的消息和回复会显示在此子会话中。</p>
-    <p class="antigravity-status" data-connected="${Boolean(state.antigravityConnected)}" role="status">${antigravityStatus(state.antigravityConnected)}</p>
+  const selectedProjectId = projectId
+  const bound = externalSession(thread)
+  dialog('选择子会话接入', `<p>绑定后，右侧输入框会发送到选中的会话，发送的消息和回复也会留在此子会话。</p>
     <div class="thread-session-options">
       <div class="results coordinator-options">
-        <button data-action="bind-thread" data-child="${esc(id)}" ${bound ? '' : 'disabled'}>
+        <button data-action="bind-thread" data-child="${esc(id)}" data-provider="${externalProvider(thread)}" ${bound ? '' : 'disabled'}>
           ${icon('pc')}<span>本地记录</span><small>${bound ? '解除绑定' : '当前使用'}</small></button>
-        <div class="coordinator-sessions" aria-live="polite"><p>正在查找本机 Antigravity 会话…</p></div>
+        ${Object.entries(childProviders).map(([provider, name]) => `
+          <section class="thread-session-group" data-provider="${provider}" aria-labelledby="sessions-${provider}">
+            <h3 id="sessions-${provider}">${name}</h3>
+            ${provider === 'antigravity' ? `<p class="thread-session-status antigravity-status" data-connected="${Boolean(state.antigravityConnected)}" role="status">${antigravityStatus(state.antigravityConnected)}</p>` : ''}
+            <div class="coordinator-sessions" aria-live="polite"><p>正在查找本机 ${name} 会话…</p></div>
+          </section>`).join('')}
       </div>
       <form class="manual-thread-binding" hidden>
         <label>Antigravity 会话 UUID<input name="sessionId" maxlength="36" required autocapitalize="off" spellcheck="false"
@@ -642,34 +679,42 @@ async function threadSessions(id) {
     </div>
     <p class="error" role="alert"></p>`)
   const options = modal.querySelector('.thread-session-options')
-  const list = options.querySelector('.coordinator-sessions')
   const manual = options.querySelector('.manual-thread-binding')
   manual.onsubmit = e => {
     e.preventDefault()
-    bindThread(options, id, manual.elements.sessionId.value)
+    bindThread(options, id, 'antigravity', manual.elements.sessionId.value)
   }
-  try {
-    const response = await fetch('/api/antigravity/sessions?' + new URLSearchParams({projectId}), {cache:'no-store'})
-    const result = await response.json()
-    if (!response.ok) throw Error(result.error || '无法加载 Antigravity 会话')
-    if (!options.isConnected || !modal.open) return
-    const status = modal.querySelector('.antigravity-status')
-    status.dataset.connected = Boolean(result.connected)
-    status.textContent = antigravityStatus(result.connected)
-    list.innerHTML = result.sessions.map(session => {
-      const selected = bound === session.id
-      const statusLabel = Object.hasOwn(sessionLabels, session.status) ? sessionLabels[session.status] : sessionLabels.unknown
-      return `<button data-action="bind-thread" data-id="${esc(session.id)}" data-child="${esc(id)}" title="${esc(session.name)} · ${esc(session.id)}" ${selected ? 'disabled' : ''}>
-        ${icon('chats')}<span>${text(session.name)}<small>${esc(session.id.slice(-8))} · ${statusLabel}</small></span>
-        ${selected ? '<small>已绑定</small>' : ''}</button>`
-    }).join('') || '<p>会话列表为空。可以输入会话 UUID 绑定。</p>'
-    manual.hidden = result.sessions.length > 0
-  } catch (error) {
-    if (options.isConnected && modal.open) {
+  await Promise.all(Object.entries(childProviders).map(async ([provider, name]) => {
+    const group = options.querySelector(`.thread-session-group[data-provider="${provider}"]`)
+    const list = group.querySelector('.coordinator-sessions')
+    try {
+      const query = new URLSearchParams({projectId: selectedProjectId})
+      const response = await fetch(`/api/${provider}/sessions?${query}`, {cache:'no-store'})
+      const result = await response.json()
+      if (!response.ok) throw Error(result.error || '无法加载 ' + name + ' 会话')
+      if (!options.isConnected || !modal.open) return
+      if (provider === 'antigravity') {
+        const status = group.querySelector('.antigravity-status')
+        status.dataset.connected = Boolean(result.connected)
+        status.textContent = antigravityStatus(result.connected)
+        manual.hidden = result.sessions.length > 0
+      }
+      list.innerHTML = result.sessions.map(session => {
+        const selected = thread.provider === provider && bound === session.id
+        const statusLabel = Object.hasOwn(sessionLabels, session.status) ? sessionLabels[session.status] : sessionLabels.unknown
+        return `<button data-action="bind-thread" data-id="${esc(session.id)}" data-child="${esc(id)}" data-provider="${provider}"
+          title="${esc(session.name)} · ${esc(session.id)}" ${selected ? 'disabled' : ''}>
+          ${icon('chats')}<span>${text(session.name)}<small>${esc(session.id.slice(-8))} · ${statusLabel}</small></span>
+          ${selected ? '<small>已绑定</small>' : ''}</button>`
+      }).join('') || (provider === 'antigravity'
+        ? '<p>会话列表为空。可以输入会话 UUID 绑定。</p>'
+        : '<p>当前项目没有可选的 Claude Desktop 会话。</p>')
+    } catch (error) {
+      if (!options.isConnected || !modal.open) return
       list.textContent = error.message
-      manual.hidden = false
+      if (provider === 'antigravity') manual.hidden = false
     }
-  }
+  }))
 }
 function settings() {
   dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
@@ -703,7 +748,7 @@ async function handle(action, el) {
     case 'settings': settings(); break
     case 'coordinators': await coordinators(); break
     case 'thread-sessions': await threadSessions(id); break
-    case 'bind-thread': await bindThread(el.closest('.thread-session-options'), child, id); break
+    case 'bind-thread': await bindThread(el.closest('.thread-session-options'), child, el.dataset.provider, id); break
     case 'bind-coordinator': {
       const options = modal.querySelector('.coordinator-options')
       const errorLine = modal.querySelector('.error')
@@ -851,7 +896,7 @@ app.addEventListener('input', e => {
 app.addEventListener('submit', async e => {
   e.preventDefault()
   const form = e.target, area = form.querySelector('textarea')
-  const {draft: key, coordinator, externalSession, thread: rightThread} = form.dataset
+  const {draft: key, coordinator, externalSession: sessionId, externalProvider: provider, thread: rightThread} = form.dataset
   if (!area.value.trim() || sendingDrafts.has(key)) return
   const child = rightThread || target
   const childThread = project.threads.find(t => t.id === child)
@@ -859,22 +904,23 @@ app.addEventListener('submit', async e => {
     notify('子会话已完成。请先重新打开，或取消指定。')
     return
   }
-  if (rightThread && (antigravitySession(childThread) || '') !== externalSession) {
+  if (rightThread && ((externalSession(childThread) || '') !== sessionId || externalProvider(childThread) !== provider)) {
     notify('子会话接入已更改。草稿已保留。')
     return
   }
-  if (externalSession && !state.antigravityConnected) {
-    notify('Antigravity 未连接，草稿已保留。')
+  const binding = rightThread ? childConnection(childThread) : null
+  if (binding?.online === false) {
+    notify(`${childProviders[provider]} 未连接，草稿已保留。`)
     return
   }
-  if (externalSession && waitingThreads.has(rightThread)) return
+  if (binding?.waiting) return
   const savedProject = projectId
   const value = area.value
   sendingDrafts.add(key)
   updateComposer(area)
   try {
     if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value})
-    else if (externalSession) await change('sendThread', {threadId: rightThread, sessionId: externalSession, text: value})
+    else if (sessionId) await change('sendThread', {threadId: rightThread, provider, sessionId, text: value})
     else await change('message', {threadId: child, text: value})
     if (sessionStorage.getItem(key) === value) {
       sessionStorage.removeItem(key)
@@ -890,7 +936,7 @@ app.addEventListener('submit', async e => {
     const log = $(child ? '#workers .timeline' : '#timeline')
     if (log) log.scrollTop = log.scrollHeight
   } catch (error) {
-    notify((coordinator || externalSession) && error.status === 409 ? `${error.message}。草稿已保留。` : error.message)
+    notify((coordinator || sessionId) && error.status === 409 ? `${error.message}。草稿已保留。` : error.message)
   } finally {
     sendingDrafts.delete(key)
     if (savedProject === projectId) {

@@ -41,6 +41,14 @@ For the WSL integration, configure Antigravity to launch Node.js 24 with the abs
 
 From the bound Codex Coordinator, run `node apps/client/src/antigravity.ts list` to find its bound children by title and Threads ID. Use `node apps/client/src/antigravity.ts status <thread-id>` to check the native session. Pipe text to `node apps/client/src/antigravity.ts ask <thread-id>` to send one request and wait for its reply. For a delayed reply, use `node apps/client/src/antigravity.ts result <message-id>` without resending. The right panel shows when a request is pending and lets you draft the next one. If delivery is uncertain, a late reply can still complete the latest request while the same child is bound. Threads never resends on timeout. An ordinary reply does not start a new Codex turn. The bridge trusts local processes running under your OS account. The native Antigravity interfaces may vary across versions.
 
+### Connect an existing Claude Desktop conversation
+
+Open the project's Claude Code conversation in the same WSL environment with cross-session messaging enabled. In a right-hand thread, use the session picker to select **Claude Desktop**. Threads lists live sessions in the project's directory. Binding sends nothing and imports no earlier history. Sending a message uses the selected account and quota. Approve held requests in Claude.
+
+For replies and new Desktop turns, configure the project's local Claude hooks for `SessionStart`, `UserPromptSubmit`, `Stop` and `SessionEnd`. Each runs Node.js 24 with the absolute path to [the client](apps/client/src/claude.ts) followed by `hook`. Use the same `THREADS_HOME` as the workbench. Hooks forward new text only for a bound session and match replies by prompt ID. Missing events are not recovered from transcripts.
+
+The Coordinator commands above also work with Claude threads. To send a separate report from Claude, pipe text to `node apps/client/src/claude.ts report` in the bound conversation. This requires the host to supply `CLAUDE_CODE_SESSION_ID`. Ordinary replies stay in the child thread.
+
 ### Send a message from a bound Antigravity child
 
 Run these commands in the original sessions. Use `node apps/client/src/antigravity.ts send <thread-id>` from Codex with the task on standard input to dispatch and return immediately. In Antigravity, send a separate message from the bound conversation.

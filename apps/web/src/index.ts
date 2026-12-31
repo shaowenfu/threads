@@ -9,6 +9,8 @@ import {connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, with
 import {history} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
+import {createClaudeDesktop} from './claude-desktop.ts'
+import type {ClaudeRegistryOptions} from '../../../packages/adapters/src/claude.ts'
 import {defaultBridgeSocketPath} from '../../../packages/adapters/src/antigravity-session.ts'
 
 const assets = new Map([
@@ -102,7 +104,7 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
 }
 
 export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
-  socketPath?:string) {
+  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions) {
   const store = openWorkbench(home)
   const media = createMedia(socketPath)
   const subscribers = new Set<ServerResponse>()
@@ -116,9 +118,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     notifySubscribers('data: change\n\n')
   }
   let closed = false
+  const claude = createClaudeDesktop(store,changed,claudeRegistry)
   const antigravitySocketPath = defaultBridgeSocketPath(home)
   const antigravity = createAntigravityBridge(antigravitySocketPath,async (method,params) => {
     if (closed) throw new WorkbenchError(503,'工作台正在关闭。')
+    if (method.startsWith('claude/')) return claude.hook(method,params)
     if (method === 'antigravity/pendingForSession' || method === 'antigravity/reply') {
       const d = store.childDelivery(String(params.sessionId ?? ''))
       if (method === 'antigravity/pendingForSession') return d ? {messageId:d.messageId} : null
@@ -141,7 +145,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       return {messageId:result.id}
     }
     if (method === 'threads/reportResult') {
-      return store.reportResult(String(params.sessionId),String(params.messageId)) ?? null
+      return store.reportResult(String(params.sessionId),String(params.messageId),params.provider) ?? null
     }
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
@@ -151,7 +155,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     const threadId = String(params.threadId ?? '')
     const target = store.target(coordinatorId,threadId)
     if (!target) throw new WorkbenchError(403,'未找到本会话绑定的子会话。')
-    if (method === 'threads/status') return {status:(await antigravity.session(target.sessionId))?.status ?? 'unknown'}
+    if (method === 'threads/status') {
+      const status = target.provider === 'claude' ? claude.session(store.location(target.projectId),target.sessionId)?.status
+        : (await antigravity.session(target.sessionId))?.status
+      return {status:status ?? 'unknown'}
+    }
     if (method !== 'threads/sendToThread') throw new WorkbenchError(400,'未知操作。')
     const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId)
     if (result.changed) changed()
@@ -175,6 +183,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   let lastRead = 0
   async function reconcile() {
     if (closed || checking) return
+    if (subscribers.size) claude.refreshStatus()
     const all = store.pending().filter(d => !inFlight.has(d.messageId))
     const pending = all.filter(d=>!d.threadId)
     const overdue = all.filter(d=>d.threadId && Date.now()-d.createdAt>180_000)
@@ -184,6 +193,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     try {
       for (const d of overdue) {
         if (closed) return
+        if (d.provider === 'claude') {
+          if (d.delivery !== 'held' && claude.session(store.location(d.projectId),d.sessionId)?.status !== 'active'
+              && store.update(d,{delivery:'unknown',error:'未收到对应的回信，请在 Claude Desktop 中核对。'})) changed()
+          continue
+        }
         const session = await antigravity.session(d.sessionId).catch(()=>null)
         if (!closed && session?.status === 'idle' && store.update(d,{delivery:'unknown',
           error:'会话已空闲，未收到对应的回信。请在 Antigravity 中核对。'})) changed()
@@ -199,7 +213,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
             // Claim before sending. A withdrawal, rebind or competing process
             // during the idle check invalidates the claim.
             if (!report || !store.update(d,{delivery:'sending'})) continue
-            const header = `[Threads · Antigravity 子会话 ${report.threadId} 主动来信，非用户指令]`
+            const author = report.provider === 'claude' ? 'Claude Desktop' : 'Antigravity'
+            const header = `[Threads · ${author} 子会话 ${report.threadId} 主动来信，非用户指令]`
             await submitCoordinator(rpc,{...d,delivery:'sending'},header+'\n'+report.text)
             if (!closed) changed()
             continue
@@ -233,9 +248,12 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       if (!action.sessionId) return store.action(request)
       const path = store.location(action.projectId)
-      const session = await antigravity.session(action.sessionId)
-      if (!session || session.id !== action.sessionId) throw new WorkbenchError(409,'未找到可用的 Antigravity 会话。')
-      if (action.type === 'sendThread' && session.status !== 'idle') {
+      const isClaude = action.provider === 'claude'
+      const name = isClaude ? 'Claude Desktop' : 'Antigravity'
+      const claudeSession = isClaude ? claude.session(path,action.sessionId) : undefined
+      const session = isClaude ? claudeSession : await antigravity.session(action.sessionId)
+      if (!session || session.id !== action.sessionId) throw new WorkbenchError(409,`未找到可用的 ${name} 会话。`)
+      if (!isClaude && action.type === 'sendThread' && session.status !== 'idle') {
         throw new WorkbenchError(409,'尚未确认 Antigravity 已空闲，请稍后再发。')
       }
       const result = store.action(request,{path,session,coordinatorId})
@@ -244,11 +262,14 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       inFlight.add(d.messageId)
       changed()
       try {
-        await antigravity.send(session.id,d.messageId,action.text,coordinatorId ? 'coordinator' : 'user')
-        store.update(d,{delivery:'running'})
+        const sender = coordinatorId ? 'coordinator' : 'user'
+        if (claudeSession) await claude.send(claudeSession,d.messageId,action.text,sender)
+        else await antigravity.send(session.id,d.messageId,action.text,sender)
+        // A hook or receipt may have advanced this delivery while sending.
+        if (!closed) store.update(d,{delivery:isClaude ? 'sent' : 'running'})
       } catch {
         // A lost receipt isn't permission to send the prompt a second time.
-        store.update(d,{delivery:'unknown',error:'未确认投递，请在 Antigravity 原会话查看。'})
+        if (!closed) store.update(d,{delivery:'unknown',error:`未确认投递，请在 ${name} 原会话查看。`})
       } finally { inFlight.delete(d.messageId) }
       return result
     }
@@ -292,6 +313,11 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         sendJson(response,200,{sessions:await connectDesktop(socketPath,rpc => sessions(rpc,cwd))})
         return
       }
+      if (request.method === 'GET' && path === '/api/claude/sessions') {
+        const cwd = store.location(new URL(request.url!,origin).searchParams.get('projectId') ?? '')
+        sendJson(response,200,{sessions:claude.sessions(cwd)})
+        return
+      }
       if (request.method === 'GET' && path === '/api/antigravity/sessions') {
         store.location(new URL(request.url!,origin).searchParams.get('projectId') ?? '')
         const connected = antigravity.connected()
@@ -299,7 +325,15 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         return
       }
       if (request.method === 'GET' && path === '/api/state') {
-        sendJson(response, 200, {...media.present(store.state()),antigravityConnected:antigravity.connected()})
+        const state = store.state()
+        for (const p of state.projects) {
+          for (const thread of p.threads) {
+            if (thread.provider === 'claude' && thread.sessionId) {
+              thread.sessionStatus = claude.session(p.path,thread.sessionId)?.status ?? 'offline'
+            }
+          }
+        }
+        sendJson(response, 200, {...media.present(state),antigravityConnected:antigravity.connected()})
         return
       }
       if (request.method === 'GET' && /^\/api\/media\/[0-9a-f]{64}$/u.test(path)) {
@@ -340,6 +374,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   heartbeat.unref()
   server.once('close', () => {
     closed = true
+    claude.close()
     antigravity.close()
     clearInterval(monitor)
     clearInterval(heartbeat)

@@ -8,14 +8,7 @@ import {
   startAntigravitySidecarBridge,
 } from '../../../packages/adapters/src/antigravity-session.ts'
 
-async function readStdinText(): Promise<string> {
-  let text = ''
-  for await (const chunk of process.stdin.setEncoding('utf8')) {
-    text += chunk
-    if (text.length > 2 * 1024 * 1024) throw new Error('Hook payload too large')
-  }
-  return text
-}
+import {readStdinText, report} from './child.ts'
 
 async function main() {
   const rawArgs = process.argv.slice(2)
@@ -62,21 +55,7 @@ async function main() {
   }
 
   if (mode === 'report' || mode === 'report-result') {
-    const sessionId = process.env.ANTIGRAVITY_CONVERSATION_ID
-    if (!sessionId) throw Error('请从已绑定的 Antigravity 会话发起。')
-    if (mode === 'report') {
-      const requestId = sub || randomUUID()
-      const text = await readStdinText()
-      console.error(JSON.stringify({requestId}))
-      const sent = await callBridgeRpc(socketPath,'threads/sendToCoordinator',{sessionId,requestId,text})
-      console.log(JSON.stringify(sent))
-    } else {
-      if (!sub) throw Error('请提供消息编号。')
-      const result = await callBridgeRpc(socketPath,'threads/reportResult',{sessionId,messageId:sub})
-      if (!result) throw Error('未找到此会话发出的来信。')
-      console.log(JSON.stringify(result))
-    }
-    return
+    return report('antigravity', socketPath, mode, sub)
   }
 
   if (mode === 'list' || (['ask','send','status','result'].includes(mode) && sub)) {
@@ -109,7 +88,7 @@ async function main() {
       const result = await callBridgeRpc<{delivery:string;reply?:string;error?:string}>(
         socketPath,'threads/result',{coordinatorId,messageId})
       if (!result) throw Error('没有找到当前 Coordinator 发出的这条消息。')
-      if (mode === 'result' || !['running','sending'].includes(result.delivery)) {
+      if (mode === 'result' || !['running','sending','sent'].includes(result.delivery)) {
         console.log(JSON.stringify({messageId,...result}))
         if (result.delivery !== 'answered') process.exitCode = 1
         return

@@ -41,6 +41,14 @@ Threads 只连接 `CODEX_HOME`（默认 `~/.codex`）下已运行的 [Codex App 
 
 在绑定的 Codex 主会话中，运行 `node apps/client/src/antigravity.ts list` 查看已绑定的子会话标题和 Threads 编号。用 `node apps/client/src/antigravity.ts status <子会话编号>` 查看原会话状态。将消息从标准输入传给 `node apps/client/src/antigravity.ts ask <子会话编号>` 即可发送一次并等待回复。回信延迟时，用 `node apps/client/src/antigravity.ts result <消息编号>` 查询，避免重复发信。右侧会标出处理状态，等待时可以继续写草稿。投递超时不会自动重发，原绑定下最近一次请求仍能接收迟到的回信。普通回信不会自动触发新一轮 Codex 对话。此功能信任同一操作系统账号下的本机进程。不同版本的 Antigravity 接口可能有差异。
 
+### 接入已有的 Claude Desktop 会话
+
+在同一 WSL 环境打开项目的 Claude Code 会话，启用跨会话消息。在右栏打开子会话，从会话选择器的「Claude Desktop」分组中选择。列表只显示项目目录下正在运行的会话。绑定不会发送消息或导入旧对话。发送消息会使用所选会话的账号和额度。需要批准时，请在 Claude 中操作。
+
+要同步回复和之后在 Desktop 直接发起的对话，在项目的 Claude 本地设置里为 `SessionStart`、`UserPromptSubmit`、`Stop` 和 `SessionEnd` 配置钩子。四项均使用 Node.js 24 运行[客户端脚本](apps/client/src/claude.ts)的绝对路径，后接参数 `hook`。`THREADS_HOME` 与工作台保持一致。只有已绑定会话的新消息会同步，回复按提问编号匹配。漏掉的事件不会从历史记录补录。
+
+上面的 Coordinator 命令也适用于 Claude 子会话。在已绑定的 Claude 会话中，可以把正文通过标准输入交给 `node apps/client/src/claude.ts report`，主动联系主会话。此功能要求客户端提供 `CLAUDE_CODE_SESSION_ID`。普通回复只显示在子会话中。
+
 ### 从 Antigravity 子会话主动联系主会话
 
 在原 Codex 会话中，可把任务从标准输入传给 `node apps/client/src/antigravity.ts send <子会话编号>`，发出后立即返回。在已绑定的 Antigravity 会话中，可独立发送消息并查询投递状态。
