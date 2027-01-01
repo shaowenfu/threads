@@ -42,7 +42,7 @@ try {
     '`**代码：**原样`', '\\*\\*转义：**原样', '',
     '```text', '**围栏：**原样', '```', '',
     '[**链接：**原样](https://example.test/)', '[无效链接](javascript:alert%281%29)',
-    '<img src=x onerror=alert(1)>',
+    '<img src=x onerror=alert(1)>', '', '公式 $x^2+y^2$ 与文本。',
   ].join('\n')
   const mirror = entry('center-report',answer,{kind:'report',provider:'codex-cli',reportStatus:'answered',
     exchange:exchange('report','child-answer',{from:'合成库存十一月入库、出库与期末账面独立核对成员',to:'Coordinator',status:'answered'})})
@@ -151,6 +151,8 @@ try {
   const richText = await rich.textContent()
   assert.ok(richText.includes('**转义：**原样'))
   assert.ok(richText.includes('<img src=x onerror=alert(1)>'))
+  assert.equal(await rich.locator('math msup').count(),2)
+  assert.equal(await rich.locator('[onerror], a[href^="javascript:"]').count(),0)
   assert.equal(await rich.locator('img').count(),0)
   assert.deepEqual(await rich.locator('a').allTextContents(),['**链接：**原样'])
   assert.equal(await rich.locator('a').getAttribute('href'),'https://example.test/')
