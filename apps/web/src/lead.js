@@ -16,8 +16,8 @@ const projectCheck=job=>job.projectTest==='node'?'node --test':job.projectTest==
 const desktopOrder=r=>r?.job.mode==='desktop'
 const desktopPermissions='沿用原客户端的工作目录与工具权限。'
 const pendingOrder=r=>desktopOrder(r)?!r.messageId && ['suggested','queued'].includes(r.state):['suggested','queued'].includes(r.status)
-const desktopDelivery=r=>r.delivery??r.status
-const withdrawableDesktop=r=>pendingOrder(r) || !!r.messageId && desktopDelivery(r)==='scheduled'
+const deliveryOf=r=>r.delivery??r.status
+const withdrawableDesktop=r=>pendingOrder(r) || !!r.messageId && deliveryOf(r)==='scheduled'
 
 function desktopMember(r,project) {
   const {agent,member}=r.job
@@ -171,7 +171,9 @@ function orderBlock(r,project) {
   const desktop=desktopOrder(r)
   const member=desktop?desktopMember(r,project):project.threads.find(t=>t.id===r.threadId)
   const state=r.status
-  const delivery=desktop?desktopDelivery(r):state
+  // A revised source can invalidate a task without resolving (or stopping) its delivery.
+  const delivery=deliveryOf(r)
+  const cliRunning=!desktop && delivery==='running'
   const historicalVerdict=desktop && delivery==='answered' && Object.hasOwn(historicalVerdicts,r.verdict) &&
     (r.stale || state==='stale' || !r.current || !member) ? r.verdict : null
   const desktopActive=desktop && r.messageId && ['sending','queued','native-queued','running'].includes(delivery)
@@ -184,7 +186,7 @@ function orderBlock(r,project) {
     if(state==='suggested' && approvable(r,project)) ops.push(control('approve','启动',r.id,true))
     if(pendingOrder(r)) ops.push(control('cancel','撤回',r.id),control('priority','优先级 '+r.priority,r.id))
     else if(desktop && withdrawableDesktop(r)) ops.push(control('cancel','撤回',r.id))
-    if(!desktop && state==='running') ops.push(control('cancel','停止',r.id))
+    if(cliRunning && !r.cancelling && state!=='cancelling') ops.push(control('cancel','停止',r.id))
     if(delivery==='unknown') ops.push(control('resolve','核对中断',r.id))
     const reusable=desktop?!!member:(!r.threadId || r.confirmed) && !r.archived
     const retry=retryLabel(r)
@@ -195,7 +197,7 @@ function orderBlock(r,project) {
       if(project.coordination?.work && !r.stale && !r.reviewRequested) ops.push(control('checkDelivery','请主模型复核',r.id))
     }
     if(['review','accepted','returned','failed','cancelled'].includes(state) && r.taskId) ops.push(control('revise','修订要求',r.id))
-    if(!desktop && member && state!=='running' && state!=='cancelling') {
+    if(!desktop && member && !cliRunning && state!=='cancelling' && delivery!=='unknown') {
       const newest=project.coordination.orders.findLast(o=>o.threadId===r.threadId)
       if(newest?.id===r.id) {
         if(r.archived) ops.push(control('restore','恢复',r.id))
@@ -212,6 +214,7 @@ function orderBlock(r,project) {
     <div class="lead-task-head">
       <strong>${html(j.title)}</strong><div class="lead-task-status">
         <span data-status="${html(displayState)}">${stateLabel}</span>
+        ${displayState==='stale' && delivery==='unknown'?'<span data-status="unknown">回执待核对</span>':''}
         ${historicalVerdict?`<span class="lead-task-verdict" data-verdict="${historicalVerdict}">
           ${historicalVerdicts[historicalVerdict]}${versionLabel(r.version)}</span>`:''}
       </div>
@@ -383,6 +386,7 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
   const ids={id,messageId:r.messageId,taskVersion:r.currentVersion??r.version}
   const op=(type,fields={})=>send(type,{...ids,...fields})
   const body=`<p><strong>${html(r.job.title)}</strong> · ${html(stateOf(r))}</p>`
+  if(action==='resolve' && deliveryOf(r)!=='unknown') throw Error('当前派单已离开待核对状态，请刷新。')
   if(desktop) {
     if(action==='cancel') {
       if(!withdrawableDesktop(r)) throw Error('请到原软件核对投递或执行状态。')
@@ -390,7 +394,6 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
         '确认撤回',()=>op('cancel',{confirm:true}))
     }
     if(action==='resolve') {
-      if(desktopDelivery(r)!=='unknown') throw Error('当前派单已离开待核对状态，请刷新。')
       return dialog('核对中断',body+'<p>请先到原软件核对这次派单。确认后只记录已人工核对，不会停止原会话或重新发送。</p>',
         '确认核对',()=>op('resolve',{confirm:true}))
     }

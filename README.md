@@ -53,7 +53,7 @@ Search large model lists by name or ID. Threads excludes OpenRouter entries that
 
 Each project admits up to 48 running or queued main turns. Member reports take at most four of these batches with up to six events per batch. Excess reports stay in the local inbox and join the queue in arrival order. A user's message sets a durable boundary between batches. A long burst of reports does not have to drain before you can type.
 
-If the main model is interrupted after saving an assignment or proposal, use **只读核对** to check its status without replaying the request. **重新提问** is available after confirmation when the failed turn saved no such action. Only one retry of a given turn is allowed across all tabs. Check uncertain outcomes in the original member session.
+If the main model is interrupted after saving an assignment or proposal, use **只读核对** to check its status without replaying the request. **重新提问** is available after confirmation when the failed turn saved no such action. Only one retry of a given turn is allowed across all tabs. Check uncertain outcomes in the original member session. A superseded source can mark a card **已过期** while its delivery is still running or unconfirmed. Use **核对中断** only after checking the original receipt. This ends the wait without resending the assignment.
 
 If the selected model or effort disappears or the queue pauses, you can choose another option on the same account. Confirm the unsent messages and reports separately in **模型设置**. Keep the agents, permissions and parallel limit unchanged. After saving, check pending work and click **继续队列**. A changed queue needs fresh confirmation. Previously submitted requests stay untouched and active members continue running.
 

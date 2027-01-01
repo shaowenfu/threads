@@ -440,3 +440,27 @@ test('revised requirements and inactive coordination distinguish the prior revie
   assert.equal(await exited.locator('[data-status=accepted],[data-action=lead-review]').count(),0)
   assert.deepEqual(actions,[])
 })
+
+test('a stale CLI order still supports resolving its own missing receipt and stopping a running job',async t=>{
+  const member={id:'synthetic',title:'CLI 数据核对',provider:'claude-cli',sessionId:'synthetic-cli',
+    model:'sonnet',effort:'medium',execution:'review',confirmed:true,lastDelivery:'unknown'}
+  const running={...member,id:'synthetic-b',sessionId:'synthetic-cli-b',lastDelivery:'running'}
+  const stale=(m,delivery)=>{
+    const item=order('cli-'+delivery,m,'stale',{delivery,confirmed:true,dispatchText:null,stale:true,taskId:m.id,
+      version:1,currentVersion:1,attempt:1,currentAttempt:1})
+    item.job.mode='review'
+    return item
+  }
+  const unknown=stale(member,'unknown'),inFlight=stale(running,'running')
+  const {card,actions,submit}=await fixture(t,[unknown,inFlight],{threads:[member,running]})
+  const box=card(unknown.id)
+  await box.getByText('已过期',{exact:true}).waitFor()
+  await box.getByText('回执待核对',{exact:true}).waitFor()
+  assert.equal(await box.locator('[data-action=lead-retry],[data-action=lead-state]').count(),0)
+  await box.getByRole('button',{name:'核对中断'}).click()
+  await submit('确认')
+  await card(inFlight.id).getByRole('button',{name:'停止',exact:true}).click()
+  await submit('确认')
+  assert.deepEqual(actions.map(({type,messageId,confirm})=>[type,messageId,confirm]),
+    [['resolve',unknown.messageId,true],['cancel',inFlight.messageId,true]])
+})

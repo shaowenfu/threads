@@ -94,3 +94,9 @@ test('an empty or completed board has no next step',()=>{
   const progress=workProgress([task('done','accepted'),task('withdrawn','withdrawn')],2)
   assert.equal(progress.next,undefined)
 })
+
+test('an expired requirement does not hide a missing receipt',()=>{
+  const old=task('order','stale',{stale:true,delivery:'unknown'})
+  assert.deepEqual(workProgress([old],2).next,{key:'order',action:'核对原执行结果'})
+  assert.equal(workProgress([{...old,delivery:'cancelled'}],2).closed,1)
+})

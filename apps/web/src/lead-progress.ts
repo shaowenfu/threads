@@ -15,13 +15,13 @@ const hint=(key:string,action:string,priority:number):Hint=>({key,action,priorit
 function receipt(row:PublicOrder,guideVersion:number):Assessment {
   const {key,status,delivery,verdict}=row
   if(closed.has(status) || (delivery && closed.has(delivery))) return {stage:'closed',invalid:true}
+  if(status==='unknown' || delivery==='unknown') {
+    return {stage:'attention',invalid:true,hint:hint(key,'核对原执行结果',0)}
+  }
   if(row.stale || status==='stale' || row.checkedGuide!==guideVersion || row.guideVersion>row.checkedGuide) {
     return {stage:'attention',invalid:true,hint:hint(key,'核对当前要求与本次派发',0)}
   }
   if(row.basisChanged) return {stage:'attention',invalid:true,hint:hint(key,'复核前置交付及本次结果',0)}
-  if(status==='unknown' || delivery==='unknown') {
-    return {stage:'attention',invalid:true,hint:hint(key,'核对原执行结果',0)}
-  }
   if(status==='failed' || status==='returned' || delivery==='failed' || verdict==='returned') {
     return {stage:'attention',invalid:true,hint:hint(key,'核对失败或退回原因',1)}
   }

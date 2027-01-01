@@ -173,6 +173,10 @@ try {
     await page.locator('.lead-work-review[open]').waitFor()
     assert.match(await page.locator('.lead-work-review dl').innerText(),/2/u)
     await click('.lead-work-review button[type=submit]')
+    // Members can start on the server while the original confirmation
+    // dialog still makes the input inert. Exercise two immediate sends as
+    // soon as the composer is accessible, without waiting between them.
+    await page.locator('.lead-work-review[open]').waitFor({state:'hidden'})
   }
   const running=await waitFor(s=>s.coordination?.orders.filter(o=>o.status==='running').length===2,'parallel claims')
   assert.equal(launches.length,2)

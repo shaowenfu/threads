@@ -21,7 +21,8 @@ function fixture(t,managed=false) {
   let store,runtime,online=true
   const open=()=>{
     store=openWorkbench(home)
-    runtime=createLeadRuntime(store,{},{
+    const cli={request:(op,params)=>store.cli.request(op,params).receipt}
+    runtime=createLeadRuntime(store,cli,{
       state:()=>({accounts:online?[{profileId,provider:config.provider,status:'ready',canInfer:true,models:[{id:'fixture'}]}]:[]}),
       provider:()=>online?{id:config.provider}:undefined
     },()=>{})
@@ -160,6 +161,61 @@ test('unknown deliveries require a separate, exact handoff decision but are neve
   assert.equal(pending(),undefined)
   assert.equal(f.store.pending().length,0)
   assert.equal(f.project().messages.filter(m=>m.delivery==='unknown').length,2)
+})
+
+test('handoff requires confirming the original CLI receipt even after its source changes',t=>{
+  const f=fixture(t)
+  f.configure({config:{...f.settings.config,agents:['codex-cli'],shareMembers:true}})
+  const source={name:'Synthetic source',confirm:true}
+  f.call({type:'saveSource',...source,sourceVersion:0,text:'Version one.'})
+  const lead=f.store.lead, orders=lead.orders
+  const {id:turnId}=f.call({type:'send',text:'Review the synthetic source.'})
+  assert.equal(lead.claim(f.lead()).id,turnId)
+  const job={key:'sample',title:'Synthetic review',agent:'codex-cli',mode:'review',priority:1,after:[],
+    goal:'Check the example.',scope:'Synthetic local text.',deliverable:'A finding.',acceptance:'Provide a result.',
+    context:{name:source.name,version:1}}
+  const [{id}]=orders.execute(f.lead(),turnId,[{id:randomUUID(),command:{type:'dispatch',job}}])
+  lead.finish(turnId,{text:'Scheduled the synthetic review.',model:'fixture'})
+  f.call({type:'approve',ids:[id]})
+  const {job:launch}=orders.take([f.lead()])
+  const {task}=f.store.cli.request(launch.method,launch.params)
+  f.store.cli.identify(task,randomUUID())
+  orders.settled(launch.id)
+  assert.equal(f.store.cli.finish(task.messageId,'unknown'),true)
+
+  function settleReport(kind) {
+    assert.equal(lead.collect(f.lead()),true)
+    const report=lead.claim(f.lead())
+    assert.equal(report.origin,'reports')
+    const [{messageId,kind:receiptKind}]=lead.view(f.projectId).turns.find(turn=>turn.id===report.id).events
+    assert.equal(messageId,task.messageId)
+    assert.equal(receiptKind,kind)
+    lead.finish(report.id,{text:'Recorded the synthetic status.',model:'fixture'})
+  }
+  settleReport('unknown')
+  f.call({type:'saveSource',...source,sourceVersion:1,text:'Version two.'})
+  const [stale]=orders.view(f.projectId,f.lead())
+  assert.equal(stale.status,'stale')
+  assert.equal(stale.delivery,'unknown')
+  assert.equal(lead.control.pendingCheck(f.projectId),undefined)
+  const restore=()=>f.call(f.confirm('coordinator'),f.boundary())
+  conflict(restore)
+  assert.equal(f.lead().handoff.role,'member')
+
+  const resolve={type:'resolve',id,messageId:task.messageId,confirm:true}
+  conflict(()=>f.call({...resolve,confirm:false}))
+  conflict(()=>f.call({...resolve,messageId:randomUUID()}))
+  assert.equal(orders.view(f.projectId,f.lead())[0].delivery,'unknown')
+  f.call(resolve)
+  settleReport('cancelled')
+  restore()
+  assert.equal(f.lead().handoff.role,'coordinator')
+  assert.equal(f.store.coordinatorFor(f.projectId).id,f.owner)
+  assert.doesNotThrow(()=>f.store.requireBridgeOwner(f.owner))
+  assert.deepEqual(f.store.pending(),[])
+  assert.deepEqual(orders.view(f.projectId,f.lead()).map(row=>[row.id,row.messageId,row.attempt,row.delivery]),
+    [[id,task.messageId,1,'cancelled']])
+  assert.equal(f.project().messages.filter(message=>message.threadId===task.threadId && message.kind==='prompt').length,1)
 })
 
 test('upgrading a legacy work project freezes its recipient until explicit configuration',t=>{

@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
-import {execFileSync} from 'node:child_process'
 import {createHash,randomUUID} from 'node:crypto'
-import {copyFile,cp,lstat,mkdir,mkdtemp,readFile,realpath,writeFile} from 'node:fs/promises'
-import {tmpdir} from 'node:os'
+import {copyFile,cp,lstat,mkdir,readFile,realpath,writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {performance} from 'node:perf_hooks'
 import {setTimeout as wait} from 'node:timers/promises'
@@ -10,18 +8,14 @@ import {parseArgs} from 'node:util'
 import {createCliRunner,settings} from '../apps/web/src/cli-tasks.ts'
 import {addUsage} from '../apps/web/src/run-usage.ts'
 import {openWorkbench,readRequest} from '../apps/web/src/workbench-store.ts'
-import {runWorkspaceTest} from '../apps/web/src/task-workspace-test.ts'
 import {runClaude} from '../packages/adapters/src/claude-cli.ts'
 import {runAgy} from '../packages/adapters/src/agy-run.ts'
+import {git,makeRoot,seed,testSummary,replay} from './bench-workspace.mjs'
 import {CHANGES,files,simulatedChanges} from './phase4-bench/fixture.mjs'
 
 const usageFields=['input','output','cached','reasoning']
 const modules=Object.keys(CHANGES)
 const expectedFiles=scope=>(scope==='both' ? modules.flatMap(name=>CHANGES[name]) : CHANGES[scope]).toSorted()
-const gitEnvironment={PATH:'/usr/bin:/bin',LANG:'C',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
-  GIT_ALLOW_PROTOCOL:'',GIT_TERMINAL_PROMPT:'0',GIT_AUTHOR_NAME:'Threads benchmark',GIT_AUTHOR_EMAIL:'benchmark@example.invalid',
-  GIT_COMMITTER_NAME:'Threads benchmark',GIT_COMMITTER_EMAIL:'benchmark@example.invalid',
-  GIT_AUTHOR_DATE:'2026-01-01T00:00:00Z',GIT_COMMITTER_DATE:'2026-01-01T00:00:00Z'}
 
 function options() {
   const {values}=parseArgs({options:{
@@ -44,31 +38,6 @@ function options() {
   return {live:values.live===true,provider,order:values.order,timeoutMs:seconds*1000,...selected}
 }
 
-function git(path,...args) {
-  return execFileSync('/usr/bin/git',['-c','core.hooksPath=/dev/null',...args],{
-    cwd:path,env:gitEnvironment,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:10000,
-  }).trim()
-}
-
-async function makeRoot() {
-  const root=await mkdtemp(join(await realpath(tmpdir()),'threads-member-benchmark-'))
-  const info=await lstat(root)
-  if (!info.isDirectory() || info.uid!==process.getuid?.() || (info.mode&0o077)) throw Error('需要当前用户独占的测试目录。')
-  return root
-}
-
-async function seed(root) {
-  const path=join(root,'baseline')
-  await mkdir(path,{mode:0o700})
-  for (const name of ['src','test']) await mkdir(join(path,name),{mode:0o700})
-  for (const [file,text] of Object.entries(files)) await writeFile(join(path,file),text,{flag:'wx',mode:0o600})
-  git(path,'init','--quiet','--template=','--initial-branch=main','--object-format=sha1')
-  git(path,'add','--all')
-  git(path,'commit','--quiet','-m','Synthetic appointment planner baseline')
-  assert.equal(git(path,'remote'),'', 'synthetic Git repository must have no remote')
-  return path
-}
-
 async function acceptanceFiles(root) {
   const template=await readFile(new URL('./phase4-bench/acceptance.mjs',import.meta.url),'utf8')
   const scripts={}
@@ -77,23 +46,6 @@ async function acceptanceFiles(root) {
     await writeFile(scripts[scope],template.replace('__BENCHMARK_SCOPE__',scope),{flag:'wx',mode:0o600})
   }
   return scripts
-}
-
-function testSummary(result) {
-  if (!result) return
-  const counts={}
-  for (const key of ['tests','pass','fail','skipped','todo']) {
-    const count=result.detail.match(new RegExp(`^# ${key} (\\d+)$`,'mu'))?.[1]
-    if (count!==undefined) counts[key]=Number(count)
-  }
-  return {status:result.status,...counts}
-}
-
-async function replay(path,script) {
-  await writeFile(join(path,'.threads-acceptance.mjs'),'',{flag:'wx',mode:0o600})
-  const acceptance=await runWorkspaceTest(path,'acceptance',script)
-  const authored=await runWorkspaceTest(path,'node')
-  return {acceptance,authored}
 }
 
 function prompt(scope) {
@@ -252,7 +204,7 @@ async function main(config) {
   if (process.platform!=='linux') throw Error('隔离执行和回放需要 Linux 或 WSL2。')
   const root=await makeRoot()
   console.log(`Benchmark report: ${join(root,'report.json')}`)
-  const seedPath=await seed(root)
+  const seedPath=await seed(root,files,'Synthetic appointment planner baseline')
   const check=await acceptanceFiles(root)
   const control=join(root,'control')
   await cp(seedPath,control,{recursive:true,errorOnExist:true,force:false})
