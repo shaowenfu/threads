@@ -25,7 +25,18 @@ test('CLI launches a specific session with no interactive tools and filters inte
   assert.ok(gateway.includes('--restricted'))
   assert.equal(args.includes('--settings'),false)
   assert.throws(()=>claudeArgs(job,'./untrusted.json'))
-  assert.throws(()=>claudeArgs({...job,model:'--help'}))
+  for(const model of ['--help','../leak','MiniMax-M4 --settings','MiniMax-M4\n','https://api.example','MiniMax-'+ 'x'.repeat(122)]) {
+    assert.throws(()=>claudeArgs({...job,model}))
+  }
+  const local=claudeArgs({...job,resume:true,model:'default',effort:'default'},profile)
+  assert.ok(!local.includes('--model') && !local.includes('--effort'))
+  assert.deepEqual(local.slice(-2),['--resume',sessionId])
+  for(const model of ['MiniMax-M4','MiniMax-M4-Highspeed','MiniMax-M2.5','claude-sonnet-4-6','minimax/MiniMax-M3']) {
+    const flags=claudeArgs({...job,resume:true,model},profile)
+    assert.equal(flags[flags.indexOf('--model')+1],model)
+    assert.equal(flags[flags.indexOf('--settings')+1],profile)
+    assert.deepEqual(flags.slice(-2),['--resume',sessionId])
+  }
   const delta = type=>parseClaudeEvent({type:'stream_event',session_id:sessionId,event:{
     type:'content_block_delta',delta:{type,text:'public',thinking:'never'}}})
   assert.equal(delta('thinking_delta'),undefined)
@@ -142,6 +153,19 @@ process.stdin.on('end',()=>{
   if (prompt==='no-init') process.exit(1)
   console.log('test banner')
   emit({type:'system',subtype:'init'})
+  if(prompt==='quota'){
+    emit({type:'result',is_error:true,subtype:'error_during_execution',errors:['429 rate limit SECRET-REJECT']})
+    process.exitCode=1
+    return
+  }
+  if(prompt==='gateway') {
+    if(!process.argv.includes('--resume') || process.argv[process.argv.indexOf('--model')+1]!=='MiniMax-M4' ||
+      process.argv.includes('--effort')) process.exit(1)
+    emit({type:'assistant',message:{model:'gateway-minimax-m4'}})
+  }
+  if(prompt==='many') {
+    for(let i=0;i<90;i++) emit({type:'user',result:'discarded-'+('0'.repeat(100000))})
+  }
   if(prompt==='denied'){
     emit({type:'result',subtype:'success',is_error:true,result:'Your account is on hold. INTERNAL'})
     process.exitCode=1
@@ -192,6 +216,8 @@ test('process exits and mismatched sessions cannot submit partial results or re-
     const outcomeRow=await outcome(rpc,task)
     assert.equal(outcomeRow.delivery,text==='no-init'?'failed':'unknown')
     assert.equal(outcomeRow.reply,null)
+    if(text==='cut') assert.match(outcomeRow.error,/完整结果/)
+    if(text==='mismatch') assert.match(outcomeRow.error,/会话编号/)
     assert.deepEqual(await rpc('team/start',data),task)
   }
   const p=await state()
@@ -220,4 +246,35 @@ test('a separate live CLI owner blocks recovery even without a desktop socket',t
   writeFileSync(join(dir,'9.json'),JSON.stringify({pid:9,sessionId,entrypoint:'cli',procStart:'123'}),{mode:0o600})
   assert.equal(claudeSessionBusy(sessionId,{dir,isRunning:(pid,start)=>pid===9&&start==='123'}),true)
   assert.equal(claudeSessionBusy(sessionId,{dir,isRunning:()=>false}),false)
+})
+
+test('switch a confirmed member to MiniMax, keep the session and expose the gateway receipt separately',async t=>{
+  const {rpc,post,state,request,restart}=await fixture(t,fakeCli(t))
+  const task=await rpc('team/start',request)
+  assert.equal((await outcome(rpc,task)).delivery,'answered')
+  const {threadId}=task, {sessionId}=(await state()).threads[0]
+  const settings={type:'cliSettings',threadId,model:'MiniMax-M4',effort:'default'}
+  assert.equal(await post({...settings,model:'--settings'}),400)
+  assert.equal(await post(settings),200)
+  await restart()
+  const next=await rpc('team/follow',{threadId,text:'gateway'})
+  assert.equal((await outcome(rpc,next)).delivery,'answered')
+  const member=(await state()).threads[0]
+  assert.equal(member.sessionId,sessionId)
+  assert.equal(member.model,'MiniMax-M4')
+  assert.equal(member.usage.model,'gateway-minimax-m4')
+  assert.equal(member.effort,'default')
+  assert.equal(await post({...settings,model:'default'}),200)
+  assert.equal((await state()).threads[0].model,'default')
+})
+
+test('discard large tool streams incrementally and report an explicit provider limit without raw errors',async t=>{
+  const {rpc,state,request}=await fixture(t,fakeCli(t))
+  const task=await rpc('team/start',{...request,text:'many'})
+  assert.equal((await outcome(rpc,task)).delivery,'answered')
+  const next=await rpc('team/follow',{threadId:task.threadId,text:'quota'})
+  const result=await outcome(rpc,next)
+  assert.equal(result.delivery,'failed')
+  assert.match(result.error,/额度/)
+  assert.doesNotMatch(JSON.stringify(await state()),/SECRET-REJECT|discarded-/)
 })

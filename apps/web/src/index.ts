@@ -7,7 +7,7 @@ import type {RunAgy} from '../../../packages/adapters/src/agy-run.ts'
 import {createCliRunner,isCliProvider} from './cli-tasks.ts'
 import {contextRef,type ContextRef} from './shared-context.ts'
 import {retrySpec,type Retry} from './project-brief.ts'
-import {runClaude} from '../../../packages/adapters/src/claude-cli.ts'
+import {runClaude,claudeModels,claudeEfforts} from '../../../packages/adapters/src/claude-cli.ts'
 import {constants} from 'node:fs'
 import {open,mkdir,realpath} from 'node:fs/promises'
 import {createServer} from 'node:http'
@@ -764,6 +764,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         }
         const visible=media.present(state)
         sendJson(response, 200, {...visible,leadRevision:runtime.revision()+accountRevision,
+          claudeCli:{models:claudeModels,efforts:claudeEfforts,profile:Boolean(process.env.THREADS_CLAUDE_SETTINGS)},
           projects:visible.projects.map(p=>({...p,coordinationVersion:5,residentDispatch:true,projectBackground:true,
             historyNotice:historyNotice(p.id),handoffCheck:store.lead.control.pendingCheck(p.id),...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
         return

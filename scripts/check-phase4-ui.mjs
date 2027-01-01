@@ -20,7 +20,9 @@ const mixed=process.argv.includes('--mixed')
 const progress=process.argv.includes('--with-progress')
 assert.ok(!progress||!live,'Progress scenario requires offline member fixtures')
 const changeAlias=process.argv.includes('--change-alias')
-const followModel=live && !changeAlias?'sonnet':'haiku'
+const mini=process.argv.includes('--minimax')
+assert.ok(!mini || (!live && changeAlias),'MiniMax checks use offline resumed member fixtures')
+const followModel=mini?'MiniMax-M4':live && !changeAlias?'sonnet':'haiku'
 const followEffort='low'
 const shots=process.env.THREADS_UI_SCREENSHOTS
 const home=mkdtempSync(join(tmpdir(),'threads-phase4-ui-'))
@@ -193,7 +195,12 @@ try {
   await waitFor(s=>s.messages.some(m=>m.source==='member-chat' && m.delivery==='scheduled'),'direct chat queued while member works')
   await click('#workers .cli-choice')
   const form=page.locator('#dialog-form')
+  if(mini) {
+    await form.locator('[name=model]').selectOption('custom')
+    await form.locator('[name=customId]').fill('MiniMax-M2.5')
+  }
   await form.locator('[name=model]').selectOption(followModel)
+  if(mini) assert.equal(await form.locator('[name=customId]').isDisabled(),true)
   await form.locator('[name=effort]').selectOption(followEffort)
   await form.locator('button[type=submit]').click()
   await page.locator('#workers .cli-choice').getByText(/low/iu).first().waitFor()

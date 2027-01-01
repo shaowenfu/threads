@@ -118,6 +118,8 @@ The bound Coordinator can run these commands with `CODEX_THREAD_ID` supplied by 
 
 To use an existing gateway profile, set `THREADS_CLAUDE_SETTINGS` on the workbench service to an absolute path to a trusted Claude settings JSON file accessible from its environment. Restart the service. Threads passes the path to Claude Code with `--settings` and `--restricted`. The provider may map the displayed model alias to another model. Do not put credentials in tasks or the repository.
 
+To change an existing **Claude Code CLI** member, open its thread and click the model next to the composer. Choose **沿用 CLI 配置** to omit the model override, select a MiniMax preset, or enter a compatible Claude or MiniMax model ID. Effort is independent. Changes apply to the next turn in the same session. Setting a model ID does not install a gateway, sign in, or move an account. Check the last reported model in the thread. A preset is not proof of availability. The [MiniMax model catalog](https://platform.minimax.io/docs/guides/text-generation) lists M4 Highspeed as pay-as-you-go.
+
 ```sh
 printf '%s' 'Review the supplied acceptance criteria for ambiguities.' | node apps/client/src/team.ts start 'Review' sonnet medium
 node apps/client/src/team.ts result MESSAGE_ID

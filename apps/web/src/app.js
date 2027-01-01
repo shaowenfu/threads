@@ -2312,27 +2312,46 @@ async function handle(action, el) {
     case 'cli-settings': {
       const member = active, project = projectId
       if (!isCli(member) || member.status!=='open') break
-      const options = (choices, selected) => choices.map(value =>
-        `<option value="${value}" ${value === selected ? 'selected' : ''}>${value}</option>`).join('')
+      const options = (choices, selected, labels={}) => choices.map(value =>
+        `<option value="${esc(value)}" ${value === selected ? 'selected' : ''}>${esc(labels[value] ?? value)}</option>`).join('')
       const agy = member.provider === 'agy-cli'
       const codex = member.provider === 'codex-cli'
       const customModel = agy || codex
+      const profile = !customModel && state.claudeCli
+      const choices = profile ? [...profile.models,'custom'] : ['haiku','sonnet','opus']
+      const selection = member.model && !choices.includes(member.model) ? 'custom' : member.model
       const model = customModel
         ? `<input name="model" value="${esc(member.model ?? 'default')}" maxlength="128" required
             pattern="[A-Za-z0-9][A-Za-z0-9._:\\x2F\\x2D]{0,127}" autocapitalize="off" spellcheck="false"
             title="输入 default 或有效的 ${cliProviders[member.provider]} 模型标识"
             ${codex ? 'list="codex-model-options"' : ''}>`
-        : `<select name="model">${options(['haiku','sonnet','opus'],member.model)}</select>`
+        : `<select name="model">${options(choices,selection,{default:'沿用 CLI 配置',custom:'自定义模型 ID…',
+            'MiniMax-M4-Highspeed':'MiniMax-M4-Highspeed · 按量计费'})}</select>`
       const efforts = agy ? ['default','none','low','medium','high','xhigh','max']
-        : codex ? codexEfforts : ['low','medium','high']
+        : codex ? codexEfforts : profile?.efforts ?? ['low','medium','high']
       dialog(cliProviders[member.provider],`
         <p>Agent 已固定。调整从下一轮开始生效，不打断当前任务。</p>
         <label>模型${model}</label>
+        ${profile ? `<label data-custom-claude hidden>模型 ID<input name="customId" disabled required maxlength="128" autocapitalize="off" spellcheck="false"
+          value="${selection==='custom' ? esc(member.model) : ''}" placeholder="例如 MiniMax-M4"></label>
+          <p>${profile.profile?'工作台已指定 Claude Code 设置文件。':'工作台未指定 Claude Code 网关设置文件。'}选择 MiniMax 需要已配置的兼容网关。保存只影响这个成员，实际型号以回执为准。</p>
+          ${member.usage?.model ? `<p>上轮实际模型 · ${esc(member.usage.model)}</p>` : ''}` : ''}
         ${codex ? '<datalist id="codex-model-options"></datalist>' : ''}
-        <label>推理等级<select name="effort">${options(efforts,member.effort ?? 'default')}</select></label>
+        <label>推理等级<select name="effort">${options(efforts,member.effort ?? 'default',{default:'沿用 CLI 配置'})}</select></label>
         ${codex ? '<p class="codex-capabilities" role="status"></p>' : ''}
         ${customModel ? `<p>填写 default 以沿用 ${cliProviders[member.provider]} 的默认设置。</p>` : ''}`,
-        '保存',data=>change('cliSettings',{threadId:member.id,...data},project))
+        '保存',data=>change('cliSettings',{threadId:member.id,
+          model:data.model==='custom' && profile ? data.customId.trim() : data.model,effort:data.effort},project))
+      if (profile) {
+        const form=$('#dialog-form')
+        const sync=()=>{
+          const custom=form.elements.model.value==='custom'
+          form.querySelector('[data-custom-claude]').hidden=!custom
+          form.elements.customId.disabled=!custom
+        }
+        form.elements.model.onchange=sync
+        sync()
+      }
       if (codex) void loadCodexCapabilities($('#dialog-form'))
       break
     }

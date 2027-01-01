@@ -8,7 +8,7 @@ import {cliSessionTail,memberChat} from './member-chat.ts'
 import {CodexFailure,codexRunner} from './codex-run.ts'
 import {randomUUID,createHash} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
-import {ClaudeFailure,claudeModels,claudeEfforts,type RunClaude,type ClaudeRun} from '../../../packages/adapters/src/claude-cli.ts'
+import {ClaudeFailure,ClaudeInterruption,validClaudeModel,claudeEfforts,type RunClaude,type ClaudeRun} from '../../../packages/adapters/src/claude-cli.ts'
 import {AgyFailure,runAgy,type RunAgy} from '../../../packages/adapters/src/agy-run.ts'
 import {buildAgyArgs,isValidAgyConversationId,type AgyEffort} from '../../../packages/adapters/src/agy-cli.ts'
 import {WorkbenchError, coordinatorUnbindHint, readId, readText} from './workbench-store.ts'
@@ -47,8 +47,8 @@ export function settings(model:unknown,effort:unknown,provider:unknown='claude-c
     }
     return {model,effort}
   }
-  if (typeof model!=='string' || !claudeModels.includes(model) || typeof effort!=='string' || !claudeEfforts.includes(effort)) {
-    throw new WorkbenchError(400,'请选择支持的 Claude 模型和推理等级。')
+  if (!validClaudeModel(model) || typeof effort!=='string' || !claudeEfforts.includes(effort)) {
+    throw new WorkbenchError(400,'请填写 Claude、MiniMax 模型 ID 或选择已有别名，并检查推理等级。')
   }
   return {model,effort}
 }
@@ -112,7 +112,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     if (state==='answered' && stopping) state='unknown'
     const m = db.prepare('SELECT project_id,thread_id FROM messages WHERE id=?').get(id)!
     const replyId = state==='answered' && reply ? record(String(m.project_id),String(m.thread_id),'message',reply) : null
-    const error = state==='unknown' ? (stopping?'停止结果待核对。未自动重发。':'任务中断，结果待核对。未自动重发。')
+    const error = state==='unknown' ? (stopping?'停止结果待核对。未自动重发。':(reason??'任务中断。')+'结果待核对，未自动重发。')
       : state==='cancelled' ? '已确认停止。'
       : state==='failed' ? (reason ?? (target.provider==='codex-cli'?'Codex CLI 未返回结果，请检查工作目录和本机服务。':target.provider==='agy-cli'?'未确认 Antigravity CLI 返回结果，请检查安装、登录或模型。':'未确认 Claude Code 返回结果。请检查安装、登录、模型或权限。')) : null
     db.prepare('UPDATE deliveries SET delivery=?,reply_id=?,error=? WHERE message_id=?').run(state,replyId,error,id)
@@ -420,6 +420,7 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     steps.push({kind:'agent',text:label})
     let confirmed = false
     let invoked=false,providerFinished=false,providerStopped=false
+    let timeoutReason:string|undefined
     let idle:NodeJS.Timeout|undefined
     let timer:NodeJS.Timeout|undefined
     let next:Task|undefined
@@ -441,12 +442,14 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
         else timer ??= setTimeout(flush,90)
       }
       const write=store.jobs.isWorkspace(task.threadId)
-      const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(write?1_800_000:300_000)])
+      const deadline=AbortSignal.timeout(write?1_800_000:300_000)
+      deadline.addEventListener('abort',()=>{timeoutReason=write?'执行已达 30 分钟上限。':'执行已达 5 分钟上限。'},{once:true})
+      const signal=AbortSignal.any([controller.signal,deadline])
       let lookup:ReturnType<typeof researchLookup>|undefined
       const ws=write?await store.jobs.prepare(task.threadId,task.path,signal,
         isCodex?files=>{lookup=researchLookup(files)}:undefined):undefined
       signal.throwIfAborted()
-      if(write) idle=setTimeout(()=>controller.abort(),600_000)
+      if(write) idle=setTimeout(()=>{timeoutReason='连续 10 分钟没有新的执行进度。';controller.abort()},600_000)
       const job:ClaudeRun={...task,...(ws?{execution:ws.research?'research':'workspace',path:ws.path}:{}),
         onUsage:u=>{if(active.has(task.messageId) && !stopping()) store.jobs.saveUsage(task.messageId,u)},
         onStopped:()=>{providerStopped=true}}
@@ -520,8 +523,9 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       if (active.has(task.messageId)) {
         const state=stopping()?(!invoked || providerFinished || providerStopped?'cancelled':'unknown')
           : confirmed && !failure?'unknown':'failed'
-        if (question) store.failQuestion(question,task,state,failure?.message)
-        else store.finish(task.messageId,state,undefined,failure?.message ?? (!confirmed && store.jobs.isWorkspace(task.threadId)?'无法启动工作目录，请核对仓库、隔离条件与登录。':undefined))
+        const reason=timeoutReason ?? failure?.message ?? (err instanceof ClaudeInterruption ? err.message : undefined)
+        if (question) store.failQuestion(question,task,state,reason)
+        else store.finish(task.messageId,state,undefined,reason ?? (!confirmed && store.jobs.isWorkspace(task.threadId)?'无法启动工作目录，请核对仓库、隔离条件与登录。':undefined))
       }
     } finally {
       clearTimeout(idle)

@@ -118,6 +118,8 @@ npm start
 
 使用已有的第三方网关时，在工作台服务中将 `THREADS_CLAUDE_SETTINGS` 设为可信 Claude 设置文件的绝对路径，确保服务能访问该 JSON 文件，然后重启服务。Threads 通过 `--settings` 和 `--restricted` 把路径交给 Claude Code。网关可能将界面上的模型别名映射到其他模型。请勿把密钥写进任务或仓库。
 
+要给已有 **Claude Code CLI** 成员换模型，打开子会话，点输入框附近的模型名。选「沿用 CLI 配置」会省略模型参数，也可选择 MiniMax 或填写兼容的 Claude、MiniMax 模型 ID。推理等级可独立调整，下一轮沿用原会话。需要提前在工作台环境配置好网关和账号，选择模型本身不会切换账户。是否可用以服务实际返回为准，可在成员页核对上轮回执。[MiniMax 模型说明](https://platform.minimax.io/docs/guides/text-generation)中 M4 Highspeed 为按量计费。
+
 ```sh
 printf '%s' 'Review the supplied acceptance criteria for ambiguities.' | node apps/client/src/team.ts start 'Review' sonnet medium
 node apps/client/src/team.ts result MESSAGE_ID
