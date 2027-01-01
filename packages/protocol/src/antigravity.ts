@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto'
+
 export type ExternalSessionStatus = 'idle' | 'active' | 'unknown'
 
 export type ExternalSession = {
@@ -6,6 +8,14 @@ export type ExternalSession = {
   status: ExternalSessionStatus
   provider: 'antigravity'
   projectId?: string
+  cwd?: string
+}
+
+export type ExternalProjectDirectory = {
+  projectId: string
+  cwd?: string
+  availability: 'available' | 'unavailable' | 'ambiguous'
+  sessions: ExternalSession[]
 }
 
 export type BridgeRequest = {
@@ -29,6 +39,9 @@ export type BridgeFrame = BridgeRequest | BridgeResponse | BridgeNotification
 
 export type PendingDeliveryInfo = {
   messageId: string
+  projectId?: string
+  groupReplyId?: string
+  groupPromptDigest?: string
 }
 
 const messageMarkerPrefix = '[Threads message:'
@@ -36,6 +49,11 @@ const messageMarkerPrefix = '[Threads message:'
 export function formatThreadsPrompt(messageId: string, sender: string, text: string): string {
   const safeSender = sender.replace(/[\r\n\]]+/gu, ' ').trim() || 'user'
   return `${messageMarkerPrefix}${messageId} from:${safeSender}]\n${text}`
+}
+
+export function antigravityGroupPromptDigest(prompt: string): string {
+  const body = prompt.trim().replace(/^<USER_REQUEST>\s*([\s\S]*)\s*<\/USER_REQUEST>$/u, '$1')
+  return createHash('sha256').update(body.replace(/\r\n/gu, '\n').trim()).digest('hex')
 }
 
 // Antigravity wraps --as-user input in <USER_REQUEST>. Only a complete

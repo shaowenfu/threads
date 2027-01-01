@@ -46,11 +46,13 @@ The **Threads Desktop** preview is optional. Linux x64 includes a local workbenc
 | Adapter | What you can do | Local setup |
 | --- | --- | --- |
 | Codex Desktop | Continue a project conversation as Coordinator, or invite it as a resident member | Compatible local Codex App Server and original session. [Setup](docs/guide.md#continue-a-codex-desktop-conversation) |
-| Claude Desktop | Exchange messages with a bound conversation | Original Claude Code session, cross-session messaging and project hooks. [Setup](docs/guide.md#connect-an-existing-claude-desktop-conversation) |
+| Claude Desktop | Invite a registered Desktop session and exchange messages | Original Claude Code session, cross-session messaging and project hooks. [Setup](docs/guide.md#connect-an-existing-claude-desktop-conversation) |
 | Antigravity Desktop | Invite or bind an existing conversation | Local Antigravity sidecar and project Stop hook. [Setup](docs/guide.md#connect-an-existing-antigravity-conversation) |
 | Codex managed member | Dispatch and resume a local member through the App Server | Local Codex App Server with the required capabilities. [Setup](docs/guide.md#dispatch-a-codex-member-or-use-a-task-workspace) |
 | Claude Code CLI | Dispatch and resume managed members | Installed and signed-in CLI. [Setup](docs/guide.md#delegate-a-review-to-claude-code-cli) |
 | Antigravity CLI | Dispatch and resume managed members | Installed CLI and separate CLI sign-in. [Setup](docs/guide.md#start-an-antigravity-cli-member) |
+
+Open **Invite** in the right pane to find existing sessions across Codex Desktop, Claude Desktop and Antigravity. Results are grouped by working directory. Verify the full ID when names match, and open the owning project for sessions in another directory. [Invite a resident desktop member](docs/guide.md#invite-a-resident-desktop-member)
 
 The built-in Coordinator uses its own model account. Managed Claude Code CLI members can select a MiniMax preset such as `MiniMax-M4` for the next turn when the configured account or gateway supports it. Account access, quotas and model availability are checked in the relevant service. [Model and gateway configuration](docs/guide.md#delegate-a-review-to-claude-code-cli)
 

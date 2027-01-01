@@ -14,12 +14,14 @@ async function main() {
   const rawArgs = process.argv.slice(2)
   let homeOverride: string | undefined
   let socketOverride: string | undefined
+  let projectCwd: string | undefined
   let projectId = process.env.ANTIGRAVITY_PROJECT_ID
   const positional: string[] = []
   for (const arg of rawArgs) {
     if (arg.startsWith('--home=')) homeOverride = arg.slice('--home='.length)
     else if (arg.startsWith('--socket=')) socketOverride = arg.slice('--socket='.length)
     else if (arg.startsWith('--project-id=')) projectId = arg.slice('--project-id='.length)
+    else if (arg.startsWith('--project-cwd=')) projectCwd = arg.slice('--project-cwd='.length)
     else positional.push(arg)
   }
   const [mode, sub] = positional
@@ -37,6 +39,7 @@ async function main() {
         lsAddress,
         csrfToken,
         projectId,
+        projectCwd,
       },
       onConnected: () => console.error('Threads Antigravity sidecar connected.'),
       onError: () => {},
@@ -49,7 +52,7 @@ async function main() {
   if (mode === 'hook' && sub === 'antigravity-stop') {
     const raw = await readStdinText()
     const event = raw.trim() ? JSON.parse(raw) as Record<string, unknown> : {}
-    const response = await handleAntigravityStopHook(event, {socketPath})
+    const response = await handleAntigravityStopHook(event, {socketPath, projectId})
     console.log(JSON.stringify(response))
     return
   }

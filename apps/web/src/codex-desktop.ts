@@ -1,8 +1,8 @@
 // Use only the already running local Codex app server. In particular, never
 // start or resume a thread here: Desktop may own it in a different process.
-import {statSync} from 'node:fs'
+import {realpathSync, statSync} from 'node:fs'
 import {homedir} from 'node:os'
-import {join, resolve} from 'node:path'
+import {isAbsolute, join, resolve} from 'node:path'
 import WebSocket from 'ws'
 import {WorkbenchError} from './workbench-store.ts'
 import type {Delivery, DeliveryUpdate} from './workbench-store.ts'
@@ -31,8 +31,18 @@ function rpcError(error:{code?:number;message?:string},steering:boolean) {
 
 export type Call = <T>(method:string, params:object) => Promise<T>
 type Page<T> = {data:T[]; nextCursor?:string | null}
-type Session = {id:string; name?:string; cwd:string; source:string; status?:{type:string}}
-type Item = {type:string; clientId?:string; text?:string; phase?:string}
+type Session = {
+  id:string; name?:string; cwd:string; source:string; status?:{type:string}
+  originator?:string|null; parentThreadId?:string|null; threadSource?:string|null; ephemeral?:boolean; archived?:boolean
+}
+export type DesktopDirectoryQuery = {cursor?:string;limit?:number;id?:string}
+export type DesktopDirectoryEntry = {id:string;name:string;cwd:string;status:string}
+export type DesktopDirectoryPage = {sessions:DesktopDirectoryEntry[];nextCursor:string|null}
+const uuidPattern = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/iu
+type Item = {
+  type:string; clientId?:string|null; clientUserMessageId?:string|null; text?:string; phase?:string
+  content?:{type:string;text?:string}[]; delivery?:string|null; display?:{mode?:string}|null
+}
 type Turn = {id:string; status:string; startedAt?:number; completedAt?:number|null}
 type Submission = {id:string; clientUserMessageId:string}
 
@@ -91,32 +101,93 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
   } finally { ws.close() }
 }
 
+export function canonicalDesktopDirectory(path:string) {
+  try { return realpathSync.native(path) } catch { return resolve(path) }
+}
+
+function directoryEntry(thread:Session, requireDesktopOrigin:boolean):DesktopDirectoryEntry | undefined {
+  if (thread.source !== 'vscode' || thread.parentThreadId || thread.ephemeral || thread.archived ||
+      (thread.threadSource && thread.threadSource !== 'user') ||
+      (requireDesktopOrigin ? thread.originator !== 'Codex Desktop'
+        : thread.originator != null && thread.originator !== 'Codex Desktop') ||
+      typeof thread.id !== 'string' || !thread.id ||
+      typeof thread.cwd !== 'string' || !isAbsolute(thread.cwd)) return
+  const status = thread.status?.type
+  return {
+    id:thread.id,
+    name:(typeof thread.name === 'string' && thread.name.trim().slice(0,200)) || 'Codex · ' + thread.id.slice(-8),
+    cwd:canonicalDesktopDirectory(thread.cwd),
+    status:status === 'active' || status === 'idle' || status === 'notLoaded' ? status : 'unknown'
+  }
+}
+
+function collectEntries(rows:Session[], requireDesktopOrigin:boolean, target?:string) {
+  const entries = new Map<string,DesktopDirectoryEntry>()
+  const conflicts = new Set<string>()
+  for (const row of rows) {
+    const entry = directoryEntry(row,requireDesktopOrigin)
+    if (!entry) continue
+    const prior = entries.get(entry.id)
+    if (!prior) entries.set(entry.id,entry)
+    else if (prior.cwd !== entry.cwd) conflicts.add(entry.id)
+    else if (prior.status !== entry.status) prior.status='unknown'
+  }
+  return [...entries.values()].filter(entry=>!conflicts.has(entry.id) && (!target || entry.cwd===target))
+}
+
+/** The directory uses only indexed, unarchived thread metadata from the local server. */
+export async function desktopSessions(rpc:Call, query:DesktopDirectoryQuery={}):Promise<DesktopDirectoryPage> {
+  const {cursor,id,limit:requestedLimit=50}=query
+  const limit=Number.isSafeInteger(requestedLimit) ? Math.min(100,Math.max(1,requestedLimit)) : 50
+  const params = {archived:false, sourceKinds:['vscode'], useStateDbOnly:true, limit}
+  if (!id) {
+    const page = await rpc<Page<Session>>('thread/list',{...params,cursor})
+    return {
+      sessions:collectEntries(page.data,true),
+      nextCursor:page.nextCursor && page.nextCursor!==cursor ? page.nextCursor : null
+    }
+  }
+  if (!uuidPattern.test(id)) return {sessions:[],nextCursor:null}
+  const target=id.toLowerCase()
+  let next:string|undefined
+  const seen=new Set<string>()
+  const rows:Session[]=[]
+  do {
+    const page:Page<Session> = await rpc('thread/list',{...params,includedThreadIds:[target],cursor:next})
+    rows.push(...page.data.filter(row=>typeof row.id==='string' && row.id.toLowerCase()===target))
+    next=page.nextCursor ?? undefined
+    if (!next || seen.has(next)) break
+    seen.add(next)
+  } while (next)
+  return {sessions:collectEntries(rows,true),nextCursor:null}
+}
+
 export async function sessions(rpc:Call, cwd:string) {
   if (!cwd) throw new WorkbenchError(400, '请先在项目设置中填写本机目录。')
-  const result = new Map<string,{id:string;name:string;status:string}>()
-  const cursors=new Set<string>()
-  let cursor:string | null | undefined
-  do {
-    const page:Page<Session> = await rpc('thread/list', {cwd, archived:false, limit:50, cursor})
-    for (const t of page.data) {
-      // No previews, transcript, file names or client configuration in the browser.
-      if (t.source !== 'vscode' || !t.cwd || resolve(t.cwd) !== cwd || !t.id) continue
-      const status = t.status?.type
-      const prior=result.get(t.id)
-      if(prior) {
-        if(prior.status!==status) prior.status='unknown'
-        continue
-      }
-      result.set(t.id,{
-        id:t.id, name:t.name?.trim().slice(0,200) || 'Codex · ' + t.id.slice(-8),
-        status:status === 'active' || status === 'idle' || status === 'notLoaded' ? status : 'unknown'
-      })
-    }
-    cursor = page.nextCursor
-    if (cursor && cursors.has(cursor)) break
-    if (cursor) cursors.add(cursor)
-  } while (cursor)
-  return [...result.values()]
+  const target = canonicalDesktopDirectory(cwd)
+  const rows:Session[]=[]
+  // Older app servers and clients use the recorded cwd as an exact filter.
+  for (const path of new Set([cwd,target])) {
+    const cursors=new Set<string>()
+    let cursor:string | null | undefined
+    do {
+      const page:Page<Session> = await rpc('thread/list',{cwd:path,archived:false,limit:50,cursor})
+      rows.push(...page.data)
+      cursor=page.nextCursor
+      if (cursor && cursors.has(cursor)) break
+      if (cursor) cursors.add(cursor)
+    } while (cursor)
+  }
+  return collectEntries(rows,false,target).map(({id,name,status})=>({id,name,status}))
+}
+
+export async function projectSession(rpc:Call,cwd:string,id:string) {
+  if (!cwd) return
+  const scoped=(await sessions(rpc,cwd)).find(session=>session.id===id)
+  if (scoped) return scoped
+  const {sessions:exact}=await desktopSessions(rpc,{id})
+  const matching=exact.find(session=>session.id===id && session.cwd===canonicalDesktopDirectory(cwd))
+  if (matching) return {id:matching.id,name:matching.name,status:matching.status}
 }
 
 // Desktop may own the live turn in a different process. In that case
@@ -126,7 +197,7 @@ function isRunning(turn:Turn) {
 }
 
 export async function coordinatorIdle(rpc:Call, cwd:string, sessionId:string) {
-  const session = (await sessions(rpc,cwd)).find(s=>s.id === sessionId)
+  const session = await projectSession(rpc,cwd,sessionId)
   if (!session || !['idle','notLoaded'].includes(session.status)) return false
   const {data:[last]} = await rpc<Page<Turn>>('thread/turns/list',{
     threadId:sessionId,itemsView:'notLoaded',limit:1,sortDirection:'desc'
@@ -173,7 +244,7 @@ async function items(rpc:Call, threadId:string, turnId:string, direction:'asc'|'
 
 // Desktop can advance several pages while the workbench is offline. Search
 // at most 100 recent turns, matching only a confirmed turn or client ID.
-async function deliveryTurn(rpc:Call, d:Delivery) {
+async function deliveryTurn(rpc:Call, d:DeliveryTurnTarget) {
   let cursor:string|undefined
   const seen = new Set<string>()
   for (let page=0;page<5;page++) {
@@ -185,9 +256,9 @@ async function deliveryTurn(rpc:Call, d:Delivery) {
         if (turn.id===d.turnId) return turn
         continue
       }
-      if (turn.startedAt && turn.startedAt * 1000 < d.createdAt - 3000) return
+      if (d.createdAt!==undefined && turn.startedAt && turn.startedAt*1000<d.createdAt-3000) return
       const first = await items(rpc, d.sessionId, turn.id, 'asc')
-      if (first.some(item => item.type === 'userMessage' && item.clientId === d.messageId)) return turn
+      if (first.some(item => item.type==='userMessage' && discussionClientId(item)===d.messageId)) return turn
     }
     if (!nextCursor || seen.has(nextCursor)) return
     seen.add(nextCursor)
@@ -231,6 +302,75 @@ export async function inspectDelivery(rpc:Call, d:Delivery, idle?:()=>Promise<bo
     if (d.turnId) return {delivery:'unknown', error:'未找到已确认的 Codex 轮次，请在原会话核对结果。'}
     return {delivery:'unknown', error:'未能确认 Codex 是否已接收。请检查原会话，避免重复发送。'}
   }
+}
+
+type DeliveryTurnTarget = {
+  sessionId:string
+  messageId:string
+  turnId?:string|null
+  createdAt?:number
+}
+export type DiscussionReplyTarget = DeliveryTurnTarget & {marker?:string;expectedText?:string}
+export type DiscussionReply =
+  | {status:'pending'|'ambiguous'|'failed';turnId?:string}
+  | {status:'answered';turnId:string;reply:string}
+
+function discussionClientId(item:Item) {
+  return item.clientId ?? item.clientUserMessageId
+}
+
+function matchesDiscussion(item:Item,target:DiscussionReplyTarget) {
+  if (target.expectedText!==undefined) {
+    const text=item.content
+      ? item.content.length===1 && item.content[0]?.type==='text' && item.content[0].text
+      : item.text
+    if (text!==target.expectedText) return false
+  }
+  const clientId=discussionClientId(item)
+  if (clientId) return clientId===target.messageId
+  if (!target.turnId || !target.marker || /[\r\n]/u.test(target.marker)) return false
+  const text=item.content?.find(input=>input.type==='text')?.text ?? item.text
+  return text?.split(/\r?\n/u,1)[0]===target.marker
+}
+
+/** Read only the verified final reply. Check every item of the selected turn for native steering. */
+export async function inspectDiscussionReply(rpc:Call,target:DiscussionReplyTarget):Promise<DiscussionReply> {
+  if (!target.messageId) return {status:'ambiguous'}
+  const turn=await deliveryTurn(rpc,target)
+  if (!turn) return {status:'pending',turnId:target.turnId ?? undefined}
+  const turnId=turn.id
+  let prompt:Item|undefined
+  let answer:Item|undefined
+  let cursor:string|undefined
+  const seen=new Set<string>()
+  for (let page=0;page<25;page++) {
+    const {data,nextCursor}:Page<{turnId:string;item:Item}>=await rpc('thread/items/list',{
+      threadId:target.sessionId,turnId,sortDirection:'asc',limit:50,cursor,deferImages:true,
+      deferOutput:{commandExecution:true,mcpToolCall:true}
+    })
+    for (const entry of data) {
+      if (entry.turnId!==turnId) continue
+      const {item}=entry
+      if (item.type==='userMessage') {
+        if (prompt || answer || !matchesDiscussion(item,target)) return {status:'ambiguous',turnId}
+        prompt=item
+      } else if (item.type==='agentMessage' && item.phase==='final_answer') {
+        if (answer || item.delivery || item.display?.mode==='hide') return {status:'ambiguous',turnId}
+        answer=item
+      }
+    }
+    if (!nextCursor) {
+      if (!isRunning(turn) && (turn.status==='failed' || turn.status==='interrupted')) return {status:'failed',turnId}
+      if (turn.status==='completed' && prompt && answer?.text?.trim()) {
+        return {status:'answered',turnId,reply:answer.text}
+      }
+      return {status:'pending',turnId}
+    }
+    if (seen.has(nextCursor)) break
+    seen.add(nextCursor)
+    cursor=nextCursor
+  }
+  return {status:'ambiguous',turnId}
 }
 
 // A steer belongs to the exact observed turn. Never cancel work, resume the

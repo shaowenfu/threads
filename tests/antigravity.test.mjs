@@ -124,7 +124,12 @@ test('Antigravity right-pane binding delivers messages, wakes session, recovers 
     return body.id
   }
 
-  // 1. Discover Antigravity sessions (archived filtered out)
+  // 1. Discover Antigravity sessions. This unscoped host does not expose
+  // the folder. Require one explicit mapping before accepting an invitation.
+  const directory=await fetch(origin + '/api/session-directory?provider=antigravity&projectId='+projectId).then(r=>r.json())
+  assert.deepEqual(directory.sessions.map(s=>[s.id,s.role]),[[sessionId,'unconfirmed']])
+  await post({type:'inviteMember',provider:'antigravity',sessionId},409)
+  await post({type:'mapSessionDirectory',sessionId,nativeProjectId:'proj-1',expectedPath:(await project()).path})
   const listed = await fetch(origin + '/api/antigravity/sessions?projectId=' + projectId).then(r => r.json())
   assert.equal(listed.connected, true)
   assert.deepEqual(listed.sessions, [{

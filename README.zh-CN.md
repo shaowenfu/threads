@@ -46,11 +46,13 @@ npm start
 | 适配 | 能做什么 | 本机要求 |
 | --- | --- | --- |
 | Codex Desktop | 继续原项目会话作为 Coordinator，也可邀请为常驻成员 | 兼容的本机 Codex App Server 和原会话。[配置](docs/guide.zh-CN.md#连接已有的-codex-desktop-对话) |
-| Claude Desktop | 与已绑定的原会话收发消息 | 原 Claude Code 会话、跨会话消息和项目 hooks。[配置](docs/guide.zh-CN.md#接入已有的-claude-desktop-会话) |
+| Claude Desktop | 邀请已登记的 Desktop 会话并收发消息 | 原 Claude Code 会话、跨会话消息和项目钩子。[配置](docs/guide.zh-CN.md#接入已有的-claude-desktop-会话) |
 | Antigravity Desktop | 邀请或绑定已有会话 | 本机 Antigravity Sidecar 和项目 Stop hook。[配置](docs/guide.zh-CN.md#接入已有的-antigravity-会话) |
 | Codex 托管成员 | 通过 App Server 派单并续接本机成员 | 提供相应能力的本机 Codex App Server。[配置](docs/guide.zh-CN.md#派发-codex-成员或使用任务工作副本) |
 | Claude Code CLI | 派单并续接托管成员 | 已安装并登录 CLI。[配置](docs/guide.zh-CN.md#由-coordinator-向-claude-code-cli-派发评审) |
 | Antigravity CLI | 派单并续接托管成员 | 已安装 CLI 并单独登录。[配置](docs/guide.zh-CN.md#由-coordinator-新建-antigravity-cli-会话) |
+
+打开右栏「邀请」，可同时查找 Codex Desktop、Claude Desktop 和 Antigravity 的已有会话。结果按工作目录分组。同名会话请核对完整编号，其他目录下的会话可定位到所属项目。[邀请常驻桌面成员](docs/guide.zh-CN.md#邀请常驻桌面成员)
 
 自建 Coordinator 使用单独连接的模型账号。Claude Code CLI 成员可为下一轮选择 `MiniMax-M4` 等预设，是否可用取决于已配置的账号或网关。请到对应服务核对权限、额度和模型可用性。[模型及网关配置](docs/guide.zh-CN.md#由-coordinator-向-claude-code-cli-派发评审)
 

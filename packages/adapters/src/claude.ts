@@ -1,6 +1,6 @@
 // Claude Desktop 会话接入。读取 Claude Code 的本机会话注册表，按跨会话消息协议投递消息并接收回执。
 import {createHash, randomBytes} from 'node:crypto'
-import {chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync} from 'node:fs'
+import {chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync} from 'node:fs'
 import {createConnection, createServer} from 'node:net'
 import type {Socket} from 'node:net'
 import {homedir} from 'node:os'
@@ -8,7 +8,7 @@ import {dirname, isAbsolute, join, resolve} from 'node:path'
 import {formatThreadsPrompt} from '../../protocol/src/antigravity.ts'
 
 export type ClaudeSessionStatus = 'idle' | 'active' | 'unknown'
-export type ClaudeSession = {id: string; name: string; status: ClaudeSessionStatus; pid: number; socketPath: string}
+export type ClaudeSession = {id: string; name: string; status: ClaudeSessionStatus; pid: number; socketPath: string; cwd: string; procStart?:string}
 export type ClaudeRegistryOptions = {dir?: string; isRunning?: (pid: number, procStart?: string) => boolean}
 export type ClaudeDeliveryStatus = 'held' | 'delivered' | 'refused' | 'expired' | 'denied' | 'dropped'
 type ClaudeFrame = {
@@ -117,44 +117,67 @@ function sessionName(record: Record<string, unknown>) {
   return name || 'Claude · ' + String(record.sessionId).slice(-8)
 }
 
-// 只列出在指定目录运行的会话；其他会话的名称、路径和主机信息都不读取到结果里。
-export function listClaudeSessions(cwd: string, options: ClaudeRegistryOptions = {}): ClaudeSession[] {
-  const dir = options.dir ?? defaultSessionsDir()
-  const running = options.isRunning ?? isRunning
-  let files: string[]
-  try {
-    files = readdirSync(dir)
-  } catch {
-    return []
-  }
-  const target = resolve(cwd)
-  const sessions: ClaudeSession[] = []
-  for (const file of files) {
-    if (!/^[1-9]\d*\.json$/u.test(file)) continue
-    const pid = Number(file.slice(0, -5))
-    try {
-      const record = readRecord(join(dir, file), 65_536)
-      if (!Number.isSafeInteger(pid) || !record || record.pid !== pid || typeof record.sessionId !== 'string' || !uuidPattern.test(record.sessionId) ||
-        (record.entrypoint !== undefined && record.entrypoint !== 'claude-desktop-3p') ||
-        record.peerProtocol !== 1 || typeof record.cwd !== 'string' || !isAbsolute(record.cwd) || resolve(record.cwd) !== target ||
-        typeof record.messagingSocketPath !== 'string' || !running(pid, typeof record.procStart === 'string' ? record.procStart : undefined)) {
-        continue
-      }
-      sessions.push({id: record.sessionId.toLowerCase(), name: sessionName(record), status: sessionStatus(record.status), pid,
-        socketPath: privateEndpoint(record.messagingSocketPath)})
-    } catch {
-      // 记录不完整、进程已退出或 socket 不可用的会话直接跳过。
-    }
-  }
-  // A restart may briefly expose two live processes. Wait for one unambiguous
-  // endpoint rather than selecting by PID, display name or directory alone.
-  const counts = new Map<string,number>()
-  for (const {id} of sessions) counts.set(id,(counts.get(id) ?? 0)+1)
-  return sessions.filter(session=>counts.get(session.id)===1).sort((a, b) => a.name.localeCompare(b.name) || a.pid - b.pid)
+function canonicalDirectory(path:string) {
+  try { return realpathSync.native(path) } catch { return resolve(path) }
 }
 
-export function findClaudeSession(cwd: string, sessionId: string, options: ClaudeRegistryOptions = {}) {
-  return listClaudeSessions(cwd, options).find(session => session.id === sessionId.toLowerCase())
+function liveClaudeSessions(options:ClaudeRegistryOptions, requireDesktopOrigin:boolean, idFilter?:string) {
+  const dir=options.dir ?? defaultSessionsDir()
+  const running=options.isRunning ?? isRunning
+  let files:string[]
+  try { files=readdirSync(dir) } catch { return [] }
+
+  const sessions:ClaudeSession[]=[]
+  const liveCounts=new Map<string,number>()
+  for (const file of files) {
+    if (!/^[1-9]\d*\.json$/u.test(file)) continue
+    const pid=Number(file.slice(0,-5))
+    try {
+      const record=readRecord(join(dir,file),65_536)
+      if (!Number.isSafeInteger(pid) || !record || record.pid!==pid ||
+          typeof record.sessionId!=='string' || !uuidPattern.test(record.sessionId) ||
+          (record.entrypoint!==undefined && record.entrypoint!=='claude-desktop-3p')) continue
+      const id=record.sessionId.toLowerCase()
+      if (idFilter && id!==idFilter) continue
+      const procStart=typeof record.procStart==='string' ? record.procStart : undefined
+      if (!running(pid,procStart)) continue
+      liveCounts.set(id,(liveCounts.get(id) ?? 0)+1)
+      if ((requireDesktopOrigin && record.entrypoint!=='claude-desktop-3p') ||
+          record.peerProtocol!==1 || typeof record.cwd!=='string' || !isAbsolute(record.cwd) ||
+          typeof record.messagingSocketPath!=='string') continue
+      sessions.push({id,name:sessionName(record),status:sessionStatus(record.status),pid,
+        cwd:canonicalDirectory(record.cwd),procStart,socketPath:privateEndpoint(record.messagingSocketPath)})
+    } catch { /* Ignore stale or incomplete registrations. */ }
+  }
+  // The same ID may briefly have two owners. Only one live owner can prove
+  // which workspace and endpoint own the native conversation.
+  return sessions.filter(session=>liveCounts.get(session.id)===1)
+}
+
+export function listClaudeSessions(cwd:string,options:ClaudeRegistryOptions={}):ClaudeSession[] {
+  const target=canonicalDirectory(cwd)
+  return liveClaudeSessions(options,false).filter(session=>session.cwd===target)
+    .sort((a,b)=>a.name.localeCompare(b.name) || a.pid-b.pid)
+}
+
+export function findClaudeSession(cwd:string,sessionId:string,options:ClaudeRegistryOptions={}) {
+  if (!uuidPattern.test(sessionId)) return
+  const target=canonicalDirectory(cwd)
+  return liveClaudeSessions(options,false,sessionId.toLowerCase()).find(session=>session.cwd===target)
+}
+
+export function claudeDesktopDirectory(
+  query:{cursor?:string;limit?:number;id?:string}={},
+  options:ClaudeRegistryOptions={}
+) {
+  const {id,cursor,limit:requestedLimit=50}=query
+  if ((id && !uuidPattern.test(id)) || (cursor && !uuidPattern.test(cursor))) return {sessions:[],nextCursor:null}
+  const limit=Number.isSafeInteger(requestedLimit) ? Math.min(100,Math.max(1,requestedLimit)) : 50
+  const rows=liveClaudeSessions(options,true,id?.toLowerCase()).sort((a,b)=>a.id.localeCompare(b.id))
+  const after=cursor?.toLowerCase()
+  const available=after && !id ? rows.filter(row=>row.id>after) : rows
+  const sessions=available.slice(0,limit).map(({id,name,cwd,status})=>({id,name,cwd,status}))
+  return {sessions,nextCursor:available.length>limit ? sessions.at(-1)!.id : null}
 }
 
 // Read the credential only for the selected live session and its registered endpoint.
@@ -165,6 +188,8 @@ function deliveryToken(session: ClaudeSession, endpoint: string, options: Claude
   const procStart = typeof record?.procStart === 'string' ? record.procStart : undefined
   if (!record || record.pid !== session.pid || typeof record.sessionId !== 'string' ||
     record.sessionId.toLowerCase() !== session.id.toLowerCase() || record.peerProtocol !== 1 ||
+    (session.procStart !== undefined && session.procStart !== procStart) ||
+    typeof record.cwd !== 'string' || !isAbsolute(record.cwd) || canonicalDirectory(record.cwd) !== session.cwd ||
     (record.entrypoint !== undefined && record.entrypoint !== 'claude-desktop-3p') ||
     typeof record.messagingSocketPath !== 'string' || privateEndpoint(record.messagingSocketPath) !== endpoint ||
     !running(session.pid, procStart)) {

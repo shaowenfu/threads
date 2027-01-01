@@ -57,10 +57,10 @@ test('an online sidecar only marks the original Antigravity session online',{tim
   const sent=[]
   sidecar=startAntigravitySidecarBridge({
     socketPath:service.antigravitySocketPath,reconnectDelayMs:50,
-    service:{lsAddress:'localhost',csrfToken:'fixture',fetchImpl:async(url,init)=>{
+    service:{lsAddress:'localhost',csrfToken:'fixture',projectId:'original',fetchImpl:async(url,init)=>{
       assert.ok(url.endsWith('GetConversation'))
       assert.equal(JSON.parse(init.body).conversationId,sessionId)
-      return Response.json({conversation:{id:current,annotations:{title:'same name'},state:{runState:'RUN_STATE_IDLE'}}})
+      return Response.json({conversation:{id:current,metadata:{projectId:'original'},annotations:{title:'same name'},state:{runState:'RUN_STATE_IDLE'}}})
     },execSend:async args=>{sent.push(args);return {stdout:'',stderr:''}}}
   })
   async function until(check){
@@ -79,6 +79,7 @@ test('an online sidecar only marks the original Antigravity session online',{tim
     assert.equal(response.status,200,body.error)
     return body.id
   }
+  await post({type:'mapSessionDirectory',nativeProjectId:'original',expectedPath:(await state()).projects[0].path})
   const threadId=await post({type:'inviteMember'})
   const status=s=>s.projects[0].threads.find(t=>t.id===threadId).sessionStatus
   // Session probes run while a UI is subscribed. Keep the response alive

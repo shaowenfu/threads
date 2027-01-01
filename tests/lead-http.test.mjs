@@ -180,7 +180,7 @@ async function fixture(t,secondProfile) {
     await direct({type:'bindCoordinator',sessionId:desktopId})
     sidecar=createConnection(service.antigravitySocketPath)
     await once(sidecar,'connect')
-    sidecar.write(JSON.stringify({method:'sidecar/hello',params:{provider:'antigravity'}})+'\n')
+    sidecar.write(JSON.stringify({method:'sidecar/hello',params:{provider:'antigravity',projectId:'fixture',cwd:path}})+'\n')
     sidecar.setEncoding('utf8')
     let lines=''
     sidecar.on('data',chunk=>{
@@ -190,7 +190,7 @@ async function fixture(t,secondProfile) {
         const request=JSON.parse(lines.slice(0,newline))
         lines=lines.slice(newline+1)
         childCalls.push(request)
-        const session={id:childId,name:'Synthetic child',status:'idle',provider:'antigravity'}
+        const session={id:childId,name:'Synthetic child',status:'idle',provider:'antigravity',projectId:'fixture'}
         sidecar.write(JSON.stringify({id:request.id,result:{session}})+'\n')
       }
     })

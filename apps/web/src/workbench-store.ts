@@ -1,3 +1,5 @@
+import {installSessionDirectory,sessionDirectory} from './session-directory.ts'
+import type {ExternalSession} from '../../../packages/protocol/src/antigravity.ts'
 import {installExecution,execution} from './execution.ts'
 import {installLead} from './lead-schema.ts'
 import type {ResourceProbe} from './agent-resources.ts'
@@ -25,7 +27,7 @@ type ThreadStatus = 'open' | 'done'
 type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity' | 'report'
 type Coordinator = {id:string; name:string;managed?:boolean}
 type CoordinatorOwner = {projectId:string; id:string; name:string; nativeId:string|null}
-type Check = {path:string; session:Coordinator; coordinatorId?:string; steerTurn?:string; stopMember?:()=>void}
+type Check = {antigravity?:ExternalSession;path:string; session:Coordinator; coordinatorId?:string; steerTurn?:string; stopMember?:()=>void}
 export type Delivery = {
   messageId:string; projectId:string; threadId:string|null; sessionId:string; createdAt:number
   provider?:ChildProvider|CliProvider; delivery:'withdrawn'|'scheduled'|'steering'|'steered'|'native'|'held'|'sent'|'waiting'|'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
@@ -61,7 +63,8 @@ type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;
   | {type: 'bindCoordinator'; projectId:string; sessionId:string|null; expectedSessionId?:string|null}
   | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'|'auto'; roleVersion?:number; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
-  | {type:'inviteMember'; projectId:string; sessionId:string; provider:'codex-desktop'|'antigravity'}
+  | {type:'inviteMember'; projectId:string; sessionId:string; provider:ChildProvider; nativeProjectId?:string}
+  | {type:'mapSessionDirectory'; projectId:string; sessionId:string; expectedPath:string; nativeProjectId:string}
   | {type:'bindThread'; expectedSessionId?:string|null; expectedProvider?:ChildProvider; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
   | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; roleVersion?:number; pictures?:string[];retry?:Retry;context?:ContextRef}
   | {type: 'editProject'; projectId: string; project: ProjectDetails}
@@ -182,10 +185,12 @@ function readAction(input: Record<string, unknown>): Action {
     sessionId:readId(input.sessionId,'Codex 会话编号'), text:readText(input.text,'消息',32_000), mode}
   if (type === 'cancelCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     messageId:readId(input.messageId,'消息编号')}
-  if (type === 'inviteMember') {
-    const provider=input.provider
-    if (provider!=='antigravity' && provider!=='codex-desktop') throw new WorkbenchError(400,'请选择桌面会话。')
-    return {type,provider,projectId:readId(input.projectId,'项目编号'),sessionId:readId(input.sessionId,'会话编号')}
+  if (type==='mapSessionDirectory' || type==='inviteMember') {
+    const identity={projectId:readId(input.projectId,'项目编号'),sessionId:readId(input.sessionId,'会话编号')}
+    const native=()=>readText(input.nativeProjectId,'Antigravity 项目编号',256)
+    if (type==='mapSessionDirectory') return {type,...identity,nativeProjectId:native(),expectedPath:readText(input.expectedPath,'目录',4096)}
+    const provider=desktopProvider(input.provider)
+    return {type,provider,...identity,...(provider==='antigravity' && input.nativeProjectId!==undefined?{nativeProjectId:native()}:{})}
   }
   if (type === 'bindThread' || type === 'sendThread') {
     const projectId = readId(input.projectId,'项目编号')
@@ -447,6 +452,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       if (!db.prepare("SELECT 1 FROM pragma_table_info('cli_members') WHERE name='user_settings'").get()) {
         db.exec('ALTER TABLE cli_members ADD COLUMN user_settings INTEGER NOT NULL DEFAULT 0 CHECK(user_settings IN (0,1))')
       }
+      installSessionDirectory(db)
       installBrief(db)
       installExecution(db)
       installLifecycle(db)
@@ -461,6 +467,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
     throw error
   }
 
+  const directory=sessionDirectory(db,localEnvironment)
   const runs=execution(db,home)
   const brief = projectBrief(db,transaction,home)
   const findProject = db.prepare('SELECT path,name FROM projects WHERE id = ?')
@@ -861,6 +868,12 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       if (!changes) throw new WorkbenchError(409,'此消息已离开队列')
       return {id:action.messageId,changed:true}
     }
+    if (action.type==='mapSessionDirectory') {
+      if (!checked?.antigravity || checked.antigravity.id!==action.sessionId || action.expectedPath!==pathNow) {
+        throw new WorkbenchError(409,'项目或会话已变化，请重新选择。')
+      }
+      return {id:projectId,changed:directory.confirm(projectId,pathNow,action.nativeProjectId,checked.antigravity)}
+    }
     if (action.type==='inviteMember') {
       const {provider,sessionId}=action
       if (!checked || checked.path!==pathNow || checked.session.id!==sessionId) throw new WorkbenchError(409,'项目或会话已变化，请重新选择。')
@@ -868,6 +881,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       const id=createThread(projectId,checked.session.name)
       db.prepare('INSERT INTO child_bindings(thread_id,session_id,session_name,provider) VALUES (?,?,?,?)')
         .run(id,sessionId,checked.session.name,provider)
+      if (checked.antigravity) directory.pin(projectId,id,checked.antigravity)
       return {id,changed:true}
     }
     if (action.type === 'bindThread' || action.type === 'sendThread') {
@@ -916,6 +930,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
         db.prepare(`INSERT INTO child_bindings(thread_id,session_id,session_name,provider) VALUES (?,?,?,?) ON CONFLICT(thread_id)
           DO UPDATE SET session_id=excluded.session_id,session_name=excluded.session_name,provider=excluded.provider`)
           .run(threadId,sessionId,checked.session.name,provider)
+        if (checked.antigravity) directory.pin(projectId,threadId,checked.antigravity)
         return {id:threadId,changed:true}
       }
       if (!same || thread.status !== 'open') throw new WorkbenchError(409,'子会话已关闭或绑定已改变。')
@@ -942,6 +957,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
           throw new WorkbenchError(409,'此项目有固定工作目录的 CLI 会话，请另建项目。')
         }
         if (pending.all().some(d=>d.projectId===projectId && d.threadId && d.delivery !== 'scheduled')) throw new WorkbenchError(409,'子会话仍在等待回复。')
+        directory.reset(projectId)
         db.prepare('DELETE FROM child_bindings WHERE thread_id IN (SELECT id FROM threads WHERE project_id=?)').run(projectId)
         detachManaged.run(projectId,projectId)
         db.prepare('DELETE FROM coordinators WHERE project_id=?').run(projectId)
@@ -999,7 +1015,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
   }
 
   return {
-    brief,lead,
+    brief,lead,directory,
     coordinatorFor,leadId,
     identifyLead(project:string,id:string,native:string) {
       return transaction(()=>{
@@ -1142,10 +1158,10 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
         return !!changes
       })
     },
-    desktopMembers: () => db.prepare(`SELECT DISTINCT p.path,b.session_id AS id,b.provider FROM child_bindings b
+    desktopMembers: () => db.prepare(`SELECT DISTINCT p.id AS projectId,p.path,b.session_id AS id,b.provider FROM child_bindings b
       JOIN threads t ON t.id=b.thread_id JOIN projects p ON p.id=t.project_id
       WHERE b.provider IN ('codex-desktop','antigravity') AND t.status='open'`).all() as
-        {path:string;id:string;provider:'codex-desktop'|'antigravity'}[],
+        {projectId:string;path:string;id:string;provider:'codex-desktop'|'antigravity'}[],
     claudeBindings: () => claudeBindings.all() as {threadId:string; sessionId:string; name:string; projectId:string; path:string}[],
     claudeTurn: (sessionId:string,promptId:string) => claudeTurn.get(sessionId,promptId) as Delivery|undefined,
     claudePrompt(sessionId:string,promptId:string,text:string,messageId?:string) {

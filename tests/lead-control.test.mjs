@@ -316,3 +316,79 @@ test('a completed plain report permits explicit handoff without changing its ver
   assert.equal(row.verdict,null)
   assert.equal(row.archived,0)
 })
+
+test('a legacy member can resume its original Desktop and retains a right-pane thread for a later handoff',t=>{
+  const f=fixture(t)
+  const original=f.store.bindings()[0]
+  assert.ok(f.store.sync(original,turn('visible-before-upgrade')))
+  f.configure({},f.boundary('visible-before-upgrade'))
+  const {conversation,version}=f.lead()
+  f.restart(db=>db.exec('DELETE FROM child_bindings; DELETE FROM messages WHERE thread_id IS NOT NULL; DELETE FROM threads; DROP TABLE lead_control'))
+  assert.deepEqual(f.lead().handoff,{role:'member',name:f.session.name,managed:false,threadId:null})
+  assert.equal(f.lead().active,true)
+  assert.equal(f.project().threads.length,0)
+  assert.deepEqual(f.store.bindings(),[])
+  const request=f.args(f.confirm('coordinator'))
+  assert.deepEqual(f.store.lead.probe(request),{project:f.projectId,path:f.path,owner:f.owner,version})
+
+  conflict(()=>f.call({...request,confirm:false},f.boundary()))
+  conflict(()=>f.call(request))
+  conflict(()=>f.call(request,{...f.boundary(),owner:randomUUID()}))
+  conflict(()=>f.call(request,f.boundary(null)))
+  const {id:queued}=f.call({type:'send',text:'Pending before handoff.'})
+  conflict(()=>f.call(request,f.boundary('private-native-boundary')))
+  assert.equal(f.project().threads.length,0)
+  assert.equal(f.store.lead.claim(f.lead()).id,queued)
+  f.store.lead.finish(queued,{text:'Completed the pending fixture.',model:'fixture'})
+
+  const result=f.call(request,f.boundary('private-native-boundary'))
+  assert.deepEqual(result,{id:conversation,version:version+1})
+  assert.deepEqual(f.call(request),result)
+  assert.equal(f.store.lead.probe(request),undefined)
+  f.restart()
+  assert.equal(f.lead().active,false)
+  assert.equal(f.lead().handoff.role,'coordinator')
+  const {threadId}=f.lead().handoff
+  assert.ok(threadId)
+  assert.equal(f.project().threads.length,1)
+  assert.equal(f.project().threads[0].id,threadId)
+  assert.equal(f.project().threads[0].sessionId,undefined)
+  const bound=f.store.bindings()[0]
+  assert.equal(bound.sessionId,f.owner)
+  assert.equal(bound.resumeAfter,'private-native-boundary')
+  assert.ok(!f.project().messages.some(message=>message.text==='private-native-boundary'))
+  assert.ok(f.project().messages.some(message=>message.text==='visible-before-upgrade'))
+
+  f.call(f.confirm('member'),f.boundary('private-native-boundary'))
+  assert.equal(f.lead().active,true)
+  assert.equal(f.lead().handoff.threadId,threadId)
+  assert.equal(f.project().threads[0].sessionId,f.owner)
+  assert.equal(f.lead().conversation,conversation)
+})
+
+test('legacy Desktop recovery does not offer an idle probe for local, managed, or ownerless projects',t=>{
+  const local=fixture(t)
+  local.configure()
+  local.restart(db=>db.exec(`
+    DELETE FROM child_bindings; DELETE FROM messages WHERE thread_id IS NOT NULL; DELETE FROM threads;
+    UPDATE lead_settings SET local=1;
+    UPDATE lead_control SET kind='legacy',thread_id=NULL;
+  `))
+  const managed=fixture(t,true)
+  managed.store.identifyLead(managed.projectId,managed.owner,randomUUID())
+  managed.configure()
+  managed.restart(db=>db.exec("UPDATE lead_control SET kind='legacy'"))
+  const orphan=fixture(t)
+  orphan.configure()
+  orphan.restart(db=>db.exec(`
+    DELETE FROM child_bindings; DELETE FROM messages WHERE thread_id IS NOT NULL; DELETE FROM threads;
+    UPDATE lead_settings SET owner='missing-owner';
+    UPDATE lead_control SET kind='legacy',thread_id=NULL;
+  `))
+  for (const f of [local,managed,orphan]) {
+    assert.equal(f.lead()?.handoff,undefined)
+    const request=f.args(f.confirm('coordinator'))
+    assert.equal(f.store.lead.probe(request),undefined)
+    conflict(()=>f.call(request,f.boundary()))
+  }
+})

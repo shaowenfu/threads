@@ -1607,7 +1607,7 @@ function dialog(title, body, submit, action) {
   }
 }
 function projectForm(p) {
-  projectDialog(p, {dialog,modal,change,select,icon,esc,notify})
+  projectDialog(p, {dialog,modal,change,select,icon,esc,notify,restoreCoordinator,hostCoordinator})
 }
 function search() {
   dialog(translate("搜索"), `<input id="query" type="search" placeholder="${translate("搜索项目、子会话和消息")}" aria-label="${translate("搜索工作台")}"><div id="results" class="results"></div>`)
@@ -1911,6 +1911,31 @@ async function loadCodexCapabilities(form) {
     if (form.isConnected && modal.open) statusLine.textContent = translate("暂时无法读取 Codex 模型与额度。")
   }
 }
+function hostCoordinator(selected,session) {
+  const host=translate("设为主会话")
+  const current=state.projects.find(p=>p.id===selected.id)
+  if (!current || current.path!==selected.path || current.coordinator || current.lead) {
+    notify(translate("项目已切换，请重新核对。"))
+    return
+  }
+  select(current.id)
+  dialog(host,`<p><strong>${esc(session.name)}</strong><br><small>${esc(session.id)}</small></p>
+    <p>${coordinatorScope}</p><p>${coordinatorInstructions()}</p>`,host,async()=>{
+    if (projectId!==selected.id || project.coordinator || project.lead) throw Error(translate("项目已切换，请重新核对。"))
+    await change('bindCoordinator',{sessionId:session.id,expectedSessionId:null},selected.id)
+    focusCoordinator(selected.id)
+  })
+}
+function restoreCoordinator(selected) {
+  const current=state.projects.find(p=>p.id===selected.id)
+  if (!current || selected.coordinator?.id!==current.coordinator?.id ||
+      selected.lead?.version!==current.lead?.version || leadHandoff(current)?.role!=='member') {
+    notify(translate("项目已切换，请重新核对。"))
+    return
+  }
+  select(current.id)
+  return coordinatorHandoff()
+}
 async function coordinatorHandoff() {
   const p = project
   const handoff = leadHandoff(p)
@@ -2079,7 +2104,7 @@ async function handle(action, el) {
       }
       break
     case 'project-new': projectForm(); break
-    case 'invite-member': inviteDialog(project,{dialog,modal,change,select,esc,notify}); break
+    case 'invite-member': inviteDialog(project,{dialog,modal,change,select,esc,notify,restoreCoordinator,hostCoordinator}); break
     case 'edit': projectForm(id ? state.projects.find(p => p.id === id) : project); break
     case 'project': select(id); break
     case 'project-mode': {

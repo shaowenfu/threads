@@ -1,3 +1,4 @@
+import {desktopLookup} from './desktop-lookup.ts'
 import {managedLeads} from './managed-lead.ts'
 import {createLeadRuntime} from './lead-runtime.ts'
 import {createModelAccounts} from './model-accounts.ts'
@@ -17,7 +18,7 @@ import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {WorkbenchError, lockWorkbenchServer, openWorkbench, prepareWorkbenchHome, readRequest, type Delivery} from './workbench-store.ts'
-import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
+import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, projectSession, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history,idleBoundary} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
@@ -252,8 +253,14 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     if (method.startsWith('claude/')) return claude.hook(method,params)
     if (method === 'antigravity/pendingForSession' || method === 'antigravity/reply') {
       const d = store.childDelivery(String(params.sessionId ?? ''))
-      if (method === 'antigravity/pendingForSession') return d ? {messageId:d.messageId} : null
-      if (!d || params.messageId !== d.messageId) return {updated:false}
+      const pending=method==='antigravity/pendingForSession'
+      const ignore=pending?null:{updated:false}
+      if (!d || !pending && params.messageId!==d.messageId) return ignore
+      const projectId=store.directory.target(d.sessionId)
+      if (projectId && (params.projectId!==undefined && projectId!==params.projectId ||
+          !await antigravitySession(d.projectId,d.sessionId,projectId).catch(()=>null))) return ignore
+      if (closed || store.childDelivery(d.sessionId)?.messageId!==d.messageId) return ignore
+      if (pending) return {messageId:d.messageId,projectId}
       const cancelled = params.terminationReason === 'USER_CANCELED'
       const failed = cancelled || params.error || params.terminationReason === 'ERROR'
       const reply = typeof params.reply === 'string' ? params.reply.trim() : ''
@@ -317,7 +324,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     if (method === 'threads/status') {
       if (target.provider==='codex-desktop') return {status:(await codexMember(store.location(target.projectId),target.sessionId))?.status ?? 'offline'}
       const status = target.provider === 'claude' ? claude.session(store.location(target.projectId),target.sessionId)?.status
-        : (await antigravity.session(target.sessionId))?.status
+        : (await antigravitySession(target.projectId,target.sessionId))?.status
       return {status:status ?? 'unknown'}
     }
     if (method !== 'threads/sendToThread') throw new WorkbenchError(400,'未知操作。')
@@ -339,6 +346,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     cli.drain()
     changed()
   })
+  const {lookup,antigravitySession}=desktopLookup(store,socketPath,claude,antigravity)
   let checking = false
   const inFlight = new Set<string>()
   async function submitCoordinator(rpc:Call, d:Delivery, text:string,notice=false) {
@@ -361,7 +369,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     } finally { inFlight.delete(d.messageId) }
   }
   const codexMember = (path:string,id:string) => connectDesktop(socketPath,async rpc =>
-    (await sessions(rpc,path)).find(s=>s.id===id))
+    projectSession(rpc,path,id))
   const desktopStatus=new Map<string,string>()
   const agyStatus=new Map<string,string>()
   let agyGeneration=0
@@ -373,13 +381,14 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     try {
       // Listings may omit a manually invited session. Check only the exact
       // active bindings, and never tie a slow probe to dispatch or to Codex.
-      const ids=store.desktopMembers().filter(row=>row.provider==='antigravity').map(row=>row.id)
+      const members=store.desktopMembers().filter(row=>row.provider==='antigravity')
+      const ids=members.map(m=>m.id)
       for(const id of agyStatus.keys()) if(!ids.includes(id)) agyStatus.delete(id)
       let i=0
       const probe=async()=>{
         while(!closed && subscribers.size && generation===agyGeneration && i<ids.length) {
-          const id=ids[i++]
-          const status=await antigravity.session(id).then(s=>s?.id===id?s.status:'offline',()=>'unknown')
+          const {projectId,id}=members[i++]
+          const status=await antigravitySession(projectId,id).then(s=>s?.id===id?s.status:'offline',()=>'unknown')
           if(closed || generation!==agyGeneration) return
           if(agyStatus.get(id)!==status) {
             agyStatus.set(id,status)
@@ -421,7 +430,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
         return
       }
       if (peer) await claude.send(peer,d.messageId,text,sender)
-      else await antigravity.send(d.sessionId,d.messageId,text,sender)
+      else await antigravity.send(d.sessionId,d.messageId,text,sender,store.directory.target(d.sessionId))
       if (!closed) store.update(d,{delivery:peer ? 'sent' : 'running'})
     } catch (error) {
       if (d.provider==='codex-desktop') {
@@ -455,7 +464,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
         return
       }
       const peer = d.provider === 'claude' ? claude.session(store.location(d.projectId),d.sessionId) : undefined
-      const session = d.provider === 'claude' ? peer : await antigravity.session(d.sessionId).catch(()=>null)
+      const session = d.provider === 'claude' ? peer : await antigravitySession(d.projectId,d.sessionId).catch(()=>null)
       if (closed || session?.id !== d.sessionId || session.status !== 'idle') return
       const claimed = store.claim(d,runtime.readyToDispatch)
       if (claimed) await dispatchChild(claimed,claimed.assigned?'coordinator':'user',peer)
@@ -508,7 +517,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
               && store.update(d,{delivery:'unknown',error:'未收到对应的回信，请在 Claude Desktop 中核对。'})) changed()
           continue
         }
-        const session = await antigravity.session(d.sessionId).catch(()=>null)
+        const session = await antigravitySession(d.projectId,d.sessionId).catch(()=>null)
         if (!closed && session?.status === 'idle' && store.update(d,{delivery:'unknown',
           error:'会话已空闲，未收到对应的回信。请在 Antigravity 中核对。'})) changed()
       }
@@ -631,6 +640,11 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       try { return await result } finally { clones.delete(request.requestId) }
     }
     if (action.type==='createCoordinator') return leads.create(action.projectId,request)
+    if (action.type==='mapSessionDirectory') {
+      const s=await antigravity.session(action.sessionId,action.nativeProjectId)
+      if (!s) throw new WorkbenchError(409,'未找到可用的 Antigravity 会话。')
+      return store.action(request,{path:action.expectedPath,session:s,antigravity:s})
+    }
     if (action.type==='inviteMember' || action.type === 'bindThread' || action.type === 'sendThread') {
       if (!action.sessionId) return store.action(request)
       if (action.type === 'sendThread' && action.mode === 'queue') {
@@ -643,7 +657,9 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       const isCodex=action.provider==='codex-desktop'
       const name = isCodex ? 'Codex Desktop' : isClaude ? 'Claude Desktop' : 'Antigravity'
       const claudeSession = isClaude ? claude.session(path,action.sessionId) : undefined
-      const session = isCodex ? await codexMember(path,action.sessionId) : isClaude ? claudeSession : await antigravity.session(action.sessionId)
+      const agSession=isCodex || isClaude ? undefined : await antigravitySession(action.projectId,action.sessionId,
+        action.type==='inviteMember'?action.nativeProjectId:undefined,action.type==='sendThread')
+      const session = isCodex ? await codexMember(path,action.sessionId) : isClaude ? claudeSession : agSession
       if (!session || session.id !== action.sessionId) throw new WorkbenchError(409,`未找到可用的 ${name} 会话。`)
       if (isCodex && action.type==='sendThread' && !await connectDesktop(socketPath,rpc=>coordinatorIdle(rpc,path,action.sessionId))) {
         throw new WorkbenchError(409,'Codex Desktop 正忙，请稍后再发。')
@@ -651,7 +667,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       if (!isClaude && !isCodex && action.type === 'sendThread' && session.status !== 'idle') {
         throw new WorkbenchError(409,'尚未确认 Antigravity 已空闲，请稍后再发。')
       }
-      const result = store.action(request,{path,session,coordinatorId})
+      const result = store.action(request,{path,session,coordinatorId,antigravity:agSession})
       if (!result.changed || action.type !== 'sendThread') return result
       const d = store.pending().find(d=>d.messageId === result.id)!
       await dispatchChild(d,coordinatorId ? 'coordinator' : 'user',claudeSession)
@@ -690,7 +706,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       ? leads.owner(action.projectId,action.sessionId) : undefined
     const send=async (rpc:Call) => {
       const bound=store.coordinatorFor(action.projectId)
-      const session = bound?.managed && bound.id===action.sessionId?bound:(await sessions(rpc,path)).find(item => item.id === action.sessionId)
+      const session = bound?.managed && bound.id===action.sessionId?bound:await projectSession(rpc,path,action.sessionId!)
       if (!session) throw new WorkbenchError(409,'当前项目中找不到该 Codex Desktop 会话')
       const native=bound?.managed ? store.leadId(action.projectId,session.id) : session.id
       let steerTurn:string|undefined
@@ -814,6 +830,11 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
         sendJson(response,200,await connectDesktop(socketPath,codexCapabilities))
         return
       }
+      if (request.method==='GET' && path==='/api/session-directory') {
+        response.setHeader('Cache-Control','no-store')
+        sendJson(response,200,await lookup(new URL(request.url!,origin).searchParams))
+        return
+      }
       if (request.method === 'GET' && path === '/api/coordinators') {
         const id = new URL(request.url!, origin).searchParams.get('projectId') ?? ''
         const cwd = store.location(id)
@@ -826,9 +847,11 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
         return
       }
       if (request.method === 'GET' && path === '/api/antigravity/sessions') {
-        store.location(new URL(request.url!,origin).searchParams.get('projectId') ?? '')
-        const connected = antigravity.connected()
-        sendJson(response,200,{connected,sessions:connected ? await antigravity.sessions() : []})
+        const query=new URL(request.url!,origin).searchParams
+        query.set('provider','antigravity')
+        const {connected,sessions:all}=await lookup(query)
+        sendJson(response,200,{connected,sessions:all.filter(s=>s.current && s.online)
+          .map(({id,name,status,nativeProjectId:projectId})=>({id,name,status,provider:'antigravity',projectId}))})
         return
       }
       if (request.method === 'GET' && path === '/api/state') {
@@ -836,7 +859,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
         for (const p of state.projects) {
           for (const thread of p.threads) {
             if (thread.provider==='codex-desktop' && thread.sessionId) thread.sessionStatus=desktopStatus.get(thread.sessionId) ?? 'unknown'
-            if (thread.provider==='antigravity' && thread.sessionId) thread.sessionStatus=antigravity.connected()
+            if (thread.provider==='antigravity' && thread.sessionId) thread.sessionStatus=antigravity.connected(store.directory.target(thread.sessionId))
               ? agyStatus.get(thread.sessionId) ?? 'unknown' : 'offline'
             if (thread.provider === 'claude' && thread.sessionId) {
               thread.sessionStatus = claude.session(p.path,thread.sessionId)?.status ?? 'offline'

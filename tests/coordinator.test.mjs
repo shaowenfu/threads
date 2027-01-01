@@ -51,8 +51,15 @@ test('Desktop binding scopes each queue entry and reply to an existing conversat
     if (method==='initialized') return
     let result = {}
     if (method==='thread/list') {
-      assert.equal(params.cwd,cwd)
-      result={data:[session,{...session, id:otherId,cwd:home},{...session,id:randomUUID(),source:'cli'}]}
+      if (params.cwd===undefined) {
+        // The indexed, exact-ID fallback must still reject another folder.
+        assert.deepEqual(params.includedThreadIds,[otherId])
+        assert.equal(params.useStateDbOnly,true)
+        result={data:[{...session,originator:'Codex Desktop',id:otherId,cwd:home}]}
+      } else {
+        assert.equal(params.cwd,cwd)
+        result={data:[session,{...session,id:otherId,cwd:home},{...session,id:randomUUID(),source:'cli'}]}
+      }
     } else if (method==='thread/queue/add') {
       assert.equal(params.threadId,sessionId)
       assert.match(params.input[0].text,/^\[Threads · 创造模式。.*\]\n只发给选中的对话$/u)

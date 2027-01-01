@@ -11,7 +11,7 @@ import type {
   ExternalSessionStatus,
   PendingDeliveryInfo,
 } from '../../protocol/src/antigravity.ts'
-import {formatThreadsPrompt, threadsMessageId} from '../../protocol/src/antigravity.ts'
+import {antigravityGroupPromptDigest, formatThreadsPrompt, threadsMessageId} from '../../protocol/src/antigravity.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -26,6 +26,7 @@ export type AntigravityServiceConfig = {
   lsAddress: string
   csrfToken: string
   projectId?: string
+  projectCwd?: string
   agentapiPath?: string
   fetchImpl?: typeof fetch
   execSend?: (args: string[], options?: {timeout?: number}) => Promise<{stdout: string; stderr: string}>
@@ -182,7 +183,7 @@ function readFullTranscriptStep(transcriptPath: string, stepIndex: number): stri
 
 // Stop can race with the next request. Walk back to the latest input and
 // distinguish a matching but unfinished turn from an unrelated one.
-function matchingTurn(path: string, messageId: string): {final?: TranscriptLine} | null {
+function matchingTurn(path: string, messageId: string, groupPromptDigest?: string): {final?: TranscriptLine} | null {
   if (!path || !messageId || !existsSync(path)) return null
   const lines = readFileSync(path, 'utf8').split('\n')
   let final: TranscriptLine | undefined
@@ -194,8 +195,15 @@ function matchingTurn(path: string, messageId: string): {final?: TranscriptLine}
     if (entry?.type === 'PLANNER_RESPONSE') final ??= entry
     if (entry?.type !== 'USER_INPUT' && entry?.type !== 'SYSTEM_MESSAGE') continue
     const id = typeof entry.content === 'string' ? threadsMessageId(entry.content) : undefined
-    if (entry.type === 'SYSTEM_MESSAGE' && !id) continue
-    return id === messageId ? {final} : null
+    if (entry.type === 'SYSTEM_MESSAGE') {
+      // A group reply must originate in a native user turn. An injected
+      // system message may merge into someone else's active conversation.
+      if (groupPromptDigest) return null
+      if (!id) continue
+    }
+    if (id !== messageId || (groupPromptDigest &&
+      (typeof entry.content !== 'string' || antigravityGroupPromptDigest(entry.content) !== groupPromptDigest))) return null
+    return {final}
   }
   return null
 }
@@ -274,6 +282,7 @@ export async function callBridgeRpc<T>(
 export type StopHookEvent = {
   hookEventName?: string
   conversationId?: string
+  projectId?: string
   transcriptPath?: string
   terminationReason?: string
   error?: string
@@ -281,20 +290,26 @@ export type StopHookEvent = {
 
 export async function handleAntigravityStopHook(
   event: StopHookEvent,
-  options: {socketPath?: string; callRpc?: typeof callBridgeRpc} = {},
+  options: {socketPath?: string; projectId?: string; callRpc?: typeof callBridgeRpc} = {},
 ): Promise<Record<string, unknown>> {
   if (!event.conversationId || typeof event.conversationId !== 'string' ||
     (event.hookEventName && event.hookEventName !== 'Stop')) return {}
   const socketPath = options.socketPath ?? defaultBridgeSocketPath()
   const callRpc = options.callRpc ?? callBridgeRpc
+  const eventProjectId = typeof event.projectId === 'string' && event.projectId ? event.projectId : undefined
+  if (options.projectId && eventProjectId && options.projectId !== eventProjectId) return {}
+  const projectId = options.projectId || eventProjectId
   try {
     const pending = await callRpc<PendingDeliveryInfo | null>(socketPath, 'antigravity/pendingForSession', {
       sessionId: event.conversationId,
+      projectId,
     })
-    if (!pending?.messageId) return {}
+    if (!pending?.messageId || (projectId && pending.projectId && projectId !== pending.projectId) ||
+      (pending.groupReplyId && (pending.groupReplyId !== pending.messageId ||
+        typeof pending.groupPromptDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(pending.groupPromptDigest)))) return {}
 
     if (!event.transcriptPath) return {}
-    const turn = matchingTurn(event.transcriptPath, pending.messageId)
+    const turn = matchingTurn(event.transcriptPath, pending.messageId, pending.groupReplyId ? pending.groupPromptDigest : undefined)
     if (!turn) return {}
     const failed = event.error || event.terminationReason === 'ERROR' || event.terminationReason === 'USER_CANCELED'
     const reply = failed ? null : finalText(event.transcriptPath, turn.final)
@@ -302,6 +317,8 @@ export async function handleAntigravityStopHook(
     await callRpc(socketPath, 'antigravity/reply', {
       sessionId: event.conversationId,
       messageId: pending.messageId,
+      projectId: projectId ?? pending.projectId,
+      groupReplyId: pending.groupReplyId,
       reply: reply ?? undefined,
       terminationReason: event.terminationReason ?? 'NO_TOOL_CALL',
       error: event.error ? 'AG_ERROR' : undefined,
@@ -328,13 +345,22 @@ export function startAntigravitySidecarBridge(options: SidecarBridgeOptions) {
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 
   async function handleRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const scope = options.service.projectId
+    const requested = typeof params.projectId === 'string' ? params.projectId : undefined
+    if (scope && requested !== undefined && requested !== scope) throw new Error('Unexpected Antigravity project')
+    const service = {...options.service, projectId:scope ?? requested}
+    if (method === 'antigravity/directory' && requested === undefined) {
+      // The native list operation also works without a project filter. This
+      // path exposes only projected metadata and never changes the send scope.
+      return {sessions: await listAntigravitySessions({...service, projectId:undefined})}
+    }
     if (method === 'antigravity/sessions') {
-      return {sessions: await listAntigravitySessions(options.service)}
+      return {sessions: await listAntigravitySessions(service)}
     }
     if (method === 'antigravity/session') {
       const sessionId = String(params.sessionId ?? '')
       if (!sessionId) throw new Error('Missing sessionId')
-      return {session: await getAntigravitySession(options.service, sessionId)}
+      return {session: await getAntigravitySession(service, sessionId)}
     }
     if (method === 'antigravity/send') {
       const sessionId = String(params.sessionId ?? '')
@@ -342,8 +368,10 @@ export function startAntigravitySidecarBridge(options: SidecarBridgeOptions) {
       const text = String(params.text ?? '')
       const sender = typeof params.sender === 'string' ? params.sender : 'user'
       if (!sessionId || !messageId || !text) throw new Error('Missing send parameters')
-      await sendAntigravityMessage(options.service, sessionId, messageId, text, sender)
-      return {ok: true}
+      const session = await getAntigravitySession(service, sessionId)
+      if (!session || session.status !== 'idle') throw new Error('Antigravity destination could not be verified as idle')
+      await sendAntigravityMessage(service, sessionId, messageId, text, sender)
+      return {ok:true, sessionId, projectId:session.projectId, messageId}
     }
     throw new Error(`Unsupported sidecar method: ${method}`)
   }
@@ -376,6 +404,7 @@ export function startAntigravitySidecarBridge(options: SidecarBridgeOptions) {
           provider: 'antigravity',
           pid: process.pid,
           projectId: options.service.projectId ?? null,
+          cwd: options.service.projectId ? options.service.projectCwd : undefined,
         },
       }) + '\n')
       options.onConnected?.()

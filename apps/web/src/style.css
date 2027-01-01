@@ -633,3 +633,26 @@ dialog .error { color: #df5955 }
 .interface-language button[aria-pressed=true] { color:var(--accent); background:var(--chosen) }
 :lang(en) .no-messages:after { content:'No messages yet' }
 :lang(en) #workers [data-activity-status="running"] .activity-steps:empty::before { content:'Waiting for activity from this session…' }
+
+.project-dialog.session-directory-dialog { width: min(650px, 94vw) }
+.session-directory-search { display: flex; align-items: center; gap: 7px; margin: 8px 0 }
+.session-directory-search input { flex: 1 }
+.session-directory-search button { flex: none }
+.session-directory-sources { display: grid; gap: 3px }
+.session-directory-sources > div { display: grid; grid-template-columns: minmax(105px, max-content) 1fr auto; align-items: center; gap: 8px; padding: 2px 0 }
+.session-directory-sources span, .session-directory-hint { font-size: 12px; color: var(--low); overflow-wrap: anywhere }
+.session-directory-sources button { font-size: 12px }
+.session-directory .session-directory-results { max-height: min(38dvh, 390px); padding: 4px 8px }
+.session-directory-results h3, .session-directory-results summary { margin: 6px 0 2px; color: var(--ink); font-size: 12px; font-weight: 600; overflow-wrap: anywhere }
+.session-directory-path { display: block; color: var(--low); overflow-wrap: anywhere }
+.session-directory-row { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: start; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line) }
+.session-directory-row b, .session-directory-row small { display: block; overflow-wrap: anywhere }
+.session-directory-row small { font-size: 11px; color: var(--low) }
+.session-directory-state { display: grid; justify-items: end; text-align: right; gap: 4px }
+.session-directory-buttons { display: flex; flex-wrap: wrap; justify-content: end; gap: 4px }
+.project-dialog .session-directory-results .session-directory-state button { width: auto }
+@media (max-width: 390px) {
+  .session-directory-sources > div { gap: 4px }
+  .session-directory-row { grid-template-columns: minmax(0, 1fr); gap: 3px }
+  .session-directory-state { display: flex; align-items: center; justify-content: space-between; text-align: left }
+}

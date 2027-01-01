@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto'
-import {sessions,type Call} from './codex-desktop.ts'
+import {projectSession,type Call} from './codex-desktop.ts'
 import {readActivity} from './desktop-activity.ts'
 import type {Activity,TurnInfo} from './desktop-activity.ts'
 
@@ -45,21 +45,21 @@ export async function idleBoundary(rpc:Call,cwd:string,sessionId:string,isClosed
       }
       return result
     }
-    const matches=(await sessions(bounded,cwd)).filter(s=>s.id===sessionId)
-    if (matches.length!==1 || !['idle','notLoaded'].includes(matches[0].status)) return
+    const match=await projectSession(bounded,cwd,sessionId)
+    if (!match || !['idle','notLoaded'].includes(match.status)) return
     const page=await bounded<Page<TurnInfo>>('thread/turns/list',{
       threadId:sessionId,itemsView:'notLoaded',sortDirection:'desc',limit:1
     })
     if (!Array.isArray(page.data) || page.data.length>1) return
     const turn=page.data[0]
     if (!page.data.length) {
-      if (page.nextCursor || matches[0].status!=='idle') return
+      if (page.nextCursor || match.status!=='idle') return
     } else if (!turn || typeof turn.id!=='string' || !turn.id.trim() ||
       !(turn.status==='completed' || turn.status==='failed' ||
         (turn.status==='interrupted' && typeof turn.completedAt==='number' && turn.completedAt>0))) return
     const queue=await bounded<Page<unknown>>('thread/queue/list',{threadId:sessionId,limit:1})
     if (!Array.isArray(queue.data) || queue.data.length || queue.nextCursor) return
-    return {lastTurn:turn?.id??null,status:matches[0].status,end:turn?.status,completedAt:turn?.completedAt}
+    return {lastTurn:turn?.id??null,status:match.status,end:turn?.status,completedAt:turn?.completedAt}
   }
   async function verify() {
     const before=await observe()

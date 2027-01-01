@@ -1,5 +1,6 @@
-import {claudePromptId,createClaudeTransport,findClaudeSession,listClaudeSessions,peerAddress} from '../../../packages/adapters/src/claude.ts'
+import {claudeDesktopDirectory,claudePromptId,createClaudeTransport,findClaudeSession,listClaudeSessions,peerAddress} from '../../../packages/adapters/src/claude.ts'
 import type {ClaudeRegistryOptions} from '../../../packages/adapters/src/claude.ts'
+import type {DesktopDirectoryQuery} from './codex-desktop.ts'
 import type {openWorkbench} from './workbench-store.ts'
 
 // The existing workbench owns all bindings, dispatch and receipts. This
@@ -47,6 +48,9 @@ export function createClaudeDesktop(store:ReturnType<typeof openWorkbench>, chan
 
   return {
     session, hook, send:transport.send,
+    desktopSessions(query:DesktopDirectoryQuery={}) {
+      return claudeDesktopDirectory(query,registry)
+    },
     sessions(path:string) {
       return path ? listClaudeSessions(path,registry).map(({id,name,status})=>({id,name,status,provider:'claude'})) : []
     },

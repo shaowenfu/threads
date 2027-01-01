@@ -27,15 +27,16 @@ async function fixture(t,accounts) {
   const socket=join(home,'codex.sock')
   const control=createServer()
   const desktop=new WebSocketServer({server:control})
-  const codexA={id:randomUUID(),name:'同名 Codex',cwd:pathA,source:'vscode',status:{type:'idle'}}
+  const codexA={id:randomUUID(),name:'同名 Codex',cwd:pathA,source:'vscode',originator:'Codex Desktop',status:{type:'idle'}}
   const codexTwin={...codexA,id:randomUUID()}
   const codexB={...codexA,id:randomUUID(),cwd:pathB}
-  const gravityA={id:randomUUID(),name:'同名 Antigravity',status:'idle',provider:'antigravity'}
+  const nativeProjectId='fixture'
+  const gravityA={id:randomUUID(),name:'同名 Antigravity',status:'idle',provider:'antigravity',projectId:nativeProjectId}
   const gravityTwin={...gravityA,id:randomUUID()}
   const codexAvailable=new Set([codexTwin.id,codexA.id,codexB.id])
   const gravityAvailable=new Set([gravityTwin.id,gravityA.id])
   const codexSends=[],gravitySends=[],requests=[],unexpected=[],pageErrors=[]
-  const heldInvites=new Map()
+  const heldInvites=new Map(), directoryRequests=[], directoryOverrides=new Map()
   let app,sidecar,context
   t.after(async()=>{
     for (const hold of heldInvites.values()) hold.release()
@@ -59,7 +60,8 @@ async function fixture(t,accounts) {
     if (method==='initialized') return
     let result={}
     if (method==='thread/list') {
-      result={data:[codexTwin,codexA,codexB].filter(row=>codexAvailable.has(row.id))}
+      result={data:[codexTwin,codexA,codexB].filter(row=>codexAvailable.has(row.id) &&
+        (!params?.cwd || row.cwd===params.cwd) && (!params?.includedThreadIds || params.includedThreadIds.includes(row.id)))}
     } else if (method==='thread/queue/add') {
       codexSends.push({sessionId:params.threadId,messageId:params.clientUserMessageId,
         text:params.input[0].text,turnId:randomUUID(),startedAt:Date.now()/1000})
@@ -104,7 +106,7 @@ async function fixture(t,accounts) {
     assert.fail(label)
   }
 
-  async function connectGravity() {
+  async function connectGravity(cwd=pathA) {
     sidecar=createConnection(app.antigravitySocketPath)
     await once(sidecar,'connect')
     const peer=sidecar
@@ -113,13 +115,16 @@ async function fixture(t,accounts) {
       const {id,method,params}=JSON.parse(line)
       const list=[gravityTwin,gravityA].filter(row=>gravityAvailable.has(row.id))
       let result={}
-      if (method==='antigravity/sessions') result={sessions:list}
+      if (method==='antigravity/sessions' || method==='antigravity/directory') result={sessions:list}
       else if (method==='antigravity/session') result={session:list.find(row=>row.id===params.sessionId)??null}
-      else if (method==='antigravity/send') gravitySends.push(params)
+      else if (method==='antigravity/send') {
+        gravitySends.push(params)
+        result={ok:true,sessionId:params.sessionId,messageId:params.messageId,projectId:nativeProjectId}
+      }
       else unexpected.push(method)
       peer.write(JSON.stringify({id,result})+'\n')
     })
-    peer.write(JSON.stringify({method:'sidecar/hello',params:{provider:'antigravity'}})+'\n')
+    peer.write(JSON.stringify({method:'sidecar/hello',params:{provider:'antigravity',projectId:nativeProjectId,cwd}})+'\n')
     await until('synthetic Antigravity sidecar did not connect',s=>s.antigravityConnected)
   }
   async function disconnectGravity() {
@@ -127,7 +132,7 @@ async function fixture(t,accounts) {
     await until('synthetic Antigravity sidecar did not disconnect',s=>!s.antigravityConnected)
   }
   const replyGravity=(sessionId,messageId,text)=>callBridgeRpc(app.antigravitySocketPath,'antigravity/reply',
-    {sessionId,messageId,reply:text})
+    {sessionId,messageId,projectId:nativeProjectId,reply:text})
   const holdInvite=id=>{
     const seen=Promise.withResolvers(), pending=Promise.withResolvers()
     const hold={seen:seen.promise,arrived:seen.resolve,wait:pending.promise,release:pending.resolve}
@@ -143,6 +148,12 @@ async function fixture(t,accounts) {
     if (url.origin!==origin) {
       unexpected.push(url.origin)
       return route.abort()
+    }
+    if (url.pathname==='/api/session-directory') {
+      const query=Object.fromEntries(url.searchParams)
+      directoryRequests.push(query)
+      const override=directoryOverrides.get(query.provider)
+      if (override) return await route.fulfill(await override(query))
     }
     if (route.request().method()==='POST') {
       const action=route.request().postDataJSON()
@@ -171,11 +182,11 @@ async function fixture(t,accounts) {
     await row(name).waitFor()
     return (await state()).projects.find(item=>item.name===name).id
   }
-  async function list(provider) {
+  async function list() {
     await panel.getByText('邀请已有会话',{exact:true}).click()
-    await panel.locator('[data-service="'+provider+'"]').click()
   }
-  const inviteButton=id=>panel.locator('.repo-list button[title="'+id+'"]')
+  const sessionRow=id=>panel.locator('.repo-list [data-session="'+id+'"]')
+  const inviteButton=id=>sessionRow(id).getByRole('button',{name:'邀请',exact:true})
   const releaseButton=id=>panel.locator('.line:has(span[title="'+id+'"]) [data-release]')
   const composer=page.locator('#workers .child-write textarea')
   const connection=page.locator('#workers .member-state[role=status]')
@@ -190,9 +201,9 @@ async function fixture(t,accounts) {
   }
   const confirm=accept=>page.once('dialog',dialog=>accept?dialog.accept():dialog.dismiss())
   await page.goto(origin)
-  return {page,modal,panel,row,settings,list,inviteButton,releaseButton,waitComposer,openMember,openProject,connection,
+  return {page,modal,panel,row,settings,list,sessionRow,inviteButton,releaseButton,waitComposer,openMember,openProject,connection,
     send,confirm,state,project,post,until,create,connectGravity,disconnectGravity,replyGravity,holdInvite,
-    codexA,codexTwin,codexB,codexAvailable,codexSends,gravityA,gravityTwin,gravityAvailable,gravitySends,requests,pathA,pathB}
+    codexA,codexTwin,codexB,codexAvailable,codexSends,gravityA,gravityTwin,gravityAvailable,gravitySends,requests,pathA,pathB,nativeProjectId,directoryRequests,directoryOverrides}
 }
 
 test('project settings invite exact same-name Desktop members, reconnect and release queues safely',{timeout:60_000},async t=>{
@@ -201,10 +212,10 @@ test('project settings invite exact same-name Desktop members, reconnect and rel
   const projectB=await f.create('另一个项目',f.pathB)
   await f.openProject('常驻成员项目')
   await f.settings('常驻成员项目')
-  await f.list('codex-desktop')
+  await f.list()
   await f.inviteButton(f.codexTwin.id).waitFor()
   await f.inviteButton(f.codexA.id).waitFor()
-  assert.equal(await f.inviteButton(f.codexB.id).count(),0)
+  assert.equal(await f.sessionRow(f.codexB.id).isVisible(),false)
   const unedited=f.requests.length
   const name=f.modal.getByLabel('项目名称')
   await name.fill('尚未保存的名称')
@@ -230,7 +241,7 @@ test('project settings invite exact same-name Desktop members, reconnect and rel
 
   await f.connectGravity()
   await f.settings('常驻成员项目')
-  await f.list('antigravity')
+  await f.list()
   await f.inviteButton(f.gravityTwin.id).waitFor()
   await f.inviteButton(f.gravityA.id).click()
   await f.waitComposer(f.gravityA.id)
@@ -261,14 +272,16 @@ test('project settings invite exact same-name Desktop members, reconnect and rel
   await f.page.locator('#workers .timeline').getByText('Antigravity 的原会话回信。',{exact:true}).waitFor()
 
   await f.settings('另一个项目')
-  await f.list('antigravity')
-  await f.inviteButton(f.gravityA.id).click()
-  await f.panel.getByRole('alert').getByText(/已担任 Coordinator 或已加入项目/u).waitFor()
-  assert.equal(f.requests.at(-1).projectId,projectB)
+  await f.list()
+  await f.modal.getByRole('searchbox').fill(f.gravityA.id.slice(-12))
+  const previousRequests=f.requests.length
+  await f.sessionRow(f.gravityA.id).getByRole('button',{name:'打开所属项目'}).click()
+  await f.modal.waitFor({state:'hidden'})
+  assert.match(await f.row('常驻成员项目').getAttribute('class'),/selected/u)
+  assert.equal(f.requests.length,previousRequests)
   assert.deepEqual((await f.project(projectB)).threads,[])
-  await f.page.keyboard.press('Escape')
   await f.settings('另一个项目')
-  await f.list('codex-desktop')
+  await f.list()
   const hold=f.holdInvite(f.codexB.id)
   await f.inviteButton(f.codexB.id).click()
   await hold.seen
@@ -291,7 +304,7 @@ test('project settings invite exact same-name Desktop members, reconnect and rel
   assert.equal(f.requests.length,before)
   // A concurrent tab changes the binding while this project settings form is open.
   await f.post({type:'bindThread',projectId:projectA,threadId:gravityThread.id,
-    provider:'antigravity',sessionId:f.gravityTwin.id})
+    provider:'antigravity',sessionId:f.gravityTwin.id,nativeProjectId:f.nativeProjectId})
   f.confirm(true)
   await f.releaseButton(f.gravityA.id).click()
   await f.panel.getByRole('alert').getByText(/成员已变化/u).waitFor()
@@ -319,7 +332,7 @@ test('the right-side connection selector cannot unbind a member replaced in anot
   const f=await fixture(t)
   const projectId=await f.create('并发换绑项目',f.pathA)
   await f.settings('并发换绑项目')
-  await f.list('codex-desktop')
+  await f.list()
   await f.inviteButton(f.codexA.id).click()
   await f.waitComposer(f.codexA.id)
   const threadId=(await f.project(projectId)).threads.find(row=>row.sessionId===f.codexA.id).id
@@ -366,7 +379,7 @@ test('the Coordinator dispatches an approved Antigravity assignment across a sid
   const name='常驻派发',project=await f.create(name,f.pathA)
   await f.connectGravity()
   await f.settings(name)
-  await f.list('antigravity')
+  await f.list()
   await f.inviteButton(original.id).click()
   await f.waitComposer(original.id)
   target=(await f.project(project)).threads.find(row=>row.sessionId===original.id).id
@@ -449,12 +462,15 @@ test('right header invites existing desktop sessions by name and UUID without cr
   await f.inviteButton(f.codexA.id).waitFor()
   await f.inviteButton(f.codexTwin.id).waitFor()
   assert.equal(await f.inviteButton(f.codexB.id).count(),0)
+  await f.sessionRow(f.codexB.id).waitFor()
   await query.fill(f.codexA.id.toUpperCase())
+  assert.equal(await f.inviteButton(f.codexA.id).isEnabled(),false)
+  await f.modal.getByRole('button',{name:'核验编号'}).click()
   assert.equal(await f.inviteButton(f.codexTwin.id).count(),0)
   await f.inviteButton(f.codexA.id).click()
+  assert(f.directoryRequests.some(request=>request.provider==='codex-desktop' && request.sessionId===f.codexA.id))
   await f.waitComposer(f.codexA.id)
   await invite.click()
-  await f.panel.locator('[data-service="antigravity"]').click()
   await query.fill(f.gravityA.id.slice(-12))
   await f.inviteButton(f.gravityA.id).waitFor()
   assert.equal(await f.inviteButton(f.gravityTwin.id).count(),0)
@@ -462,4 +478,173 @@ test('right header invites existing desktop sessions by name and UUID without cr
   await f.waitComposer(f.gravityA.id)
   assert.deepEqual((await f.project(id)).threads.map(t=>t.sessionId),[f.codexA.id,f.gravityA.id])
   assert.deepEqual([...f.gravitySends,...f.codexSends],[])
+})
+
+test('directory refresh, folder confirmation and role statuses stay scoped on a narrow screen',async t=>{
+  const f=await fixture(t)
+  const id=await f.create('目录确认项目',f.pathA)
+  const archivedId=randomUUID(), retainedId=randomUUID(), coordinatorId=randomUUID()
+  let claudeOffline=true
+  f.directoryOverrides.set('claude',()=>claudeOffline?{status:502,json:{error:'合成客户端读取失败'}}
+    :{json:{connected:false,sessions:[
+      {id:archivedId,name:'历史会话',provider:'claude',status:'offline',cwd:f.pathA,current:true,role:'archived',online:false},
+    ]}})
+  f.directoryOverrides.set('codex-desktop',()=>({json:{connected:true,sessions:[
+    {id:retainedId,name:'保留原会话',provider:'codex-desktop',status:'offline',cwd:f.pathA,current:true,role:'retained',online:false},
+    {id:coordinatorId,name:'当前主会话',provider:'codex-desktop',status:'idle',cwd:f.pathA,current:true,role:'coordinator',online:true},
+    {id:f.codexB.id,name:'另一路径会话',provider:'codex-desktop',status:'idle',cwd:f.pathB,current:false,role:'available',online:true},
+  ]}}))
+  await f.connectGravity(null)
+  await f.page.setViewportSize({width:360,height:740})
+  await f.page.getByRole('button',{name:'子会话面板',exact:true}).click()
+  await f.page.locator('#workers header').getByRole('button',{name:'邀请',exact:true}).click()
+  await f.panel.getByText('合成客户端读取失败',{exact:true}).waitFor()
+  await f.sessionRow(coordinatorId).getByText('正在主持',{exact:true}).waitFor()
+  await f.sessionRow(retainedId).getByText(/原 Codex 保留 · 等待原会话/u).waitFor()
+  assert.equal(await f.sessionRow(f.codexB.id).isVisible(),false)
+  claudeOffline=false
+  await f.panel.getByRole('button',{name:'刷新 Claude Desktop',exact:true}).click()
+  await f.sessionRow(archivedId).getByText(/已归档 · 等待原会话/u).waitFor()
+  await f.panel.getByText('客户端未连接',{exact:true}).waitFor()
+
+  const search=f.modal.getByRole('searchbox')
+  await search.fill(f.pathB)
+  await f.sessionRow(f.codexB.id).waitFor()
+  assert.equal(await f.inviteButton(f.codexB.id).count(),0)
+  await search.fill(f.gravityA.id.slice(-12))
+  const mapping=f.sessionRow(f.gravityA.id).getByRole('button',{name:'确认目录',exact:true})
+  await mapping.waitFor()
+  const before=f.requests.length
+  f.confirm(false)
+  await mapping.click()
+  assert.equal(f.requests.length,before)
+  const checked=f.page.waitForEvent('dialog')
+  f.confirm(true)
+  await mapping.click()
+  const prompt=(await checked).message()
+  assert(prompt.includes(f.nativeProjectId) && prompt.includes(f.pathA))
+  await f.inviteButton(f.gravityA.id).waitFor()
+  assert.deepEqual({...f.requests.at(-1),requestId:undefined},{
+    type:'mapSessionDirectory',projectId:id,sessionId:f.gravityA.id,nativeProjectId:f.nativeProjectId,expectedPath:f.pathA,requestId:undefined,
+  })
+  const bounds=await f.modal.boundingBox()
+  assert(bounds.x>=0 && bounds.x+bounds.width<=360)
+  assert.equal(await f.modal.evaluate(dialog=>dialog.scrollWidth>dialog.clientWidth),false)
+  await f.inviteButton(f.gravityA.id).click()
+  await f.waitComposer(f.gravityA.id)
+  assert.equal(f.requests.at(-1).nativeProjectId,f.nativeProjectId)
+  assert.deepEqual(f.gravitySends,[])
+})
+
+test('English invitations fall back to scoped lists when the directory route is missing',async t=>{
+  const f=await fixture(t)
+  const id=await f.create('Legacy project',f.pathA)
+  await f.page.route('**/api/antigravity/sessions?*',route=>route.fulfill({
+    json:{connected:true,sessions:[f.gravityA]},
+  }))
+  for (const provider of ['codex-desktop','antigravity','claude']) {
+    f.directoryOverrides.set(provider,()=>({status:404,json:{error:'找不到此页面。'}}))
+  }
+  await f.page.evaluate(()=>localStorage.setItem('threads-interface-language','en'))
+  await f.page.reload()
+  await f.page.locator('#workers header').getByRole('button',{name:'Invite',exact:true}).click()
+  const query=f.modal.getByRole('searchbox',{name:'Search by name, ID, or folder'})
+  await f.panel.getByText('Legacy session list',{exact:true}).first().waitFor()
+  await query.fill(f.gravityA.id.slice(-8))
+  await f.sessionRow(f.gravityA.id).getByText('Folder needs confirmation',{exact:true}).waitFor()
+  assert.equal(await f.sessionRow(f.gravityA.id).getByRole('button').count(),0)
+  await query.fill(f.codexA.id)
+  await f.modal.getByRole('button',{name:'Verify ID',exact:true}).click()
+  await f.sessionRow(f.codexA.id).getByRole('button',{name:'Invite',exact:true}).waitFor()
+  assert.equal(await f.sessionRow(f.codexA.id).getByRole('button',{name:'Set as Coordinator',exact:true}).count(),0)
+  await f.sessionRow(f.codexA.id).getByRole('button',{name:'Invite',exact:true}).click()
+  await f.waitComposer(f.codexA.id)
+  assert.deepEqual((await f.project(id)).threads.map(row=>row.sessionId),[f.codexA.id])
+})
+
+test('an in-flight directory response cannot replace results after switching projects',async t=>{
+  const f=await fixture(t)
+  const a=await f.create('查询起点',f.pathA)
+  const b=await f.create('查询终点',f.pathB)
+  const started=Promise.withResolvers(), response=Promise.withResolvers()
+  t.after(response.resolve)
+  f.directoryOverrides.set('codex-desktop',async (query)=>{
+    const first=query.projectId===a
+    if(first) {
+      started.resolve()
+      await response.promise
+    }
+    const row=first?f.codexA:f.codexB
+    return {json:{connected:true,sessions:[{...row,status:'idle',provider:'codex-desktop',role:'available',current:true,online:true}]}}
+  })
+  const invite=f.page.locator('#workers header').getByRole('button',{name:'邀请',exact:true})
+  await f.openProject('查询起点')
+  await invite.click()
+  await started.promise
+  await f.page.keyboard.press('Escape')
+  await f.openProject('查询终点')
+  await invite.click()
+  await f.inviteButton(f.codexB.id).waitFor()
+  const firstReply=f.page.waitForResponse(res=>new URL(res.url()).searchParams.get('projectId')===a &&
+    new URL(res.url()).searchParams.get('provider')==='codex-desktop')
+  response.resolve()
+  await firstReply
+  assert.equal(await f.sessionRow(f.codexA.id).count(),0)
+  await f.inviteButton(f.codexB.id).click()
+  await f.waitComposer(f.codexB.id)
+  assert.equal(f.requests.at(-1).projectId,b)
+  assert.deepEqual((await f.project(a)).threads,[])
+})
+
+test('the directory confirms exact Codex hosting and can restore the retained session',async t=>{
+  const profileId=randomUUID(), provider='codex-subscription', model='synthetic-coordinator'
+  const f=await fixture(t,()=>({
+    state:()=>({accounts:[{provider,profileId,status:'ready',canInfer:true,models:[{id:model,label:model}]}]}),
+    provider:()=>({id:provider,streamTurn(){throw Error('The invitation and role switch must not send a model request')}}),
+    close(){},
+  }))
+  const id=await f.create('选择现有主会话',f.pathA)
+  const invite=f.page.locator('#workers header').getByRole('button',{name:'邀请',exact:true})
+  const host=f.sessionRow(f.codexA.id).getByRole('button',{name:'设为主会话',exact:true})
+  await invite.click()
+  const before=f.requests.length
+  await host.click()
+  await f.modal.getByRole('heading',{name:'设为主会话',exact:true}).waitFor()
+  await f.modal.getByText(f.codexA.id,{exact:true}).waitFor()
+  assert.equal(f.requests.length,before)
+  await f.modal.getByRole('button',{name:'取消',exact:true}).click()
+  assert.equal((await f.project(id)).coordinator,null)
+
+  await invite.click()
+  await host.click()
+  await f.modal.getByRole('button',{name:'设为主会话',exact:true}).click()
+  await f.modal.waitFor({state:'hidden'})
+  assert.deepEqual({...f.requests.at(-1),requestId:undefined},{
+    type:'bindCoordinator',projectId:id,sessionId:f.codexA.id,expectedSessionId:null,requestId:undefined,
+  })
+  const project=await f.project(id)
+  assert.equal(project.coordinator.id,f.codexA.id)
+  assert.deepEqual(project.threads,[])
+  assert.deepEqual(f.codexSends,[])
+  await invite.click()
+  await f.sessionRow(f.codexA.id).getByText('正在主持',{exact:true}).waitFor()
+  assert.equal(await f.sessionRow(f.codexTwin.id).getByRole('button',{name:'设为主会话',exact:true}).count(),0)
+  await f.page.keyboard.press('Escape')
+  await f.page.evaluate(async()=>{await (await fetch('/api/lead/accounts')).json()})
+  await f.post({type:'configure',projectId:id,version:0,expectedOwner:f.codexA.id,adopt:true,consent:true,config:{
+    provider,profileId,model,effort:'default',policy:'confirm',maxParallel:2,agents:[],
+    shareReports:false,shareMembers:false,shareDetails:false,
+  }},200,'/api/lead')
+  await f.page.reload()
+  await invite.click()
+  await f.sessionRow(f.codexA.id).getByText('原 Codex 保留',{exact:true}).waitFor()
+  const restore=f.sessionRow(f.codexA.id).getByRole('button',{name:'恢复主持',exact:true})
+  const beforeRestore=f.requests.length
+  await restore.click()
+  await f.modal.getByRole('heading',{name:'临时恢复原 Codex',exact:true}).waitFor()
+  assert.equal(f.requests.length,beforeRestore)
+  await f.modal.getByRole('button',{name:'临时恢复原 Codex',exact:true}).click()
+  await f.modal.waitFor({state:'hidden'})
+  assert.equal((await f.project(id)).lead.handoff.role,'coordinator')
+  assert.deepEqual(f.codexSends,[])
 })

@@ -149,15 +149,20 @@ for(const disconnect of [false,true]) test('shutdown preserves one delivery rece
   const check=JSON.parse((await lines.next()).value)
   assert.equal(check.method,'antigravity/session')
   write({id:check.id,result:{session}})
+  const verified=JSON.parse((await lines.next()).value)
+  assert.equal(verified.method,'antigravity/session')
+  assert.equal(verified.params.sessionId,session.id)
+  write({id:verified.id,result:{session}})
   const sent=JSON.parse((await lines.next()).value)
   assert.equal(sent.method,'antigravity/send')
+  assert.equal(sent.params.sessionId,session.id)
   if(disconnect) {
     abort.abort()
     await assert.rejects(result,{name:'AbortError'})
   }
   close()
   if(disconnect) await stopped
-  write({id:sent.id,result:{}})
+  write({id:sent.id,result:{ok:true}})
   if(!disconnect) assert.deepEqual(await result,{id:sent.params.messageId})
   assert.equal((await lines.next()).done,true)
   await Promise.all([stopped,gone])

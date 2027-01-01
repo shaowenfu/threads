@@ -6,7 +6,7 @@ import {WorkbenchError} from './workbench-store.ts'
 type Role='member'|'coordinator'
 type Kind='legacy'|'local'|'desktop'|'managed'
 type Route={owner:string;name:string;path:string;managed:number;nativeId:string|null;
-  role:Role|null;kind:Kind|null;threadId:string|null;resumeAfter:string|null;version:number|null}
+  role:Role|null;kind:Kind|null;threadId:string|null;resumeAfter:string|null;version:number|null;local:number|null}
 export type Handoff={role:Role;name:string;managed:boolean;threadId:string|null}
 export type IdleProof={project:string;path:string;owner:string;version:number;lastTurn:string|null}
 
@@ -17,7 +17,7 @@ function conflict(message:string):never {throw new WorkbenchError(409,message)}
 export function leadControl(db:DatabaseSync,createThread:(project:string,title:string)=>string,
     busy:(project:string,allowReported:boolean)=>boolean) {
   const original=db.prepare(`SELECT c.session_id AS owner,c.name,p.path,l.project_id IS NOT NULL AS managed,
-    l.native_id AS nativeId,k.role,k.kind,k.thread_id AS threadId,k.resume_after AS resumeAfter,s.version
+    l.native_id AS nativeId,k.role,k.kind,k.thread_id AS threadId,k.resume_after AS resumeAfter,s.version,s.local
     FROM coordinators c JOIN projects p ON p.id=c.project_id
     LEFT JOIN managed_leads l ON l.project_id=c.project_id AND l.session_id=c.session_id
     LEFT JOIN lead_settings s ON s.project_id=c.project_id AND s.owner=c.session_id
@@ -43,17 +43,22 @@ export function leadControl(db:DatabaseSync,createThread:(project:string,title:s
     return {items,stamp:createHash('sha256').update(JSON.stringify([project,r.owner,r.version,items])).digest('hex')}
   }
   const hasHistory=db.prepare('SELECT 1 FROM desktop_items WHERE project_id=?')
-  const optional=(r:Route)=>r.kind==='desktop' || r.kind==='managed' && !!r.nativeId
+  const hasManaged=db.prepare('SELECT 1 FROM managed_leads WHERE project_id=?')
+  function legacyDesktopMember(project:string,r:Route) {
+    return r.kind==='legacy' && r.role==='member' && r.local===0 && r.version!==null &&
+      !!r.owner && !!r.path && !r.threadId && !hasManaged.get(project)
+  }
+  const optional=(project:string,r:Route)=>r.kind==='desktop' || r.kind==='managed' && !!r.nativeId || legacyDesktopMember(project,r)
   function describe(project:string):Handoff|undefined {
     const row=route(project)
-    if(row?.role && optional(row)) return {role:row.role,name:row.name,managed:!!row.managed,threadId:row.threadId}
+    if(row?.role && optional(project,row)) return {role:row.role,name:row.name,managed:!!row.managed,threadId:row.threadId}
   }
   function target(project:string,p:Input) {
     const r=route(project)
     if(!r || r.managed || r.kind==='local' || p.version!==(r.version??0)) return
     if(p.type==='configure' && p.consent===true && p.adopt===true && p.expectedOwner===r.owner &&
       (!r.kind || r.kind==='legacy')) return r
-    if(p.type==='handoff' && p.confirm===true && r.kind==='desktop' &&
+    if(p.type==='handoff' && p.confirm===true && (r.kind==='desktop' || legacyDesktopMember(project,r)) &&
       (p.role==='member' || p.role==='coordinator') && p.role!==r.role) return r
   }
   function check(project:string,r:Route,p:Input,proof?:IdleProof) {
@@ -107,27 +112,36 @@ export function leadControl(db:DatabaseSync,createThread:(project:string,title:s
   function transfer(lead:Lead,p:Input,proof:IdleProof|undefined,detach:(lead:Lead,threadId:string)=>void) {
     const {projectId:project,owner,version}=lead
     const r=route(project)
-    if(!r || !optional(r) || !r.role || r.owner!==owner || p.version!==version || version!==r.version ||
+    if(!r || !optional(project,r) || !r.role || r.owner!==owner || p.version!==version || version!==r.version ||
       p.confirm!==true || p.role===r.role || p.role!=='coordinator' && p.role!=='member') {
       return conflict('请重新核对原会话、当前角色和交接确认。')
     }
     check(project,r,p,proof)
     let after:string|null=null
-    if(r.kind==='desktop') {
-      if(!r.threadId) return conflict('请核对原成员绑定。')
+    const legacy=legacyDesktopMember(project,r)
+    const kind=legacy?'desktop':r.kind
+    let threadId=r.threadId
+    if(kind==='desktop') {
+      // Pre-upgrade projects retained the original owner without a right-pane
+      // thread. Reserve one now so a later handoff can reuse the same identity.
+      if(legacy) threadId=createThread(project,r.name)
+      if(!threadId) return conflict('请核对原成员绑定。')
       if(p.role==='coordinator') {
-        // Neither a queued grant nor its approval survives a role change.
-        detach(lead,r.threadId)
-        if(!db.prepare("DELETE FROM child_bindings WHERE thread_id=? AND session_id=? AND provider='codex-desktop'")
-          .run(r.threadId,owner).changes) return conflict('原成员已改变。')
+        if(!legacy) {
+          // Neither a queued grant nor its approval survives a role change.
+          detach(lead,threadId)
+          if(!db.prepare("DELETE FROM child_bindings WHERE thread_id=? AND session_id=? AND provider='codex-desktop'")
+            .run(threadId,owner).changes) return conflict('原成员已改变。')
+        }
         after=proof!.lastTurn
         db.prepare('DELETE FROM desktop_sync WHERE project_id=?').run(project)
         if(after) db.prepare('INSERT INTO desktop_sync VALUES (?,?)').run(project,after)
       } else {
-        insert.run(r.threadId,owner,r.name)
+        insert.run(threadId,owner,r.name)
       }
     }
-    db.prepare('UPDATE lead_control SET role=?,resume_after=? WHERE project_id=?').run(p.role,after,project)
+    db.prepare('UPDATE lead_control SET role=?,kind=?,thread_id=?,resume_after=? WHERE project_id=?')
+      .run(p.role,kind,threadId,after,project)
     // Detaching an existing grant may already have incremented this version.
     db.prepare('UPDATE lead_settings SET version=? WHERE project_id=?').run(version+1,project)
     db.prepare('UPDATE lead_versions SET version=? WHERE project_id=?').run(version+1,project)
