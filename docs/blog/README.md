@@ -4,9 +4,9 @@ You click **Create issue**. The spinner stops, the request times out, and thereâ
 
 We used that question to try out a specific way of working in Threads. Give one member the API contract and ask another to find a test that could prove it wrong.
 
-[![The Threads workbench with the review checklist in the center and a follow-up about conflicting titles on the right](../media/threads-demo-cover.png)](../media/threads-demo.mp4)
+[![The Threads workbench with the review checklist in the center and a follow-up about conflicting titles on the right](../media/threads-demo-en-cover.png)](../media/threads-demo-en.mp4)
 
-*39 seconds, silent, Chinese UI. The workbench runs locally with real dispatch, queues and review controls. Member and model replies are simulated offline.*
+*Silent walkthrough in English. The workbench runs locally with real dispatch, queues and review controls. Member and model replies are simulated offline.*
 
 ## Add the constraint while the reviews are running
 

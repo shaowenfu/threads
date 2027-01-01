@@ -1,7 +1,7 @@
 // Offline reading should work directly from the extracted artifact.
 import assert from 'node:assert/strict'
 import {execFile} from 'node:child_process'
-import {mkdtemp, readdir, rm} from 'node:fs/promises'
+import {mkdtemp, readdir, readFile, rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {pathToFileURL} from 'node:url'
@@ -18,8 +18,14 @@ test('the two offline articles include local media and fit narrow screens',async
   await generate()
   await assert.rejects(generate(),/EEXIST/u)
   assert.deepEqual((await readdir(out)).sort(),[
-    'icon.svg','index.html','style.css','threads-demo-cover.png','threads-demo.mp4','zh-CN.html',
+    'icon.svg','index.html','style.css','threads-demo-cover.png','threads-demo-en-cover.png','threads-demo-en.mp4','threads-demo.mp4','zh-CN.html',
   ])
+  const mediaDirectory=join(import.meta.dirname,'..','docs','media')
+  for(const suffix of ['.mp4','.gif','-cover.png']) {
+    const en=await readFile(join(mediaDirectory,'threads-demo-en'+suffix))
+    const zh=await readFile(join(mediaDirectory,'threads-demo'+suffix))
+    assert.ok(en.length && zh.length && !en.equals(zh),'Expected distinct recordings for '+suffix)
+  }
   const browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
   t.after(()=>browser.close())
   const page=await browser.newPage({offline:true})
@@ -28,6 +34,12 @@ test('the two offline articles include local media and fit narrow screens',async
   await page.goto(pathToFileURL(join(out,'index.html')).href)
   for(const lang of ['en','zh-CN']) {
     assert.equal(await page.locator('html').getAttribute('lang'),lang)
+    const media=lang==='en'?'threads-demo-en':'threads-demo'
+    const readme=await readFile(join(import.meta.dirname,'..',lang==='en'?'README.md':'README.zh-CN.md'),'utf8')
+    assert.ok(readme.includes('](docs/media/'+media+'.gif)](docs/media/'+media+'.mp4)'))
+    assert.ok(!readme.includes(lang==='en'?'docs/media/threads-demo.':'docs/media/threads-demo-en.'))
+    assert.equal(await page.locator('video').getAttribute('poster'),media+'-cover.png')
+    assert.equal(await page.locator('video source').getAttribute('src'),media+'.mp4')
     assert.equal(await page.locator('tbody tr').count(),3)
     assert.equal(await page.locator('script').count(),0)
     await page.waitForFunction(()=>{

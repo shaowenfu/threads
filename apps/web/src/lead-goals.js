@@ -42,6 +42,7 @@ export function renderGoals(container, project, action) {
     const configured = hasRequirements(guide)
     view.panel.querySelector('summary span').textContent = guide.version ? 'v'+guide.version : translate("未设置")
     view.button.textContent = configured ? translate("编辑要求") : translate("设置要求")
+    if (language==='en') view.button.setAttribute('aria-label', configured ? translate("编辑固定要求") : translate("设置固定要求"))
     const list = view.panel.querySelector('dl')
     list.replaceChildren()
     if (!configured) {

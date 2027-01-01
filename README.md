@@ -8,11 +8,11 @@ Keep talking to the Coordinator while members work in parallel. Open any member�
 
 Threads is an independent project recreating the Project Coordinator workflow of Claude Code Projects across local Codex, Claude Code and Antigravity environments.
 
-[![Threads workbench showing the Coordinator and a member conversation](docs/media/threads-demo.gif)](docs/media/threads-demo.mp4)
+[![Threads workbench showing the Coordinator and a member conversation](docs/media/threads-demo-en.gif)](docs/media/threads-demo-en.mp4)
 
 **[One timeout, two reviews. Is it safe to click Retry?](docs/blog/README.md)** See how two members split an API review and how one follow-up changes the acceptance test.
 
-This 39-second [screen recording](docs/media/threads-demo.mp4) uses the real workbench with simulated members and model responses. See [how to reproduce it](docs/media/README.md).
+This [40-second English walkthrough](docs/media/threads-demo-en.mp4) uses the real workbench with simulated members and model responses. See [how to reproduce it](docs/media/README.md).
 
 ## Run locally
 
@@ -65,6 +65,6 @@ This setup connects to local sessions with compatible clients. [Codex Cloud inte
 
 New here? Pick one interaction from the demo. Tell us what you expected and what happened in [issue #20](https://github.com/shaowenfu/threads/issues/20). Synthetic examples, clearer setup steps and improvements for the agent you use are all welcome.
 
- Run `npm run check` for type checks and local tests. The browser smoke suite exercises the actual workbench with simulated providers and sessions. [Contributing](CONTRIBUTING.md) · [中文贡献指南](docs/contributing.zh-CN.md) · [Architecture](docs/architecture.md) · [Offline browser tests](docs/ui-smoke.zh-CN.md) · [Desktop CI](.github/workflows/desktop.yml)
+Run `npm run check` for type checks and local tests. The browser smoke suite exercises the actual workbench with simulated providers and sessions. [Contributing](CONTRIBUTING.md) · [中文贡献指南](docs/contributing.zh-CN.md) · [Architecture](docs/architecture.md) · [Offline browser tests](docs/ui-smoke.zh-CN.md) · [Desktop CI](.github/workflows/desktop.yml)
 
 Threads is distributed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

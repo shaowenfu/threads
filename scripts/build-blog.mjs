@@ -7,8 +7,10 @@ import {marked} from 'marked'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const repo = 'https://github.com/shaowenfu/threads'
 const md = join(root, 'docs/blog')
-const poster = 'threads-demo-cover.png'
-const movie = 'threads-demo.mp4'
+function media(lang) {
+  const basename = lang==='en' ? 'threads-demo-en' : 'threads-demo'
+  return {poster:basename+'-cover.png', movie:basename+'.mp4'}
+}
 const pages = [
   {lang:'en', file:'README.md', page:'index.html', section:'Field notes',
     back:'Try Threads', play:'Watch the walkthrough', contribute:'Contribute',
@@ -20,6 +22,7 @@ const pages = [
 
 async function render(current, other) {
   const {lang, file, section, back, play, description, contribute} = current
+  const {poster,movie}=media(lang)
   const article = await readFile(join(md, file), 'utf8')
   const title = article.split('\n')[0].match(/^# ([^<>"]+)$/u)?.[1]
   const cover = '[!['
@@ -90,7 +93,9 @@ const output=resolve(process.argv[2])
 const content=await Promise.all(pages.map((p,i)=>render(p,pages[1-i])))
 await mkdir(output, {recursive:false})
 for (const [i,{page}] of pages.entries()) await writeFile(join(output,page),content[i],{flag:'wx'})
-for (const file of [movie,poster]) await copyFile(join(root,'docs/media',file),join(output,file))
+for (const {lang} of pages) {
+  for (const file of Object.values(media(lang))) await copyFile(join(root,'docs/media',file),join(output,file))
+}
 await copyFile(join(root,'apps/web/src/icon.svg'),join(output,'icon.svg'))
 await copyFile(join(md,'style.css'),join(output,'style.css'))
 console.log('Built English and Chinese articles with local video in',output)

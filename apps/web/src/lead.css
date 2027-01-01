@@ -2,7 +2,8 @@
 .lead-bar, .lead-info, .lead-start, .lead-task-meta, .lead-task-head, .lead-task-actions {
   display:flex; align-items:center; flex-wrap:wrap; gap:6px;
 }
-.lead-bar { margin-inline-start:auto; font-size:12px; gap:5px; flex-wrap:nowrap; min-width:0 }
+.lead-bar { margin-inline-start:auto; font-size:12px; gap:5px; min-width:0; max-width:100%; justify-content:flex-end }
+.lead-bar .lead-command { flex:none; max-width:100%; white-space:normal; overflow-wrap:anywhere }
 .lead-indicator { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--brief-alert) }
 .lead-command {
   padding:4px 9px; font-size:12px; font-weight:520; border-radius:7px; border:1px solid var(--edge);
@@ -50,13 +51,15 @@
 .lead-dispatch-preview details { margin-block:8px }
 .lead-dispatch-preview summary { cursor:pointer; font-size:12px; color:var(--low) }
 .lead-dispatch-note { margin-block-start:5px; font-size:12px; color:var(--muted) }
-.project-mode-inner { container-type:inline-size }
+/* Keep whole buttons together when a translated label or a handoff adds width. */
+.project-mode-inner { container-type:inline-size; flex-wrap:wrap; row-gap:5px }
+.project-mode-inner #project-mode-hint { flex:1 1 156px; overflow-wrap:anywhere }
+.project-mode-inner .lead-handoff { overflow-wrap:anywhere }
 @container (max-width: 505px) {
   .project-mode-inner:has(.lead-bar) #project-mode-hint {display:none}
   .lead-bar .lead-command {padding-inline:6px}
 }
 @container (max-width: 360px) {
-  .project-mode-inner .lead-bar {flex-wrap:wrap; justify-content:flex-end}
   .lead-bar .lead-command {font-size:11px}
   .project-mode-inner .lead-indicator {max-width:85px}
 }

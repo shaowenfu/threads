@@ -109,6 +109,39 @@ try {
   await page.locator('#breadcrumb').getByText(projectName,{exact:true}).waitFor()
   await page.locator('.thread-row[data-id=worker]').getByText(memberName,{exact:true}).waitFor()
 
+  // Panes can be resized independently of the window. Verify text bounds,
+  // since a shrinking button can spill into its neighbour without scrolling.
+  const overflows=await page.locator('.project-mode-bar').evaluate(async original=>{
+    const {leadBar}=await import('/lead.js')
+    const bar=original.cloneNode(true)
+    bar.style.cssText='visibility:hidden;position:fixed;inset:0 auto auto 0;padding:0'
+    document.body.append(bar)
+    const problems=[]
+    try {
+      for (const hold of ['', 'Paused']) {
+        leadBar(bar.querySelector('.lead-bar'),{
+          lead:{active:true,connected:true,hold},coordination:{turns:[]},
+          dispatchRecords:[{detail:{current:true,proposals:[],orders:[1,2].map(id=>({id,current:true,status:'review'}))}}],
+        },false)
+        for(const width of [288,330,400,505,550,650,750,860]) {
+          bar.style.width=width+'px'
+          const bounds=bar.getBoundingClientRect()
+          const buttons=bar.querySelectorAll('.lead-bar button')
+          if(![...buttons].some(b=>b.textContent==='2 pending')) throw Error('Missing dispatch indicator')
+          for (const button of buttons) {
+            const range=document.createRange()
+            range.selectNodeContents(button)
+            const text=range.getBoundingClientRect(), box=button.getBoundingClientRect()
+            if(box.left<bounds.left-1 || box.right>bounds.right+1 || text.left<box.left-1 || text.right>box.right+1)
+              problems.push([width,button.textContent])
+          }
+        }
+      }
+    } finally {bar.remove()}
+    return problems
+  })
+  assert.deepEqual(overflows,[])
+
   await page.locator('[data-entry="user-note"]').getByRole('button',{name:'Copy original'}).click()
   await page.getByText('Copied',{exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>window.clipboardFixture),body)
