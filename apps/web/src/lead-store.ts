@@ -196,21 +196,39 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     return {id:conversation,version}
   }
 
-  // Lightweight reports are grouped only across adjacent receipts. A user
-  // input first flushes older receipts and always creates a sequence boundary.
+  // At most four report batches can be ahead of an incoming user turn.
+  // The rest remain durably unclaimed. Once admitted, all turns keep FIFO.
+  const maxTurns=48,maxReportTurns=4,batchSize=6
+  const reportCount=db.prepare(`SELECT count(*) AS n FROM lead_turns
+    WHERE project_id=? AND conversation=? AND status IN ${alive} AND origin='reports'`)
+  const reportBatches=(lead:Lead)=>Number(reportCount.get(lead.projectId,lead.conversation)?.n)
+  const tail=db.prepare(`SELECT id,origin,status,EXISTS(SELECT 1 FROM lead_report_retries WHERE turn_id=id) AS replay
+    FROM lead_turns WHERE conversation=? ORDER BY seq DESC LIMIT 1`)
+  const count=db.prepare(`SELECT count(*) AS n,count(b.seq) AS closed FROM lead_inbox i
+    LEFT JOIN lead_report_boundaries b ON b.seq=i.seq WHERE i.turn_id=?`)
+  const attach=db.prepare('UPDATE lead_inbox SET turn_id=? WHERE seq=? AND turn_id IS NULL')
+  const awaiting=db.prepare(`SELECT i.seq,i.created,b.seq AS boundary FROM lead_inbox i
+    LEFT JOIN lead_report_boundaries b ON b.seq=i.seq WHERE i.project_id=? AND i.conversation=?
+      AND i.turn_id IS NULL AND i.kind<>'local' ORDER BY i.seq LIMIT ?`)
+  const boundary=db.prepare(`INSERT OR IGNORE INTO lead_report_boundaries SELECT seq FROM lead_inbox
+    WHERE project_id=? AND conversation=? AND turn_id IS NULL AND kind<>'local' ORDER BY seq DESC LIMIT 1`)
   function collect(lead:Lead) {
-    const tail=db.prepare(`SELECT id,origin,status,EXISTS(SELECT 1 FROM lead_report_retries WHERE turn_id=id) AS replay
-      FROM lead_turns WHERE conversation=? ORDER BY seq DESC LIMIT 1`)
-    const count=db.prepare('SELECT count(*) AS n FROM lead_inbox WHERE turn_id=?')
-    const attach=db.prepare('UPDATE lead_inbox SET turn_id=? WHERE seq=? AND turn_id IS NULL')
-    const queued=db.prepare("SELECT seq,created FROM lead_inbox WHERE conversation=? AND turn_id IS NULL AND kind<>'local' ORDER BY seq LIMIT 120")
+    const last=tail.get(lead.conversation)
+    const open=last?.origin==='reports' && !last.replay && last.status==='queued'?count.get(last.id):undefined
+    let size=Number(open?.n??0)
+    let id=open && !open.closed && size<batchSize?String(last!.id):undefined
+    let free=Math.min(maxTurns-backlog(lead.projectId),maxReportTurns-reportBatches(lead))
+    if(!id && free<=0) return false
     let changed=false
-    for(const e of queued.all(lead.conversation)) {
-      const last=tail.get(lead.conversation)
-      let id=last?.origin==='reports' && !last.replay && last.status==='queued' && Number(count.get(last.id)?.n)<6?String(last.id):null
-      if(!id && backlog(lead.projectId)>=48) break
-      id??=record(lead,'reports',null,Number(e.created))
+    for(const e of awaiting.all(lead.projectId,lead.conversation,maxReportTurns*batchSize)) {
+      if(!id) {
+        if(free<=0) break
+        free--
+        size=0
+        id=record(lead,'reports',null,Number(e.created))
+      }
       attach.run(id,e.seq)
+      if(++size===batchSize || e.boundary) id=undefined
       changed=true
     }
     return changed
@@ -222,34 +240,59 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     db.prepare(`INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,created)
       VALUES (?,?,?,?,?,?)`).run(messageId,lead.projectId,lead.conversation,messageId,lead.shareReports?'notice':'local',Date.now())
   }
-  function reserve(lead:Lead) {
+  function reserve(lead:Lead,report=false) {
+    // Give earlier receipts their share of the next free slots before a
+    // new prompt, without letting a large burst reject all human input.
     collect(lead)
-    if(backlog(lead.projectId)>=48 || unclaimed.get(lead.projectId)) return conflict('主会话积压较多，请先处理队列或撤回未发送内容。')
+    if(backlog(lead.projectId)>=maxTurns || (report && reportBatches(lead)>=maxReportTurns)) {
+      return conflict('主会话积压较多，请先处理队列或撤回未发送内容。')
+    }
+    boundary.run(lead.projectId,lead.conversation)
   }
   function enqueue(lead:Lead,text:string) {
     reserve(lead)
     return {id:record(lead,'user',readText(text,'消息',32000))}
   }
+  const priorRetry=db.prepare('SELECT 1 FROM lead_report_retries WHERE previous_id=?')
+  const linkRetry=db.prepare('INSERT INTO lead_report_retries VALUES (?,?,?)')
+  function retryUser(lead:Lead,previous:LeadTurn,reviewOnly:boolean) {
+    if(priorRetry.get(previous.id)) return conflict('本轮已有后续记录，请先核对。')
+    const committed=!!db.prepare('SELECT 1 FROM lead_effects WHERE turn_id=?').get(previous.id)
+    if(committed!==reviewOnly) return conflict(committed?'本轮已有派单或建议，请只读核对，避免重复派发。':'本轮没有已保存的操作。')
+    if(!committed) {
+      const {id}=enqueue(lead,previous.input)
+      linkRetry.run(id,previous.id,previous.id)
+      return {id}
+    }
+    // A recovery report is explicitly requested. It cannot run tools that
+    // dispatch members or propose cancellations, even with a fresh task key.
+    reserve(lead,true)
+    const id=record(lead,'reports',null)
+    db.prepare(`INSERT INTO lead_inbox(event_id,project_id,conversation,message_id,kind,created,turn_id)
+      VALUES(?,?,?,?,'recovery',?,?)`).run(previous.id+':recovery',lead.projectId,lead.conversation,previous.id,Date.now(),id)
+    linkRetry.run(id,previous.id,id)
+    return {id}
+  }
   function retryReports(lead:Lead,previous:string) {
-    reserve(lead)
-    if(db.prepare('SELECT 1 FROM lead_report_retries WHERE previous_id=?').get(previous)) return conflict('这批回报已经重新排队，请查看后续记录。')
+    reserve(lead,true)
+    if(priorRetry.get(previous)) return conflict('这批回报已经重新排队，请查看后续记录。')
     const source=String(db.prepare('SELECT source_id FROM lead_report_retries WHERE turn_id=?').get(previous)?.source_id??previous)
     if(!db.prepare('SELECT 1 FROM lead_inbox WHERE turn_id=? AND conversation=? AND project_id=?')
       .get(source,lead.conversation,lead.projectId)) return conflict('没有可重新汇总的回报。')
     const id=record(lead,'reports',null)
-    db.prepare('INSERT INTO lead_report_retries VALUES (?,?,?)').run(id,previous,source)
+    linkRetry.run(id,previous,source)
     return {id}
   }
 
-  function events(turnId:string) {
-    return db.prepare(`SELECT i.event_id AS eventId,i.kind,i.message_id AS messageId,i.order_id AS orderId,
+  const receiptEvents=db.prepare(`SELECT i.event_id AS eventId,i.kind,i.message_id AS messageId,i.order_id AS orderId,
         i.created,coalesce(m.thread_id,r.thread_id) AS threadId,a.task_id AS taskId,a.version,a.attempt,o.task_key AS taskKey
       FROM lead_inbox i LEFT JOIN messages m ON m.id=i.message_id LEFT JOIN child_reports r ON r.message_id=i.message_id
       LEFT JOIN task_attempts a ON a.message_id=i.message_id LEFT JOIN lead_orders o ON o.id=i.order_id
-      WHERE i.turn_id=coalesce((SELECT source_id FROM lead_report_retries WHERE turn_id=?),?) ORDER BY i.seq`).all(turnId,turnId)
-  }
+      WHERE i.turn_id=coalesce((SELECT source_id FROM lead_report_retries WHERE turn_id=?),?) ORDER BY i.seq`)
+  const events=(turnId:string)=>receiptEvents.all(turnId,turnId)
   function reports(lead:Lead,turnId:string) {
     return events(turnId).map(event=>{
+      if(event.kind==='recovery') return {...event,effects:orders.effects(lead,String(event.messageId))}
       if(event.kind==='check') {
         const evidence=orders.inspect(lead,String(event.taskKey),String(event.orderId),'tasks',undefined,'evidence')
         return {...event,...orders.inspect(lead,String(event.taskKey),String(event.orderId)),evidence}
@@ -264,6 +307,13 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
             :residentAlias(row.provider==='codex-desktop'?'codex-desktop':'antigravity',String(event.threadId)),
           excerpt:orders.modelText(lead,String(row.text)).slice(0,1400)}:{status:'withheld'})}
       }
+      // A late reply may follow an unknown delivery. Only the answered
+      // event carries its evidence, even if both are processed together.
+      if(event.kind!=='answered') {
+        const info=orders.inspect(lead,String(event.taskKey),String(event.orderId))
+        const reason='reason' in info && info.status===event.kind ? info.reason : undefined
+        return {...event,status:event.kind,...(reason?{reason}:{})}
+      }
       return {...event,...orders.inspect(lead,String(event.taskKey),String(event.orderId))}
     })
   }
@@ -271,6 +321,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   function timeline(project:string) {
     const traces=db.prepare('SELECT trace FROM lead_calls WHERE turn_id=? ORDER BY rowid')
     const entries=db.prepare(`SELECT ${turnFields},
+      EXISTS(SELECT 1 FROM lead_effects WHERE turn_id=lead_turns.id) AS hasEffects,
       coalesce((SELECT version FROM lead_turn_guides WHERE turn_id=lead_turns.id),0) AS guideVersion,
       (SELECT previous_id FROM lead_report_retries WHERE turn_id=lead_turns.id) AS retryOf,
       (SELECT turn_id FROM lead_report_retries WHERE previous_id=lead_turns.id) AS retriedBy
@@ -294,7 +345,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     })
   }
   return {
-    get,list,busy,orders,guides,current,receive,enqueue,retryReports,configure,queueChange,finish,detachResident:grants.detach,
+    get,list,busy,orders,guides,current,receive,enqueue,retryUser,retryReports,configure,queueChange,finish,detachResident:grants.detach,
     control,work,
     checkDelivery(lead:Lead,p:Input) {
       const row=orders.expecting(lead,readId(p.id,'任务编号'))
@@ -392,7 +443,9 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       const noticeIds=lead?db.prepare("SELECT message_id FROM lead_inbox WHERE conversation=? AND kind IN ('notice','local')")
         .all(lead.conversation).map(row=>String(row.message_id)):[]
       const items=orders.view(projectId,lead)
-      const details=lead?{guide:guides.current(lead),guideHistory:guides.history(lead),projectPause:work.review(lead),
+      const unbatched=lead?Number(db.prepare(`SELECT count(*) AS n FROM lead_inbox WHERE project_id=?
+        AND conversation=? AND turn_id IS NULL AND kind<>'local'`).get(lead.projectId,lead.conversation)?.n):0
+      const details=lead?{unbatched,guide:guides.current(lead),guideHistory:guides.history(lead),projectPause:work.review(lead),
         work:workProgress(items.filter(o=>o.conversation===lead.conversation),guides.current(lead).version)}:{}
       return {lead,turns,...details,orders:items,proposals:orders.proposals(projectId),noticeIds}
     },

@@ -99,7 +99,7 @@ export function projectRows(project) {
     })
     const showText=t.status==='completed' || t.status==='running' && t.partial
     if(showText) changes.push({...base,id:'answer-'+t.id,kind:'reply',text:t.output||t.partial,createdAt:t.updated})
-    const data={status:t.status,stopping:t.stopping,origin:t.origin,error:t.error,current,orders:rows,events,proposals,
+    const data={hasEffects:t.hasEffects,status:t.status,stopping:t.stopping,origin:t.origin,error:t.error,current,orders:rows,events,proposals,
       model:t.model,provider:t.provider,guideVersion:t.guideVersion,traces:t.traces,retryOf:t.retryOf,retriedBy:t.retriedBy}
     changes.push({...base,id:'turn-'+t.id,kind:'coordination',text:'协调记录',createdAt:t.updated,detail:data})
   }
@@ -115,8 +115,11 @@ export function centerRows(project,rows,showEarlier) {
     m.exchange && relevant.has(m.exchange.runId))
 }
 function evidence(project,e) {
+  if(e.kind==='recovery') return `<button type="button" class="lead-trace" data-action="result"
+    data-id="${html(project.id)}" data-entry="turn-${html(e.messageId)}">原派单与建议 ↗</button>`
   const name=e.taskTitle || e.taskKey || e.memberName || '成员'
   const member=e.memberName && e.memberName!==name?`<span class="lead-evidence-member">${html(e.memberName)}</span>`:''
+  if(e.kind==='unknown') return `<span class="lead-evidence">${html(name)} · 结果待核对</span>`
   if(e.targetChanged) return `<span class="lead-evidence">${html(name)}${member}</span>`
   const note=!e.desktop && project.messages.find(m=>m.id===(e.kind==='notice'?e.messageId:'report-'+e.messageId))
   if (!note && !e.threadId) return ''
@@ -264,7 +267,11 @@ export function coordinationEntry(m,project) {
   const t=m.detail
   const suggestions=t.orders.filter(r=>r.current && r.status==='suggested')
   const waiting=t.status==='queued',active=t.status==='running'
-  const label=t.retryOf?'重新汇总':t.events.some(e=>e.kind==='check')?'复核交付':t.origin==='reports'?'汇总成员回报':'Coordinator'
+  const recap=t.origin==='user' && t.hasEffects
+  const label=t.events.some(e=>e.kind==='recovery')?'核对中断记录':t.events.some(e=>e.kind==='check')?'复核交付':
+    t.origin==='reports'?(t.retryOf?'重新汇总':'汇总成员回报'):t.retryOf?'重新提问':'Coordinator'
+  const command=recap?'reconcileTurn':'retryTurn'
+  const retryLabel=recap?'只读核对':t.origin==='reports'?'重新汇总':'重新提问'
   const state=t.status==='completed'?'':t.stopping?'停止中':active?'正在处理':stateOf(t)
   const op=waiting?'撤回':'停止'
   article.innerHTML=`<div class="lead-info">
@@ -272,8 +279,8 @@ export function coordinationEntry(m,project) {
     ${t.current && !t.stopping && (waiting||active)?control('stop',op,m.turnId):''}
     ${t.current && !waiting && project.coordination?.guide?.version>(t.guideVersion||0)?'<span class="lead-indicator">按旧版要求处理</span>':''}
     ${t.error?`<span class="lead-warning">${html(t.error.message)}</span>`:''}
-    ${t.retriedBy?'<span>已安排重新汇总</span>':''}
-    ${t.current && !t.retriedBy && ['failed','cancelled','unknown'].includes(t.status)?control('retryTurn',t.origin==='reports'?'重新汇总':'重新提问',m.turnId):''}
+    ${t.retriedBy?'<span>已安排'+retryLabel+'</span>':''}
+    ${t.current && !t.retriedBy && ['failed','cancelled','unknown'].includes(t.status)?control(command,retryLabel,m.turnId):''}
     ${t.events.length?`<span>依据</span> ${t.events.map(e=>evidence(project,e)).join('')}`:''}
     ${trace(t)}
     </div>
@@ -294,10 +301,13 @@ export function leadBar(root,project,earlier) {
   bar.className='lead-bar'
   if(!l?.active) bar.innerHTML=control('setup',l?'模型设置':'自建 Coordinator')
   else {
-    const pending=project.coordination.turns.filter(t=>t.status==='queued').length
+    const queued=project.coordination.turns.filter(t=>t.conversation===l.conversation && t.status==='queued')
+    const users=queued.filter(t=>t.origin==='user').length
+    const reports=queued.reduce((n,t)=>n+(t.events?.length||0),project.coordination.unbatched||0)
+    const pending=[users && users+' 条消息',reports && reports+' 条回报'].filter(Boolean).join(' · ')
     const count=project.coordination.orders.filter(t=>t.conversation===l.conversation && t.status==='suggested').length
     const held=l.hold || !l.connected
-    const note=l.modelMissing?'请重新选择模型或等级':held?(l.connected?'队列已暂停':'请重新连接原账号'):pending?pending+' 轮排队':count?count+' 项待确认':''
+    const note=l.modelMissing?'请重新选择模型或等级':held?(l.connected?'队列已暂停':'请重新连接原账号'):pending?pending+'排队':count?count+' 项待确认':''
     bar.innerHTML=`${note?`<span class="lead-indicator" title="${html(l.hold||note)}">${html(note)}</span>`:''}
       ${held && l.connected?control('resume','继续队列'):''}${control('history',earlier?'本次对话':'全部历史')}${control('setup','模型设置')}`
   }
@@ -312,11 +322,15 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
   if(action==='resume') return send('resume',{})
   if(action==='stop') return send('stop',{id})
   const c=project.coordination
+  if(action==='reconcileTurn') {
+    return dialog('核对中断记录','<p>中断前已保存派单或建议。主模型只读核对这些操作及当前结果，可能消耗额度。不会重发原问题或执行新任务。</p>',
+      '只读核对',()=>send('reconcileTurn',{id,confirm:true}))
+  }
   if(action==='retryTurn') {
     const report=c.turns.find(t=>t.id===id)?.origin==='reports'
     const title=report?'重新汇总':'重新提问'
     const note=report?'会将这批回报按当前权限重新交给主模型汇总，可能消耗额度。成员不会重做任务。':
-      '会发起新一轮模型请求。已派出的任务会保留，请先核对结果，避免重复执行。'
+      '此轮未保存派单或建议。按当前设置重新提交原问题，可能使用模型额度并发起新派单。'
     return dialog(title,'<p>'+note+'</p>',title,()=>send('retryTurn',{id,confirm:true}))
   }
   if(action==='dismiss') return send('dismiss',{id,orderId:c.proposals.find(p=>p.id===id)?.orderId})

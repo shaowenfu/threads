@@ -25,6 +25,9 @@ const withdrawn='这条排队消息稍后撤回。'
 const next='停止之后执行这一条。'
 const authError='模拟账号授权失效。'
 const waiting=['恢复后处理第一条。','恢复后处理第二条。']
+const interrupted='保存一项派单建议后模拟主模型中断。'
+const recoveryJob=jobFields=>({key:'already-saved',title:'不可重复启动',goal:'测试中断',agent:'claude-cli',
+  mode:'review',scope:'只使用合成信息',deliverable:'核对',acceptance:'通过',requireApproval:true,...jobFields})
 const newContext='这条属于新账号上下文。'
 const original='初次证据：合计 12 件。'
 const revised='修订证据：合计 15 件。'
@@ -57,6 +60,9 @@ async function upstream(url,{body,signal}) {
   if (url.endsWith('/models')) return Response.json({data:[{id:catalogModel,name:'离线复核模型'}]})
   const request=JSON.parse(body)
   const last=request.input.at(-1)
+  if (last.role==='user' && last.content===interrupted) return completed('',[recoveryJob()])
+  // A second response reusing the call ID is rejected after step one committed.
+  if (last.type==='function_call_output' && last.call_id==='call-already-saved') return completed('',[recoveryJob()])
   if (last.type==='function_call_output') return completed('三项工作已列出，均待确认。')
   if (last.role==='assistant') {
     assert.deepEqual(request.tools.map(tool=>tool.name),['inspect'])
@@ -359,6 +365,28 @@ try {
   const moved=await until('replacement handles pending prompt',p=>turn(p,whenMissing)?.status==='completed')
   assert.equal(moved.lead.conversation,pending.lead.conversation)
   assert.deepEqual(prompts.filter(p=>p.text===whenMissing).map(p=>p.model),[catalogModel])
+  const started=launches.length
+  await send(interrupted)
+  const interruptedProject=await until('model failed after dispatch',p=>turn(p,interrupted)?.status==='failed')
+  const source=turn(interruptedProject,interrupted)
+  assert.equal(source.hasEffects,1)
+  const saved=order(interruptedProject,'already-saved')
+  assert.equal(saved.status,'suggested')
+  await page.reload()
+  await record(source.id).waitFor()
+  assert.equal(await record(source.id).locator('[data-action=lead-retryTurn]').count(),0)
+  await command(record(source.id),'reconcileTurn')
+  await form.getByText(/不会重发原问题/u).waitFor()
+  await submit()
+  const reviewed=await until('read-only recovery',p=>p.coordination.turns.some(t=>t.retryOf===source.id && t.status==='completed'))
+  assert.equal(reportCalls.at(-1).kind,'recovery')
+  assert.equal(reportCalls.at(-1).effects[0].orderId,saved.id)
+  assert.equal(order(reviewed,'already-saved').id,saved.id)
+  assert.equal(reviewed.coordination.orders.length,interruptedProject.coordination.orders.length)
+  assert.equal(launches.length,started)
+  await record(source.id).getByText('已安排只读核对').waitFor()
+  await command(card(saved.id),'cancel')
+  await until('old suggestion discarded',p=>order(p,'already-saved').status==='withdrawn')
   assert.deepEqual(errors,[])
   assert.deepEqual(external,[])
   console.log('Lead edge UI passed with offline Chromium and synthetic members.')

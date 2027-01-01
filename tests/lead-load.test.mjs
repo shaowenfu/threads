@@ -258,7 +258,7 @@ test('36 auto reviews enforce project, agent and model limits and group ordered 
   await f.send('after')
   for(let i=0;i<20;i++) f.runtime.kick()
   const pending=f.view().turns.slice(history.length+waves.length)
-  assert.deepEqual(pending.map(row=>row.input??row.events.length),['hold',6,6,6,6,'between',6,6,'after'])
+  assert.deepEqual(pending.map(row=>row.input??row.events.length),['hold',6,6,6,6,'between','after'])
   assert.equal(pending[0].status,'running')
   assert.ok(pending.slice(1).every(row=>row.status==='queued'))
   barrier.resolve()

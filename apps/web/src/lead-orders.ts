@@ -293,6 +293,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       ...(typeof report==='string'?{excerpt:excerpt('report',report,1500)}:{}),
       ...(truncatedFields.length?{truncatedFields}:{})}
   }
+  const effect=db.prepare('INSERT OR IGNORE INTO lead_effects VALUES(?,?,?)')
   function execute(lead:Lead,turn:string,batch:ToolBatch) {
     return tx(()=>{
       const state=db.prepare(`SELECT t.origin FROM lead_turns t JOIN lead_settings s ON s.project_id=t.project_id
@@ -326,6 +327,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
           const job=c.job
           const auto=lead.policy==='auto' && job.mode==='review' && !job.context && !job.requireApproval
           const row=byKey(lead,job.key)??create(lead,turn,job,auto)
+          effect.run(turn,row.id,c.type)
           return summary(row,redact)
         }
         const row=byKey(lead,c.key)??invalid()
@@ -333,6 +335,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
             !['suggested','queued','scheduled'].includes(status(row)))) return invalid()
         db.prepare(`INSERT OR IGNORE INTO lead_proposals(id,turn_id,order_id,action,reason) VALUES (?,?,?,?,?)`)
           .run(randomUUID(),turn,row.id,c.type,c.reason)
+        effect.run(turn,row.id,c.type)
         return {key:c.key,action:c.type,status:'suggested'}
       })
       if(batch.some(c=>c.command.type!=='inspect')) bump(db)
@@ -536,6 +539,22 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
   }
   return {
     execute,inspect,snapshot,take,settled,expecting,approve,retry,agents,canDeliver,modelText,
+    effects(lead:Lead,turn:string) {
+      const entries=db.prepare(`SELECT e.action,e.order_id AS id FROM lead_effects e
+        JOIN lead_turns t ON t.id=e.turn_id WHERE e.turn_id=? AND t.project_id=? AND t.conversation=? AND t.owner=?
+        ORDER BY e.rowid LIMIT 24`).all(turn,lead.projectId,lead.conversation,lead.owner)
+      return entries.map(entry=>{
+        const row=byId(String(entry.id))
+        if(!row || row.conversation!==lead.conversation || row.projectId!==lead.projectId || row.owner!==lead.owner) {
+          return {status:'missing'}
+        }
+        const proposal=entry.action!=='dispatch' && db.prepare(`SELECT status FROM lead_proposals
+          WHERE turn_id=? AND order_id=? AND action=?`).get(turn,row.id,entry.action)
+        return {key:row.key,orderId:row.id,action:entry.action,runId:row.messageId,
+          status:byKey(lead,row.key)?.id===row.id?status(row):'superseded',
+          ...(proposal?{proposalStatus:proposal.status}:{})}
+      })
+    },
     confirmBasis(lead:Lead,p:Input) {
       const row=expecting(lead,String(p.id))
       const version=guides.current(lead).version

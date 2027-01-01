@@ -59,6 +59,7 @@ export function installLead(db:DatabaseSync) {
       reason TEXT, retry TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL,
       UNIQUE(conversation,task_key,revision)
     ) STRICT;
+    CREATE INDEX IF NOT EXISTS lead_orders_by_turn ON lead_orders(turn_id);
     CREATE INDEX IF NOT EXISTS lead_order_queue ON lead_orders(state,created);
     CREATE TABLE IF NOT EXISTS lead_proposals (
       id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
@@ -66,6 +67,16 @@ export function installLead(db:DatabaseSync) {
       reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'suggested',
       UNIQUE(turn_id,order_id,action)
     ) STRICT;
+    -- A provider trace is written before tool validation. Only this
+    -- transactionally recorded effect makes a user turn unsafe to replay.
+    CREATE TABLE IF NOT EXISTS lead_effects (
+      turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
+      order_id TEXT NOT NULL REFERENCES lead_orders(id) ON DELETE CASCADE,
+      action TEXT NOT NULL CHECK(action IN ('dispatch','cancel','archive')),
+      PRIMARY KEY(turn_id,order_id,action)
+    ) STRICT;
+    INSERT OR IGNORE INTO lead_effects SELECT turn_id,id,'dispatch' FROM lead_orders WHERE revision=1;
+    INSERT OR IGNORE INTO lead_effects SELECT turn_id,order_id,action FROM lead_proposals;
     CREATE TABLE IF NOT EXISTS lead_inbox (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
       project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -74,6 +85,12 @@ export function installLead(db:DatabaseSync) {
       turn_id TEXT REFERENCES lead_turns(id) ON DELETE CASCADE
     ) STRICT;
     CREATE INDEX IF NOT EXISTS lead_inbox_queue ON lead_inbox(project_id,conversation,turn_id,seq);
+    CREATE INDEX IF NOT EXISTS lead_inbox_by_turn ON lead_inbox(turn_id,seq);
+    -- A user turn can bypass a long receipt backlog. Keep the last event
+    -- before it as a durable batch boundary, even across a process restart.
+    CREATE TABLE IF NOT EXISTS lead_report_boundaries (
+      seq INTEGER PRIMARY KEY REFERENCES lead_inbox(seq) ON DELETE CASCADE
+    ) STRICT;
     -- A deliberate re-summary reuses the original receipts, never the jobs.
     -- Each failed attempt may have only one successor, even across tabs.
     CREATE TABLE IF NOT EXISTS lead_report_retries (

@@ -193,12 +193,15 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         }
         return data.withdraw(lead,id)
       }
-      if(p.type==='retryTurn') {
+      if(p.type==='retryTurn' || p.type==='reconcileTurn') {
         const row=data.current(id)
         if(!row || row.conversation!==lead.conversation || row.projectId!==project ||
           !['unknown','failed','cancelled'].includes(row.status) || p.confirm!==true) return conflict('请先检查已发任务，再主动重试。')
-        if(row.origin==='reports') return data.retryReports(lead,row.id)
-        return data.enqueue(lead,row.input)
+        if(row.origin==='reports') {
+          if(p.type!=='retryTurn') return conflict('请使用重新汇总。')
+          return data.retryReports(lead,row.id)
+        }
+        return data.retryUser(lead,row,p.type==='reconcileTurn')
       }
       if(p.type==='dismiss') return orders.decideProposal(lead,id,readId(p.orderId,'原任务编号'),'dismissed')
       if(p.type==='cancel') {
