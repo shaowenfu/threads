@@ -2,6 +2,8 @@
 
 [English](desktop.md) · [从源码启动](../README.zh-CN.md)
 
+工作台默认使用简体中文。桌面菜单「界面语言」同时切换工作台、菜单和本机登录提示，重启后仍使用上次的语言。
+
 ## 选择运行位置
 
 | 环境 | 下载和启动 | 工作台在哪里运行 |
@@ -120,6 +122,7 @@ npm run package --prefix apps/desktop/build
 输出在 `apps/desktop/dist/`。Linux 上可追加 `npm run package --prefix apps/desktop/build -- win32` 构建 Windows 客户端。默认开发版本为 `0.6.0`，可用 `THREADS_DESKTOP_VERSION` 指定三段数字版本，每段为 0 至 65535，不能带前导零。构建时从官方发行库下载固定版本 Electron，并按 [构建脚本](../apps/desktop/build/package.mjs) 中的 SHA-256 校验。更新 Electron 时须同时核对两个平台的校验和。升级打包工具时，请复核[构建配置](../apps/desktop/build/package.json)中 ASAR 对 glob 的依赖覆盖，并更新独立的构建锁文件。
 
 - Linux 无图形环境运行 `node scripts/check-desktop-headless.mjs`，验证成品入口在没有系统开发工具时可用、重复启动保护、中断和重启恢复。可附加解压后的 `Threads-linux-x64` 目录路径来核对压缩包。
+- 核对原生菜单和标题时，先准备 Xvfb、dbus、at-spi2-core 和 python3-dbus，在隔离测试环境运行 `xvfb-run -a dbus-run-session -- node scripts/check-desktop.mjs --check-native --check-clipboard`。此检查包含重启后的语言偏好。
 - Linux 图形会话中运行 `node scripts/check-desktop.mjs`，无显示设备时运行 `xvfb-run -a node scripts/check-desktop.mjs --check-clipboard`。该选项会覆盖测试显示的剪贴板，请仅在独立虚拟显示中使用。它使用独立临时目录、随机端口及私有调试管道，验证三栏界面、渲染隔离、数据库重启、外部服务复用与关闭。
 - Windows 上运行 `node scripts/check-desktop-client.mjs`。它使用临时模拟服务验证打包窗口、权限隔离和退出，未覆盖真实 WSL 转发。Linux 图形会话也可运行此检查。
 - 以上检查均不连接模型。实际账号、原生会话桥接及 WSL 转发需另行授权验证。

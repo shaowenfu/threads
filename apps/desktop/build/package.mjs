@@ -68,7 +68,7 @@ mkdirSync(out, {recursive: true})
 const temp = mkdtempSync(join(out, '.stage-'))
 try {
   const dir = join(temp, 'app')
-  for (const name of ['main.mjs', 'workbench.mjs', 'login.mjs', 'preload.cjs']) copy(join(desktop, 'src', name), join(dir, name))
+  for (const name of ['main.mjs', 'workbench.mjs', 'login.mjs', 'preload.cjs', 'language.mjs']) copy(join(desktop, 'src', name), join(dir, name))
   // Both icon formats are direct exports of apps/web/src/icon.svg.
   copy(join(desktop, 'assets/icon.png'), join(dir, 'icon.png'))
   writeFileSync(join(dir, 'package.json'), JSON.stringify({

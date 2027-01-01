@@ -1,11 +1,12 @@
+import {language,translate} from './localization.js'
 const fields = [
-  ['goal','目标',600,3],
-  ['constraints','不得违反的约束',1600,4],
-  ['acceptance','验收条件',800,3],
+  ['goal',translate("目标"),600,3],
+  ['constraints',translate("不得违反的约束"),1600,4],
+  ['acceptance',translate("验收条件"),800,3],
 ]
 const views = new WeakMap()
 const drafts = new Map()
-const dates = new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
+const dates = new Intl.DateTimeFormat(language,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
 let activeEditor
 
 const hasRequirements = guide => fields.some(([name])=>guide[name]?.trim())
@@ -25,8 +26,8 @@ export function renderGoals(container, project, action) {
   if (!view) {
     const panel = document.createElement('section')
     panel.className = 'lead-goals'
-    panel.setAttribute('aria-label','项目要求')
-    panel.innerHTML = '<details><summary>固定项目要求 <span></span></summary><dl></dl></details>'+
+    panel.setAttribute('aria-label',translate("项目要求"))
+    panel.innerHTML = `<details><summary>${translate("固定项目要求")} <span></span></summary><dl></dl></details>`+
       '<button type="button" class="secondary" aria-haspopup="dialog"></button>'
     const button = panel.querySelector('button')
     view = {key,panel,button}
@@ -39,13 +40,13 @@ export function renderGoals(container, project, action) {
   if (view.version!==guide.version) {
     view.version = guide.version
     const configured = hasRequirements(guide)
-    view.panel.querySelector('summary span').textContent = guide.version ? 'v'+guide.version : '未设置'
-    view.button.textContent = configured ? '编辑要求' : '设置要求'
+    view.panel.querySelector('summary span').textContent = guide.version ? 'v'+guide.version : translate("未设置")
+    view.button.textContent = configured ? translate("编辑要求") : translate("设置要求")
     const list = view.panel.querySelector('dl')
     list.replaceChildren()
     if (!configured) {
       const label = document.createElement('dt')
-      label.textContent = '暂无固定要求'
+      label.textContent = translate("暂无固定要求")
       list.append(label)
     }
     for (const [name,label] of fields) {
@@ -68,16 +69,16 @@ function editGoals(view) {
   dialog.innerHTML = `
     <form>
       <header>
-        <h2 id="lead-goals-title">固定项目要求</h2>
-        <button type="button" class="lead-goals-close" aria-label="关闭">×</button>
+        <h2 id="lead-goals-title">${translate("固定项目要求")}</h2>
+        <button type="button" class="lead-goals-close" aria-label="${translate("关闭")}">×</button>
       </header>
       <div class="lead-goals-body">
         <p class="lead-goals-project"></p>
-        <p>从下一轮起，当前项目的当前主模型对话会收到这些要求。成员只会看到派给自己的内容。</p>
-        <p>保存后请重新核对待发任务。在途成员会继续执行。</p>
+        <p>${translate("从下一轮起，当前项目的当前主模型对话会收到这些要求。成员只会看到派给自己的内容。")}</p>
+        <p>${translate("保存后请重新核对待发任务。在途成员会继续执行。")}</p>
         <div class="lead-goals-history" hidden>
-          <label for="lead-goals-history">载入版本</label>
-          <div><select id="lead-goals-history"></select><button type="button" class="secondary" data-load>载入草稿</button></div>
+          <label for="lead-goals-history">${translate("载入版本")}</label>
+          <div><select id="lead-goals-history"></select><button type="button" class="secondary" data-load>${translate("载入草稿")}</button></div>
         </div>
         ${fields.map(([name,label,limit,rows])=>`
           <label for="lead-goals-${name}">${label}</label>
@@ -86,14 +87,14 @@ function editGoals(view) {
         <p class="lead-goals-note" role="status" hidden></p>
         <p class="lead-goals-error" role="alert" hidden></p>
         <div class="lead-goals-clear" hidden>
-          <p>清空全部固定要求？从下一轮起，主模型将不再收到这些要求。</p>
-          <button type="button" class="secondary" data-keep>继续编辑</button>
-          <button type="button" class="primary" data-clear>确认清空</button>
+          <p>${translate("清空全部固定要求？从下一轮起，主模型将不再收到这些要求。")}</p>
+          <button type="button" class="secondary" data-keep>${translate("继续编辑")}</button>
+          <button type="button" class="primary" data-clear>${translate("确认清空")}</button>
         </div>
       </div>
       <footer>
-        <button type="button" class="secondary" data-close>关闭</button>
-        <button type="submit" class="primary">保存要求</button>
+        <button type="button" class="secondary" data-close>${translate("关闭")}</button>
+        <button type="submit" class="primary">${translate("保存要求")}</button>
       </footer>
     </form>`
   const form = dialog.querySelector('form')
@@ -136,12 +137,12 @@ function editGoals(view) {
       const selected = versions.value
       versionList = listSignature
       versions.replaceChildren(...rows.map((item,index)=>new Option(
-        (index===0?'当前版本':'v'+item.version)+(item.updated?' · '+dates.format(item.updated):''),String(item.version))))
+        (index===0?translate("当前版本"):'v'+item.version)+(item.updated?' · '+dates.format(item.updated):''),String(item.version))))
       if (rows.some(item=>String(item.version)===selected)) versions.value = selected
     }
     history.hidden = !stale && rows.length===1
-    note.textContent = stale ? '当前要求已更新。载入当前版本可继续保存，现有草稿仍在。' :
-      loadedVersion!==null ? '已载入 v'+loadedVersion+'，保存后才会生效。' : ''
+    note.textContent = stale ? translate("当前要求已更新。载入当前版本可继续保存，现有草稿仍在。") :
+      loadedVersion!==null ? translate("已载入 v")+loadedVersion+translate("，保存后才会生效。") : ''
     note.hidden = !note.textContent
     const changed = inputs.some(input=>input.value.trim()!==(guide[input.name] ?? '').trim())
     const tooLong = inputs.some(input=>input.value.length>input.maxLength)
@@ -151,7 +152,7 @@ function editGoals(view) {
     versions.disabled = load.disabled = busy
     confirmClear.disabled = keep.disabled = busy
     save.disabled = busy || stale || !changed || tooLong || !clear.hidden
-    save.textContent = busy ? '正在保存…' : '保存要求'
+    save.textContent = busy ? translate("正在保存…") : translate("保存要求")
   }
 
   function keepDraft() {
@@ -191,7 +192,7 @@ function editGoals(view) {
       if (drafts.get(view.key)===savedDraft) drafts.delete(view.key)
       dialog.close()
     } catch (issue) {
-      showError(issue?.message || '保存失败，请重试。')
+      showError(issue?.message || translate("保存失败，请重试。"))
     } finally {
       busy = false
       if (dialog.open) sync()

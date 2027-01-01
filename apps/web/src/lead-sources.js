@@ -1,3 +1,4 @@
+import {translate} from './localization.js'
 // The host owns the brief and its preview list. This widget only inserts an editor.
 const editors = new WeakMap()
 const sourceName = /^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u
@@ -30,32 +31,32 @@ function createEditor(section,key,list) {
   const editor = document.createElement('details')
   editor.className = 'lead-sources'
   editor.innerHTML = `
-    <summary>管理资料</summary>
+    <summary>${translate("管理资料")}</summary>
     <form>
-      <p>只在确认派单后，才会把当前版本的正文交给被派成员。主模型能查看的范围由模型设置控制。改版会使旧引用过期。</p>
+      <p>${translate("只在确认派单后，才会把当前版本的正文交给被派成员。主模型能查看的范围由模型设置控制。改版会使旧引用过期。")}</p>
       <div class="lead-sources-picker">
-        <label for="lead-source-picker">资料</label>
+        <label for="lead-source-picker">${translate("资料")}</label>
         <select id="lead-source-picker" name="source"></select>
       </div>
-      <button type="button" class="secondary" data-load hidden>载入全文</button>
-      <label class="lead-sources-name">资料名称
-        <input name="name" maxlength="80" autocomplete="off" placeholder="例如 接口约定">
+      <button type="button" class="secondary" data-load hidden>${translate("载入全文")}</button>
+      <label class="lead-sources-name">${translate("资料名称")}
+        <input name="name" maxlength="80" autocomplete="off" placeholder="${translate("例如 接口约定")}">
       </label>
-      <label class="lead-sources-body">共享资料正文
+      <label class="lead-sources-body">${translate("共享资料正文")}
         <textarea name="text" maxlength="12000" rows="4"></textarea>
       </label>
       <div class="lead-sources-comparison" hidden>
-        <label>最新版正文<textarea name="latest" rows="4" readonly></textarea></label>
-        <p>旧草稿保留在上面的编辑区。可先复制需要保留的文字。</p>
-        <button type="button" class="secondary" data-replace>用最新版替换草稿</button>
+        <label>${translate("最新版正文")}<textarea name="latest" rows="4" readonly></textarea></label>
+        <p>${translate("旧草稿保留在上面的编辑区。可先复制需要保留的文字。")}</p>
+        <button type="button" class="secondary" data-replace>${translate("用最新版替换草稿")}</button>
       </div>
       <label class="lead-sources-confirm" hidden>
         <input name="confirmRevision" type="checkbox">
-        确认发布新版本，并重新核对旧引用
+        ${translate("确认发布新版本，并重新核对旧引用")}
       </label>
       <p class="lead-sources-status" role="status" hidden></p>
       <p class="lead-sources-error" role="alert" hidden></p>
-      <button type="submit" class="primary">保存资料</button>
+      <button type="submit" class="primary">${translate("保存资料")}</button>
     </form>`
   list.before(editor)
   const form = editor.querySelector('form')
@@ -92,8 +93,8 @@ function createEditor(section,key,list) {
     const signature = JSON.stringify(items.map(({name,version})=>[name,version]))
     if (listKey!==signature) {
       listKey = signature
-      source.replaceChildren(new Option('新建资料',''),...items.map(item=>new Option(item.name+' · v'+item.version,item.name)))
-      if (selected && !items.some(item=>item.name===selected)) source.add(new Option(selected+'（已不可用）',selected))
+      source.replaceChildren(new Option(translate("新建资料"),''),...items.map(item=>new Option(item.name+' · v'+item.version,item.name)))
+      if (selected && !items.some(item=>item.name===selected)) source.add(new Option(selected+translate("（已不可用）"),selected))
       source.value = selected
     }
     const draft = drafts.get(selected)
@@ -112,16 +113,16 @@ function createEditor(section,key,list) {
     comparison.hidden = !sameComparison
     load.hidden = !item || Boolean(draft && !stale)
     load.disabled = Boolean(loading || saving || sameComparison)
-    load.textContent = loading ? '正在载入…' : stale ? '查看最新版' : '载入全文'
+    load.textContent = loading ? translate("正在载入…") : stale ? translate("查看最新版") : translate("载入全文")
     source.disabled = Boolean(saving)
     name.readOnly = text.readOnly = Boolean(saving)
     confirmRevision.disabled = Boolean(saving)
     save.disabled = !ready || Boolean(loading || saving) || Boolean(selected && !confirmRevision.checked)
-    save.textContent = saving ? '正在保存…' : selected ? '保存新版本' : '保存资料'
-    const message = stale ? '资料版本已更新。旧草稿仍在，请查看最新版后再编辑。'
-      : invalidName ? '资料名须以文字或数字开头，可使用空格、点、短横线和下划线。'
-      : duplicate ? '已有同名资料。请选择原资料并载入全文后改版。'
-      : selected && !item ? '此资料已不可用。' : notice
+    save.textContent = saving ? translate("正在保存…") : selected ? translate("保存新版本") : translate("保存资料")
+    const message = stale ? translate("资料版本已更新。旧草稿仍在，请查看最新版后再编辑。")
+      : invalidName ? translate("资料名须以文字或数字开头，可使用空格、点、短横线和下划线。")
+      : duplicate ? translate("已有同名资料。请选择原资料并载入全文后改版。")
+      : selected && !item ? translate("此资料已不可用。") : notice
     if (status.textContent!==message) status.textContent = message
     status.hidden = !message
   }
@@ -153,7 +154,7 @@ function createEditor(section,key,list) {
   function loadDraft(data) {
     drafts.set(data.name,{...data,original:data.text.trim(),confirmed:false})
     compared = undefined
-    notice = '已载入 v'+data.version
+    notice = translate("已载入 v")+data.version
     selectDraft()
   }
   load.onclick = async () => {
@@ -167,11 +168,11 @@ function createEditor(section,key,list) {
       const data = await view.read(view.project,ticket.name,ticket.version)
       if (!mounted() || loading!==ticket) return
       if (current()?.version!==ticket.version) {
-        notice = '资料版本已变化，请重新载入。'
+        notice = translate("资料版本已变化，请重新载入。")
         return
       }
       if (data?.name!==ticket.name || data.version!==ticket.version || typeof data.text!=='string') {
-        throw Error('未收到对应版本的全文。')
+        throw Error(translate("未收到对应版本的全文。"))
       }
       const draft = drafts.get(selected)
       if (draft && draft.text.trim()!==draft.original) {
@@ -182,7 +183,7 @@ function createEditor(section,key,list) {
         loaded = true
       }
     } catch (issue) {
-      if (mounted() && loading===ticket) errorText(issue?.message || '暂时无法载入全文。')
+      if (mounted() && loading===ticket) errorText(issue?.message || translate("暂时无法载入全文。"))
     } finally {
       if (mounted() && loading===ticket) {
         loading = undefined
@@ -212,9 +213,9 @@ function createEditor(section,key,list) {
       if (selected) drafts.delete(selected)
       else drafts.set('',newDraft())
       selectDraft()
-      notice = '资料已保存。'
+      notice = translate("资料已保存。")
     } catch (issue) {
-      if (mounted()) errorText(issue?.message || '暂时无法保存资料。')
+      if (mounted()) errorText(issue?.message || translate("暂时无法保存资料。"))
     } finally {
       if (mounted()) {
         saving = false

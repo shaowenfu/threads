@@ -21,47 +21,47 @@
 </head>
 <body>
   <div id="app">
-    <aside id="sidebar" aria-label="工作区">
+    <aside id="sidebar" aria-label="工作区" data-i18n-aria-label="工作区">
       <header class="brand"><img src="/icon.svg" width="28" height="28" alt=""><strong>Threads</strong>
-        <button class="icon" data-action="left" title="收起侧栏" aria-label="收起侧栏"><svg><use href="/icons.svg#panel"/></svg></button>
+        <button class="icon" data-action="left" title="收起侧栏" data-i18n-title="收起侧栏" aria-label="收起侧栏" data-i18n-aria-label="收起侧栏"><svg><use href="/icons.svg#panel"/></svg></button>
       </header>
-      <nav class="nav" aria-label="常用操作">
-        <button data-action="search"><svg><use href="/icons.svg#search"/></svg>搜索<kbd>Ctrl K</kbd></button>
+      <nav class="nav" aria-label="常用操作" data-i18n-aria-label="常用操作">
+        <button data-action="search"><svg><use href="/icons.svg#search"/></svg><span data-i18n="搜索">搜索</span><kbd>Ctrl K</kbd></button>
       </nav>
       <div class="sidebar-body">
-        <div class="section-title">项目<button class="icon" data-action="project-new" title="新建项目" aria-label="新建项目"><svg><use href="/icons.svg#plus"/></svg></button></div>
-        <nav id="projects" aria-label="项目列表"></nav>
-        <div class="section-title env-title">环境</div>
-        <nav id="environments" aria-label="环境列表"></nav>
+        <div class="section-title"><span data-i18n="项目">项目</span><button class="icon" data-action="project-new" title="新建项目" data-i18n-title="新建项目" aria-label="新建项目" data-i18n-aria-label="新建项目"><svg><use href="/icons.svg#plus"/></svg></button></div>
+        <nav id="projects" aria-label="项目列表" data-i18n-aria-label="项目列表"></nav>
+        <div class="section-title env-title"><span data-i18n="环境">环境</span></div>
+        <nav id="environments" aria-label="环境列表" data-i18n-aria-label="环境列表"></nav>
       </div>
       <footer class="sidebar-foot">
-        <button data-action="settings"><svg><use href="/icons.svg#gear"/></svg>设置</button>
-        <button class="icon" id="theme" data-action="theme" aria-label="切换外观" title="切换外观"></button>
+        <button data-action="settings"><svg><use href="/icons.svg#gear"/></svg><span data-i18n="设置">设置</span></button>
+        <button class="icon" id="theme" data-action="theme" aria-label="切换外观" data-i18n-aria-label="切换外观" title="切换外观" data-i18n-title="切换外观"></button>
       </footer>
     </aside>
-    <button class="shade" aria-label="关闭导航" data-action="dismiss"></button>
+    <button class="shade" aria-label="关闭导航" data-i18n-aria-label="关闭导航" data-action="dismiss"></button>
     <div class="splitter" data-side="left" role="separator" tabindex="0" aria-orientation="vertical"
-      aria-label="调整项目栏宽度" aria-controls="sidebar" title="拖动调整项目栏，双击恢复"></div>
+      aria-label="调整项目栏宽度" data-i18n-aria-label="调整项目栏宽度" aria-controls="sidebar" title="拖动调整项目栏，双击恢复" data-i18n-title="拖动调整项目栏，双击恢复"></div>
     <main>
       <header class="topbar">
-        <button class="icon show-left" data-action="left" title="项目与环境" aria-label="项目与环境"><svg><use href="/icons.svg#panel"/></svg></button>
+        <button class="icon show-left" data-action="left" title="项目与环境" data-i18n-title="项目与环境" aria-label="项目与环境" data-i18n-aria-label="项目与环境"><svg><use href="/icons.svg#panel"/></svg></button>
         <div id="breadcrumb"></div>
         <div class="spacer"></div>
-        <button type="button" id="brief-button" data-action="brief" aria-haspopup="dialog">
-          <svg aria-hidden="true"><use href="/icons.svg#board"/></svg><span>项目简报</span><span class="brief-attention" hidden></span>
+        <button type="button" id="brief-button" data-action="brief" disabled aria-haspopup="dialog">
+          <svg aria-hidden="true"><use href="/icons.svg#board"/></svg><span><span data-i18n="项目简报">项目简报</span></span><span class="brief-attention" hidden></span>
         </button>
-        <button class="icon" data-action="history" title="项目动态" aria-label="项目动态"><svg><use href="/icons.svg#history"/></svg></button>
-        <button class="icon" data-action="right" title="子会话面板" aria-label="子会话面板"><svg><use href="/icons.svg#right"/></svg></button>
+        <button class="icon" data-action="history" title="项目动态" data-i18n-title="项目动态" aria-label="项目动态" data-i18n-aria-label="项目动态"><svg><use href="/icons.svg#history"/></svg></button>
+        <button class="icon" data-action="right" title="子会话面板" data-i18n-title="子会话面板" aria-label="子会话面板" data-i18n-aria-label="子会话面板"><svg><use href="/icons.svg#right"/></svg></button>
       </header>
       <div class="project-mode-bar" data-mode="create">
         <div class="project-mode-inner">
-          <div class="project-mode-switch" role="group" aria-label="项目模式" aria-describedby="project-mode-hint">
+          <div class="project-mode-switch" role="group" aria-label="项目模式" data-i18n-aria-label="项目模式" aria-describedby="project-mode-hint">
             <button type="button" data-action="project-mode" data-id="create" aria-pressed="true" disabled
-              title="高频沟通，用户定方向，成员并行探索"><svg aria-hidden="true"><use href="/icons.svg#fork"/></svg>创造</button>
+              title="高频沟通，用户定方向，成员并行探索" data-i18n-title="高频沟通，用户定方向，成员并行探索"><svg aria-hidden="true"><use href="/icons.svg#fork"/></svg><span data-i18n="创造">创造</span></button>
             <button type="button" data-action="project-mode" data-id="work" aria-pressed="false" disabled
-              title="按计划推进，Coordinator 主导关键步骤及验收"><svg aria-hidden="true"><use href="/icons.svg#board"/></svg>工作</button>
+              title="按计划推进，Coordinator 主导关键步骤及验收" data-i18n-title="按计划推进，Coordinator 主导关键步骤及验收"><svg aria-hidden="true"><use href="/icons.svg#board"/></svg><span data-i18n="工作">工作</span></button>
           </div>
-          <p id="project-mode-hint" aria-live="polite">高频沟通，用户定方向，成员并行探索</p>
+          <p id="project-mode-hint" aria-live="polite"><span data-i18n="高频沟通，用户定方向，成员并行探索">高频沟通，用户定方向，成员并行探索</span></p>
         </div>
         <div class="lead-overview">
           <div id="lead-goals"></div>
@@ -71,17 +71,18 @@
       <div id="center" class="empty">
         <div class="welcome">
           <img src="/art.svg" alt="" width="416" height="158">
-          <h1 id="welcome-title">今天想推进什么？</h1>
+          <h1 id="welcome-title"><span data-i18n="今天想推进什么？">今天想推进什么？</span></h1>
+          <button type="button" class="welcome-language" data-action="language" title="界面语言" data-i18n-title="界面语言" aria-label="界面语言" data-i18n-aria-label="界面语言"><span data-i18n="中文 / English">中文 / English</span></button>
           <div id="context"></div>
         </div>
         <div id="coordinator-setup" hidden></div>
-        <section id="timeline" class="timeline" aria-label="Coordinator 记录" aria-live="polite"></section>
+        <section id="timeline" class="timeline" aria-label="Coordinator 记录" data-i18n-aria-label="Coordinator 记录" aria-live="polite"></section>
         <div id="write"></div>
       </div>
     </main>
     <div class="splitter" data-side="right" role="separator" tabindex="0" aria-orientation="vertical"
-      aria-label="调整子会话宽度" aria-controls="workers" title="拖动调整子会话，双击恢复"></div>
-    <aside id="workers" aria-label="子会话面板"></aside>
+      aria-label="调整子会话宽度" data-i18n-aria-label="调整子会话宽度" aria-controls="workers" title="拖动调整子会话，双击恢复" data-i18n-title="拖动调整子会话，双击恢复"></div>
+    <aside id="workers" aria-label="子会话面板" data-i18n-aria-label="子会话面板"></aside>
   </div>
   <dialog id="modal" aria-labelledby="dialog-title"></dialog>
   <div role="status" id="toast" hidden></div>

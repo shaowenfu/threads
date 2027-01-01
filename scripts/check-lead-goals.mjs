@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises'
 const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE||'playwright')
 const browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
 const origin='http://localhost:43174'
-const assets=['/style.css','/lead-goals.css','/lead-goals.js']
+const assets=['/style.css','/lead-goals.css','/lead-goals.js','/localization.js','/locale-en.js']
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/lead-goals.css">
 <div id="goals"></div><textarea id="main-draft" aria-label="主会话草稿">另一条未发送的主会话草稿</textarea>

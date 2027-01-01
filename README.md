@@ -22,12 +22,14 @@ Open [127.0.0.1:4317](http://127.0.0.1:4317). Keep the service running while you
 
 The **Threads Desktop** preview is optional. Linux x64 includes a local workbench and can also reuse a compatible running service. The Windows x64 client connects to an existing WSL workbench. Desktop clients require a compatible service. Upgrade older services before connecting, and back up your data first. Preview archives are unsigned. Verify the matching SHA-256 checksum and keep the extracted directory together. [Desktop setup and limits](docs/desktop.md) · [Backup and recovery](docs/backup.zh-CN.md)
 
+**Interface language** · Choose **中文 / English** on the welcome screen, in **设置 → 界面语言** (Settings → Interface language), or in the desktop menu. Threads remembers your choice on this device. Project names, messages, code and model replies stay in their original language.
+
 ## Try a first task
 
-1. Choose **新建项目** and start with an empty project. Open **设置自建 Coordinator**, connect OpenRouter or sign in to ChatGPT, and select a model available to your account.
-2. For chat only, save without selecting a member and start talking to the Coordinator. To try a dispatch, install and sign in to one executor as the Linux or WSL user running the service. Select that agent, choose **逐项确认** for per-task approval, review the consent and save.
+1. Choose **New project** and start with an empty project. Open **Set up a dedicated Coordinator**, connect OpenRouter or sign in to ChatGPT, and select a model available to your account.
+2. For chat only, save without selecting a member and start talking to the Coordinator. To try a dispatch, install and sign in to one executor as the Linux or WSL user running the service. Select that agent, choose **Confirm each task** for per-task approval, review the consent and save.
 3. Ask for a text review with a clear deliverable. Try “Propose a member task to write a checklist for checking the date, confirming the owner, and recording the result. Ask me before starting.”
-4. When the proposal arrives, open **项目简报 → 派单详情**, check the task and choose **启动**. Read the member's progress and full reply in the right pane. Use **回复此问题** if the member asks for a decision. Review the result before accepting it.
+4. When the proposal arrives, open **Project brief → Dispatch details**, check the task and choose **Start**. Read the member's progress and full reply in the right pane. Use **Answer this question** if the member asks for a decision. Review the result before accepting it.
 
 ## Desktop and CLI adapters
 

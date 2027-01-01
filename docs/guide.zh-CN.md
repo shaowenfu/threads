@@ -4,6 +4,8 @@
 
 Threads 希望把 Claude Code Projects 的 Project Coordinator 体验带给不同的本地编程工具。告诉主会话你的目标，多位成员各自工作时，你仍能继续交流，也能进入成员会话查看依据。
 
+首次使用可点「中文 / English」，也能从「设置 → 界面语言」或桌面菜单切换。界面会重新加载，选择只保存在本机浏览器或桌面客户端。切换前请先处理待发图片并结束听写。项目名、聊天正文、代码及模型设置保持原样，听写仍使用本机中文语音包。部分上游报错按原文显示。
+
 **[桌面预览](desktop.zh-CN.md)** · Linux x64 内置 Node 24 和 SQLite 工作台。Windows x64 连接已运行的 WSL 工作台，默认端口 4317。可在 [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) 查看构建。预览包尚未签名，请核对 SHA-256 并保留完整解压目录。
 
 升级前请[备份工作台数据库和粘贴图片](backup.zh-CN.md)，另行保留原数据目录、工作副本和项目文件。桌面端登录订阅时，在本机确认后由系统浏览器继续。

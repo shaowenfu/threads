@@ -1,19 +1,64 @@
 import {app, BrowserWindow, dialog, Menu, session, shell} from 'electron'
 import {loginHandler} from './login.mjs'
+import {readFileSync, renameSync, writeFileSync} from 'node:fs'
 import {join} from 'node:path'
+import {desktopMenus, desktopText, isLanguage} from './language.mjs'
 import {allowRequest, connect, probe, workbenchOrigin} from './workbench.mjs'
 
 app.enableSandbox()
 let window, owned, quitting = false
+let language = 'zh-CN'
+const text = (message, ...values) => desktopText(language, message, ...values)
+const preferencePath = () => join(app.getPath('userData'), 'interface-language')
 
-function protect(contents, origin, disconnected) {
+function loadLanguage() {
+  try {
+    const stored = readFileSync(preferencePath(), 'utf8')
+    if (isLanguage(stored)) language = stored
+  } catch { /* A fresh desktop install uses Chinese. */ }
+}
+
+function rememberLanguage(value) {
+  if (!isLanguage(value) || value === language) return
+  language = value
+  try {
+    const path = preferencePath()
+    const temporary = path + '.' + process.pid
+    writeFileSync(temporary, value, {flag: 'wx', mode: 0o600})
+    renameSync(temporary, path)
+  } catch { /* A storage failure should not stop the workbench. */ }
+}
+
+function menuFor(contents, origin) {
+  const items = desktopMenus(language, value => {
+    if (!contents.isDestroyed() && contents.getURL() === origin + '/') {
+      contents.send('threads:request-language', value)
+      // Keep the checked item accurate if the page needs to keep a draft.
+      menuFor(contents, origin)
+    }
+  })
+  Menu.setApplicationMenu(Menu.buildFromTemplate(items))
+}
+
+function protect(contents, origin, disconnected, languageChanged) {
+  contents.ipc.on('threads:remember-language', (event, value, reload) => {
+    if (contents.isDestroyed() || event.sender !== contents || event.senderFrame !== contents.mainFrame ||
+        event.senderFrame?.url !== origin + '/' || !isLanguage(value)) return
+    if (value !== language) {
+      rememberLanguage(value)
+      languageChanged()
+    }
+    // The desktop blocks page-initiated navigation. Reload the verified
+    // workbench from the native side only when the renderer accepted a change.
+    if (reload === true) contents.reload()
+  })
   contents.ipc.handle('threads:begin-login', loginHandler({
     contents, origin, disconnected,
     async confirm() {
       const {response} = await dialog.showMessageBox(window, {
-        message: '在系统浏览器中登录 ChatGPT？',
-        detail: '仅打开 ' + origin + ' 的一次性登录入口。请在浏览器中核对账号并完成授权。',
-        buttons: ['取消', '继续登录'], cancelId: 0, defaultId: 0, noLink: true
+        message: text('在系统浏览器中登录 ChatGPT？'),
+        detail: text('仅打开 {0} 的一次性登录入口。请在浏览器中核对账号并完成授权。', origin),
+        buttons: [text('取消'), text('继续登录')], cancelId: 0, defaultId: 0, noLink: true
       })
       return response === 1
     },
@@ -48,8 +93,8 @@ function protect(contents, origin, disconnected) {
   contents.setWindowOpenHandler(({url}) => {
     if (url === 'about:blank') {
       void dialog.showMessageBox(window, {
-        message: '请在系统浏览器中登录 ChatGPT',
-        detail: '访问 ' + origin + '，在同一个工作台中完成登录，然后返回桌面版继续。桌面版不会打开外部页面。'
+        message: text('请在系统浏览器中登录 ChatGPT'),
+        detail: text('访问 {0}，在同一个工作台中完成登录，然后返回桌面版继续。桌面版不会打开外部页面。', origin)
       })
     }
     return {action: 'deny'}
@@ -57,29 +102,31 @@ function protect(contents, origin, disconnected) {
 }
 
 async function start() {
-  const origin = workbenchOrigin(process.env.THREADS_DESKTOP_PORT)
+  loadLanguage()
+  const origin = workbenchOrigin(process.env.THREADS_DESKTOP_PORT, language)
   const network = session.fromPartition('persist:workbench')
   await network.setProxy({mode: 'direct'})
   while (!quitting) {
     try {
-      owned = await connect(origin, join(process.resourcesPath, 'workbench'))
+      owned = await connect(origin, join(process.resourcesPath, 'workbench'), process.platform, language)
       break
     } catch (error) {
       const {response} = await dialog.showMessageBox({
-        type: 'warning', message: '未连接到 Threads', detail: error.message,
-        buttons: ['重试', '退出'], cancelId: 1
+        type: 'warning', message: text('未连接到 Threads'), detail: error.message,
+        buttons: [text('重试'), text('退出')], cancelId: 1
       })
       if (response !== 0) return app.quit()
     }
   }
   if (quitting) return owned?.close()
-  const title = 'Threads · ' + (owned ? '内置服务' : '已连接') + ' · ' + origin
-  Menu.setApplicationMenu(null)
+  const title = (offline = false) => 'Threads · ' +
+    text(offline ? '已断开，请恢复原工作台' : owned ? '内置服务' : '已连接') + ' · ' + origin
   window = new BrowserWindow({
-    title, width: 1440, height: 930, minWidth: 680, minHeight: 500,
+    title: title(), width: 1440, height: 930, minWidth: 680, minHeight: 500,
     icon: join(app.getAppPath(), 'icon.png'),
     webPreferences: {
       preload: join(app.getAppPath(), 'preload.cjs'),
+      additionalArguments: ['--threads-language=' + language],
       session: network, sandbox: true, nodeIntegration: false, contextIsolation: true,
       webSecurity: true, webviewTag: false, navigateOnDragDrop: false, devTools: false
     }
@@ -90,19 +137,24 @@ async function start() {
   // Preserve the current page and drafts on transient disconnects. Never
   // switch an open window from an external service to a new local database.
   let offline = false, stopped = false
-  protect(contents, origin, () => quitting || offline || stopped)
+  const languageChanged = () => {
+    menuFor(contents, origin)
+    window.setTitle(title(offline || stopped))
+  }
+  menuFor(contents, origin)
+  protect(contents, origin, () => quitting || offline || stopped, languageChanged)
   const monitor = setInterval(async () => {
     if (stopped) return
     const ready = await probe(origin) === 'ready'
     if (quitting || window.isDestroyed() || offline === !ready) return
     offline = !ready
-    window.setTitle(ready ? title : 'Threads · 已断开，请恢复原工作台 · ' + origin)
+    window.setTitle(title(offline))
   }, 4000)
   window.once('closed', () => clearInterval(monitor))
   owned?.exited.then(() => {
     if (quitting || window.isDestroyed()) return
     stopped = true
-    dialog.showErrorBox('Threads 内置服务已退出', '请先复制未发送的草稿，再关闭并重新打开桌面版。')
+    dialog.showErrorBox(text('Threads 内置服务已退出'), text('请先复制未发送的草稿，再关闭并重新打开桌面版。'))
   })
   await window.loadURL(origin + '/')
 }
@@ -124,7 +176,7 @@ if (!app.requestSingleInstanceLock()) {
     void owned.close().then(() => { owned = null; app.quit() })
   })
   app.whenReady().then(start).catch(() => {
-    dialog.showErrorBox('Threads 启动失败', '请检查 THREADS_DESKTOP_PORT 和本机工作台版本。')
+    dialog.showErrorBox(text('Threads 启动失败'), text('请检查 THREADS_DESKTOP_PORT 和本机工作台版本。'))
     app.quit()
   })
 }

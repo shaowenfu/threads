@@ -1,3 +1,4 @@
+import {translate} from './localization.js'
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 })[character])
@@ -68,7 +69,7 @@ const writingBlock = {
     return {type: 'writingBlock', raw: match[0], title, tokens: this.lexer.blockTokens(match[2], [])}
   },
   renderer(token) {
-    return `<section class="writing-block"><div class="writing-title">${escapeHtml(token.title || '文稿')}</div><div class="writing-content">${this.parser.parse(token.tokens)}</div></section>`
+    return `<section class="writing-block"><div class="writing-title">${escapeHtml(token.title || translate("文稿"))}</div><div class="writing-content">${this.parser.parse(token.tokens)}</div></section>`
   }
 }
 
@@ -93,14 +94,14 @@ function markdown(text, images, inBody) {
       return url ? externalLink(url, label, token.title) : label
     },
     image(token) {
-      const label = token.text || '图片'
+      const label = token.text || translate("图片")
       const local = mediaUrl(Object.hasOwn(images, token.href) && images[token.href])
       if (local) {
         inBody.add(local)
         return `<img src="${local}" alt="${escapeHtml(label)}">`
       }
       const external = externalUrl(token.href)
-      return external ? externalLink(external, escapeHtml(label), '打开外部图片') : escapeHtml(label)
+      return external ? externalLink(external, escapeHtml(label), translate("打开外部图片")) : escapeHtml(label)
     }
   }
   const parser = new globalThis.marked.Marked({gfm: true, breaks: true, renderer, extensions: [displayMath, inlineMath, tightLabel, writingBlock]})
@@ -112,7 +113,7 @@ function copyButton(action, label) {
   button.type = 'button'
   button.className = 'code-copy'
   button.dataset.action = action
-  button.textContent = '复制'
+  button.textContent = translate("复制")
   button.setAttribute('aria-label', label)
   return button
 }
@@ -160,8 +161,8 @@ export function renderMessage(message) {
     const toolbar = document.createElement('div')
     toolbar.className = 'code-toolbar'
     const caption = document.createElement('span')
-    caption.textContent = language || '代码'
-    toolbar.append(caption, copyButton('copy-code', '复制代码'))
+    caption.textContent = language || translate("代码")
+    toolbar.append(caption, copyButton('copy-code', translate("复制代码")))
     pre.replaceWith(frame)
     frame.append(toolbar, pre)
     pre.tabIndex = 0
@@ -169,7 +170,7 @@ export function renderMessage(message) {
 
   for (const block of content.querySelectorAll('.writing-block')) {
     const title = block.querySelector('.writing-title')
-    title.append(copyButton('copy-writing', '复制文稿'))
+    title.append(copyButton('copy-writing', translate("复制文稿")))
   }
 
   for (const table of content.querySelectorAll('table')) {
@@ -187,7 +188,7 @@ export function renderMessage(message) {
     const image = document.createElement('img')
     image.loading = 'lazy'
     image.src = url
-    image.alt = attachment.alt || '图片'
+    image.alt = attachment.alt || translate("图片")
     content.append(image)
   }
 
@@ -200,7 +201,7 @@ export function renderMessage(message) {
     preview.type = 'button'
     preview.className = 'image-button'
     preview.dataset.action = 'preview-image'
-    preview.setAttribute('aria-label', `放大图片 ${image.alt}`)
+    preview.setAttribute('aria-label', translate("放大图片 {0}", image.alt))
     image.replaceWith(preview)
     preview.append(image)
   }

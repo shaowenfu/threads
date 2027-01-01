@@ -1,9 +1,10 @@
+import {translate,translateApiError} from './localization.js'
 // A native browser file picker cannot give the WSL server an absolute path.
 // Browse through the same-origin workbench instead. Only directory names cross the wire.
 async function loadList(endpoint, query = {}) {
   const r = await fetch('/api/' + endpoint + '?' + new URLSearchParams(query), {cache: 'no-store'})
   const result = await r.json()
-  if (!r.ok) throw Error(result.error || '列表暂时不可用，请手动输入。')
+  if (!r.ok) throw Error(translateApiError(result.error, translate("列表暂时不可用，请手动输入。")))
   return result
 }
 
@@ -16,17 +17,17 @@ function directoryPicker(form, chooseName, esc, icon) {
     const serial = ++sequence
     box.hidden = false
     browse.setAttribute('aria-expanded', 'true')
-    box.innerHTML = '<p role="status">正在读取目录…</p>'
+    box.innerHTML = `<p role="status">${translate("正在读取目录…")}</p>`
     try {
       const listing = await loadList('directories', at ? {path:at} : {})
       if (serial !== sequence || !box.isConnected) return
       box.innerHTML = `<div class="line folder-current">
-        <button type="button" aria-label="上一级" title="上一级" ${listing.parent ? '' : 'disabled'}>${icon('back')}</button>
+        <button type="button" aria-label="${translate("上一级")}" title="${translate("上一级")}" ${listing.parent ? '' : 'disabled'}>${icon('back')}</button>
         <span title="${esc(listing.path)}">${esc(listing.path)}</span></div>
         <div class="folder-list">${listing.entries.map(({name}) =>
           `<button type="button">${icon('folder')}<span class="truncate">${esc(name)}</span></button>`).join('') ||
-          '<p>没有可选的子目录</p>'}</div>
-        <div class="line folder-actions"><button type="button" class="secondary">选择此目录</button></div>`
+          `<p>${translate("没有可选的子目录")}</p>`}</div>
+        <div class="line folder-actions"><button type="button" class="secondary">${translate("选择此目录")}</button></div>`
       box.querySelector('.folder-current button').onclick = () => open(listing.parent)
       box.querySelectorAll('.folder-list button').forEach((button,i) => {
         button.onclick = () => open(listing.entries[i].path)
@@ -39,7 +40,7 @@ function directoryPicker(form, chooseName, esc, icon) {
       }
     } catch (error) {
       if (serial !== sequence || !box.isConnected) return
-      box.innerHTML = `<p role="alert">${esc(error.message)}</p><button class="secondary" type="button">返回主目录</button>`
+      box.innerHTML = `<p role="alert">${esc(error.message)}</p><button class="secondary" type="button">${translate("返回主目录")}</button>`
       box.querySelector('button').onclick = () => open()
     }
   }
@@ -57,36 +58,36 @@ function directoryPicker(form, chooseName, esc, icon) {
 
 export function projectDialog(project, {dialog, modal, change, select, icon, esc, notify}) {
   const edit = !!project
-  const title = edit ? '项目设置' : '新建项目'
-  const sources = [['empty','plus','空白项目'],['local','folder','本机目录'],['github','branch','GitHub']]
+  const title = edit ? translate("项目设置") : translate("新建项目")
+  const sources = [['empty','plus',translate("空白项目")],['local','folder',translate("本机目录")],['github','branch','GitHub']]
   const body = `
-    ${edit ? '' : `<div class="project-sources" role="group" aria-label="项目来源">
+    ${edit ? '' : `<div class="project-sources" role="group" aria-label="${translate("项目来源")}">
       ${sources.map(([value,symbol,label])=>`<button type="button" data-source="${value}">${icon(symbol)}${label}</button>`).join('')}
     </div>`}
     <div class="github-source" hidden>
-      <label for="repo-input">GitHub 仓库</label>
-      <input type="text" name="repository" id="repo-input" placeholder="所有者/仓库名 或 GitHub 仓库链接" maxlength="360" autocomplete="off" spellcheck="false">
+      <label for="repo-input">${translate("GitHub 仓库")}</label>
+      <input type="text" name="repository" id="repo-input" placeholder="${translate("所有者/仓库名 或 GitHub 仓库链接")}" maxlength="360" autocomplete="off" spellcheck="false">
       <div class="repo-list"></div>
     </div>
     <div class="project-location">
-      <label for="project-path">本机目录</label>
+      <label for="project-path">${translate("本机目录")}</label>
       <div class="line">
         <input name="path" type="text" id="project-path" value="${esc(project?.path)}"
-          maxlength="4096" placeholder="输入本机绝对路径" autocomplete="off" spellcheck="false">
-        <button type="button" class="secondary" data-browse aria-expanded="false">${icon('folder')}浏览</button>
+          maxlength="4096" placeholder="${translate("输入本机绝对路径")}" autocomplete="off" spellcheck="false">
+        <button type="button" class="secondary" data-browse aria-expanded="false">${translate("{0}浏览", icon('folder'))}</button>
       </div>
       <div class="folder-picker" hidden></div>
     </div>
     <p class="source-note"></p>
-    <label>项目名称<input name="name" maxlength="200" value="${esc(project?.name)}" required placeholder="给项目起个名字" autocomplete="off"></label>
+    <label>${translate("项目名称")}<input name="name" maxlength="200" value="${esc(project?.name)}" required placeholder="${translate("给项目起个名字")}" autocomplete="off"></label>
     <details class="project-extra"${edit?' open':''}>
-      <summary>环境设置</summary>
-      <label>环境标签<input name="environment" maxlength="100" value="${esc(project?.environment)}" placeholder="默认使用本机环境"></label>
+      <summary>${translate("环境设置")}</summary>
+      <label>${translate("环境标签")}<input name="environment" maxlength="100" value="${esc(project?.environment)}" placeholder="${translate("默认使用本机环境")}"></label>
     </details>`
-  dialog(title, body, edit ? '保存' : '创建项目', async fields => {
+  dialog(title, body, edit ? translate("保存") : translate("创建项目"), async fields => {
     const fromGit = form.dataset.source === 'github'
     const previous = submit.textContent
-    if (fromGit) submit.textContent = '正在克隆…'
+    if (fromGit) submit.textContent = translate("正在克隆…")
     const controls = [...form.querySelectorAll('button:not([type=submit]),input')].filter(el=>!el.disabled)
     controls.forEach(el=>{el.disabled=true})
     try {
@@ -94,7 +95,7 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
         {name:fields.name,environment:fields.environment,path:fields.path || '',projectId:project?.id,
           ...(fromGit ? {repository:fields.repository} : {})})
       if (!edit && form.isConnected && modal.open) select(id)
-      else if (!edit) notify('已创建项目「'+fields.name+'」')
+      else if (!edit) notify(translate("已创建项目「")+fields.name+'」')
     } finally {
       submit.textContent = previous
       controls.forEach(el=>{el.disabled=false})
@@ -119,7 +120,7 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
     const options = repos.filter(value=>value.toLowerCase().includes(term) && value.toLowerCase()!==term)
     repoList.innerHTML = repos.length ? options.map(value=>
       `<button type="button">${icon('branch')}<span class="truncate">${esc(value)}</span></button>`).join('')
-      : '<p>未读取到仓库列表。可直接粘贴链接，私有仓库需要本机已获访问权限。</p>'
+      : `<p>${translate("未读取到仓库列表。可直接粘贴链接，私有仓库需要本机已获访问权限。")}</p>`
     repoList.querySelectorAll('button').forEach((button,i)=>{
       button.onclick=()=>{
         repository.value=options[i]
@@ -137,20 +138,20 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
     form.querySelectorAll('button[data-source]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.source===value)))
     form.querySelector('.github-source').hidden=!github
     form.querySelector('.project-location').hidden=empty
-    form.querySelector('label[for=project-path]').textContent=github?'克隆到（父目录，可留空）':'本机目录'
+    form.querySelector('label[for=project-path]').textContent=github?translate("克隆到（父目录，可留空）"):translate("本机目录")
     repository.disabled=!github
     repository.required=github
     path.disabled=empty
     path.required=!edit && value==='local'
-    path.placeholder=github?'自动分配私有目录':'输入本机绝对路径'
+    path.placeholder=github?translate("自动分配私有目录"):translate("输入本机绝对路径")
     path.value=locations[value]||''
     form.querySelector('.error').textContent=''
-    form.querySelector('.source-note').textContent=edit?'更换目录会解除此项目的会话绑定。'
-      :github?'创建时克隆到新的子目录，保留已有文件。'
-      :empty?'创建 Coordinator 时自动分配本机目录。':'使用已有的本机目录，开发任务会读取已提交的代码。'
+    form.querySelector('.source-note').textContent=edit?translate("更换目录会解除此项目的会话绑定。")
+      :github?translate("创建时克隆到新的子目录，保留已有文件。")
+      :empty?translate("创建 Coordinator 时自动分配本机目录。"):translate("使用已有的本机目录，开发任务会读取已提交的代码。")
     closePicker()
     if (github && !repos) {
-      repoList.innerHTML='<p role="status">正在读取本机 GitHub 账户的仓库…</p>'
+      repoList.innerHTML=`<p role="status">${translate("正在读取本机 GitHub 账户的仓库…")}</p>`
       loadList('github-repos').then(result=>{repos=result.repos;showRepos()}).catch(()=>{repos=[];showRepos()})
     }
     chooseName(github?repository.value:path.value)
@@ -166,16 +167,16 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
     const remove=document.createElement('button')
     remove.type='button'
     remove.className='delete-link'
-    remove.textContent='删除项目'
+    remove.textContent=translate("删除项目")
     form.querySelector('footer').prepend(remove)
     remove.onclick=()=>{
-      dialog('删除项目',`<p class="delete-warning">将从 Threads 删除「<strong>${esc(project.name)}</strong>」的聊天记录、成员绑定、任务和共享资料。此操作无法撤销。</p>
-        <p>本机项目文件、任务副本、原软件中的对话和 GitHub 仓库都会保留。</p>
-        <label>输入项目名称 <strong>${esc(project.name)}</strong> 确认删除<input name="name" required autocomplete="off"></label>`,
-        '确认删除',async fields=>{
-          if (fields.name!==project.name) throw Error('请完整输入项目名称。')
+      dialog(translate("删除项目"),`<p class="delete-warning">${translate("将从 Threads 删除「")}<strong>${esc(project.name)}</strong>${translate("」的聊天记录、成员绑定、任务和共享资料。此操作无法撤销。")}</p>
+        <p>${translate("本机项目文件、任务副本、原软件中的对话和 GitHub 仓库都会保留。")}</p>
+        <label>${translate("输入项目名称")} <strong>${esc(project.name)}</strong> ${translate("确认删除")}<input name="name" required autocomplete="off"></label>`,
+        translate("确认删除"),async fields=>{
+          if (fields.name!==project.name) throw Error(translate("请完整输入项目名称。"))
           await change('deleteProject',{name:fields.name},project.id)
-          notify('项目记录已删除，原文件已保留。')
+          notify(translate("项目记录已删除，原文件已保留。"))
         })
       modal.className='project-dialog confirm-delete'
     }
@@ -184,7 +185,7 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
 
 export function inviteDialog(project,options) {
   const {dialog,modal,esc}=options
-  dialog('邀请已有会话',`<div class="invite-picker"><p>加入「${esc(project.name)}」后沿用原对话。邀请不会发送消息。</p></div>`)
+  dialog(translate("邀请已有会话"),`<div class="invite-picker"><p>${translate("加入「{0}」后沿用原对话。邀请不会发送消息。", esc(project.name))}</p></div>`)
   modal.className='project-dialog'
   residentMembers(modal.querySelector('.invite-picker'),project,options,true)
 }
@@ -196,17 +197,17 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
   const original=project.coordinationVersion===5 ? project.lead?.handoff : undefined
   const panel=document.createElement('section')
   panel.className='project-extra resident-members'
-  panel.innerHTML=`<strong>常驻成员</strong>
-    <p>保留原会话上下文，重启后自动重连。邀请和解除立即生效。</p>
-    ${original?`<p>原 Codex「${esc(original.name)}」${original.role==='coordinator'?'正临时担任主会话':original.managed?'保留原托管会话':'保留为常驻成员'}。请从主栏切换其角色。</p>`:''}
+  panel.innerHTML=`<strong>${translate("常驻成员")}</strong>
+    <p>${translate("保留原会话上下文，重启后自动重连。邀请和解除立即生效。")}</p>
+    ${original?`<p>${translate("原 Codex「{0}」{1}。请从主栏切换其角色。", esc(original.name), original.role==='coordinator'?translate("正临时担任主会话"):original.managed?translate("保留原托管会话"):translate("保留为常驻成员"))}</p>`:''}
     ${members.map(t=>`<div class="line"><span class="truncate" title="${esc(t.sessionId)}">${names[t.provider]} · ${esc(t.sessionName)} · ${esc(t.sessionId.slice(-8))}</span>
-      <button type="button" class="secondary" data-release ${t.id===original?.threadId?'disabled title="此成员用于保留原 Codex 会话"':''}>解除</button></div>`).join('')}
-    <details><summary>邀请已有会话</summary>
+      <button type="button" class="secondary" data-release ${t.id===original?.threadId?`disabled title="${translate("此成员用于保留原 Codex 会话")}"`:''}>${translate("解除")}</button></div>`).join('')}
+    <details><summary>${translate("邀请已有会话")}</summary>
       <div class="line">${Object.entries(names).map(([key,name])=>`<button type="button" class="secondary" data-service="${key}">${name}</button>`).join('')}</div>
-      <input type="search" placeholder="搜索会话名称或 UUID" aria-label="搜索会话名称或 UUID" autocomplete="off" spellcheck="false">
+      <input type="search" placeholder="${translate("搜索会话名称或 UUID")}" aria-label="${translate("搜索会话名称或 UUID")}" autocomplete="off" spellcheck="false">
       <p class="scope"></p>
       <div class="repo-list" role="status"></div>
-      <button type="button" class="secondary" data-manual hidden>按完整 UUID 邀请</button>
+      <button type="button" class="secondary" data-manual hidden>${translate("按完整 UUID 邀请")}</button>
     </details><p role="alert"></p>`
   const details=panel.querySelector('details')
   if (standalone) {
@@ -223,11 +224,11 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
   async function commit(provider,sessionId,member) {
     if (busy || submit?.disabled || member && member.id===original?.threadId) return
     if (!standalone && ['path','name','environment'].some(k=>form.elements[k].value!==form.elements[k].defaultValue)) {
-      error.textContent='请先保存项目设置，再管理成员。'
+      error.textContent=translate("请先保存项目设置，再管理成员。")
       return
     }
-    if (!sessionId) {error.textContent='请输入原会话编号。';return}
-    if (member && !confirm('解除与「'+member.sessionName+'」的绑定并撤回未发消息？原会话和已保存记录会保留。')) return
+    if (!sessionId) {error.textContent=translate("请输入原会话编号。");return}
+    if (member && !confirm(translate("解除与「")+member.sessionName+translate("」的绑定并撤回未发消息？原会话和已保存记录会保留。"))) return
     busy=true
     if (submit) submit.disabled=true
     try {
@@ -237,7 +238,7 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
         modal.close()
         if (!member) select(project.id,id,true)
       }
-      notify(member?'已解除绑定，记录已保留。':'已加入常驻成员')
+      notify(member?translate("已解除绑定，记录已保留。"):translate("已加入常驻成员"))
     } catch (e) {error.textContent=e.message}
     finally {busy=false;if (submit) submit.disabled=false}
   }
@@ -251,21 +252,21 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
     manual.hidden=provider!=='antigravity' || !uuid || !!data?.sessions.some(s=>s.id===q)
     if (!data) return
     if (uuid && provider==='codex-desktop' && q===project.coordinator?.id) {
-      list.textContent='该会话已经是本项目的 Coordinator，不能同时担任子会话。'
+      list.textContent=translate("该会话已经是本项目的 Coordinator，不能同时担任子会话。")
       return
     }
     if (uuid && members.some(m=>m.sessionId===q)) {
-      list.textContent='该会话已经加入本项目。'
+      list.textContent=translate("该会话已经加入本项目。")
       return
     }
     if (uuid && provider==='codex-desktop' && !data.sessions.some(s=>s.id===q)) {
-      list.textContent='Codex Desktop 未在当前目录列出该编号。请核对目录，并确认是未归档的独立对话。'
+      list.textContent=translate("Codex Desktop 未在当前目录列出该编号。请核对目录，并确认是未归档的独立对话。")
       return
     }
     const matches=data.sessions.filter(s=>s.id!==project.coordinator?.id && !members.some(m=>m.sessionId===s.id)
       && (!q || s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)))
-    list.innerHTML=matches.map(s=>`<button type="button" title="${esc(s.id)}"><span><b class="truncate">${esc(s.name)}</b><small>${esc(s.id)}</small></span>邀请</button>`).join('') ||
-      (data.connected===false?'请先打开 Antigravity 并连接工作台。':q?'没找到可邀请的会话，请核对来源和编号。':'当前范围内没有可邀请的会话。')
+    list.innerHTML=matches.map(s=>`<button type="button" title="${esc(s.id)}"><span><b class="truncate">${esc(s.name)}</b><small>${esc(s.id)}</small></span>${translate("邀请")}</button>`).join('') ||
+      (data.connected===false?translate("请先打开 Antigravity 并连接工作台。"):q?translate("没找到可邀请的会话，请核对来源和编号。"):translate("当前范围内没有可邀请的会话。"))
     list.querySelectorAll('button').forEach((b,i)=>{b.onclick=()=>commit(provider,matches[i].id)})
   }
   manual.onclick=()=>commit(provider,search.value.trim())
@@ -277,9 +278,9 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
     data=undefined
     for (const b of panel.querySelectorAll('[data-service]')) b.setAttribute('aria-pressed',String(b===button))
     const codex=provider==='codex-desktop'
-    panel.querySelector('.scope').textContent=codex?'当前项目目录中的 Codex Desktop 对话，含未加入 Threads 的会话。':'当前 Antigravity 连接可见的对话。列表未显示时可粘贴完整 UUID。'
+    panel.querySelector('.scope').textContent=codex?translate("当前项目目录中的 Codex Desktop 对话，含未加入 Threads 的会话。"):translate("当前 Antigravity 连接可见的对话。列表未显示时可粘贴完整 UUID。")
     error.textContent=''
-    list.textContent='正在查找已有会话…'
+    list.textContent=translate("正在查找已有会话…")
     search.focus()
     render()
     try {
@@ -298,24 +299,24 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
 export function memberOperation(project,thread,managed,busy=false) {
   const id=thread.id
   const restore=thread.status==='done'
-  const label=restore?'恢复':'归档'
+  const label=restore?translate("恢复"):translate("归档")
   const blocked=reason=>({label,reason})
-  if(project.lead?.handoff?.threadId===id) return blocked('原主会话由项目切换功能管理')
+  if(project.lead?.handoff?.threadId===id) return blocked(translate("原主会话由项目切换功能管理"))
   const orders=project.coordination?.orders || []
   const order=managed && orders.findLast(o=>o.threadId===id && o.messageId)
   if(managed && (!project.lead?.active || !order || order.conversation!==project.lead.conversation ||
-      order.job.mode==='desktop' || order.job.agent!==thread.provider)) return blocked('当前主会话无管理权限')
+      order.job.mode==='desktop' || order.job.agent!==thread.provider)) return blocked(translate("当前主会话无管理权限"))
   if(!restore) {
-    if(busy || thread.sessionStatus==='active' || thread.lastDelivery==='running' || thread.lifecycle==='working') return blocked('执行中或有消息排队')
-    if(thread.lifecycle && thread.lifecycle!=='idle') return blocked(thread.lifecycleReason || '请先处理待答问题或阻塞')
-    if(thread.lastDelivery==='unknown') return blocked('请先核对中断回执')
+    if(busy || thread.sessionStatus==='active' || thread.lastDelivery==='running' || thread.lifecycle==='working') return blocked(translate("执行中或有消息排队"))
+    if(thread.lifecycle && thread.lifecycle!=='idle') return blocked(thread.lifecycleReason || translate("请先处理待答问题或阻塞"))
+    if(thread.lastDelivery==='unknown') return blocked(translate("请先核对中断回执"))
     if(project.brief?.tasks?.some(t=>t.threadId===id && t.status!=='accepted') ||
         orders.some(o=>(o.threadId===id || o.job.member===id) && !['accepted','withdrawn','cancelled'].includes(o.status)))
-      return blocked('请先处理未完成任务或验收交付')
+      return blocked(translate("请先处理未完成任务或验收交付"))
     if(managed && (order.verdict!=='accepted' || order.stale || order.basisChanged || !thread.confirmed))
-      return blocked('请先核对成员身份和最新验收')
+      return blocked(translate("请先核对成员身份和最新验收"))
     if(order && orders.some(o=>o.conversation===order.conversation && o.job.after?.includes(order.key) &&
-        !['accepted','withdrawn','cancelled'].includes(o.status))) return blocked('依赖任务尚未结束')
+        !['accepted','withdrawn','cancelled'].includes(o.status))) return blocked(translate("依赖任务尚未结束"))
   }
   return managed
     ? {label,type:restore?'restore':'archive',fields:{id:order.id,messageId:order.messageId,confirm:true}}
@@ -326,15 +327,15 @@ export function memberOperation(project,thread,managed,busy=false) {
 export function memberButton(thread,operation,esc,compact=false) {
   const {label,reason}=operation
   return `<button type="button" class="secondary member-status-action" data-action="member-status"
-    data-id="${esc(thread.id)}" aria-haspopup="dialog" aria-label="${label}「${esc(thread.title)}」"
+    data-id="${esc(thread.id)}" aria-haspopup="dialog" aria-label="${translate("{0}「{1}」",label,esc(thread.title))}"
     ${reason?`disabled title="${esc(reason)}" aria-description="${esc(reason)}"`:''}>${label}</button>${reason && !compact?`<small class="member-status-reason">${esc(reason)}</small>`:''}`
 }
 
 const changingMembers=new Set()
 export async function submitMemberOperation(id,expected,current,send) {
-  if(changingMembers.has(id)) throw Error('正在处理该会话，请稍候。')
+  if(changingMembers.has(id)) throw Error(translate("正在处理该会话，请稍候。"))
   if(!current || current.reason || JSON.stringify(current)!==JSON.stringify(expected))
-    throw Error(current?.reason || '会话或权限已变化，请关闭后重新核对。')
+    throw Error(current?.reason || translate("会话或权限已变化，请关闭后重新核对。"))
   changingMembers.add(id)
   try {
     await send(expected.type,expected.fields)

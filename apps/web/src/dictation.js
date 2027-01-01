@@ -1,19 +1,20 @@
+import {translate} from './localization.js'
 const language='zh-CN'
 const localOptions=()=>({langs:[language],processLocally:true})
-const unavailable='浏览器未确认中文本地听写可用。'
-const liveMessages={listening:'正在本地听写。',stopping:'正在等待最后的听写结果。'}
+const unavailable=translate("浏览器未确认中文本地听写可用。")
+const liveMessages={listening:translate("正在本地听写。"),stopping:translate("正在等待最后的听写结果。")}
 const errors=new Map([
-  ['not-allowed','浏览器未允许使用麦克风。'],
-  ['NotAllowedError','浏览器未允许使用麦克风。'],
-  ['SecurityError','当前页面无法使用麦克风。'],
-  ['audio-capture','无法使用麦克风。'],
-  ['NotFoundError','未找到可用的麦克风。'],
-  ['NotReadableError','无法读取麦克风。'],
-  ['no-speech','没有检测到语音。'],
+  ['not-allowed',translate("浏览器未允许使用麦克风。")],
+  ['NotAllowedError',translate("浏览器未允许使用麦克风。")],
+  ['SecurityError',translate("当前页面无法使用麦克风。")],
+  ['audio-capture',translate("无法使用麦克风。")],
+  ['NotFoundError',translate("未找到可用的麦克风。")],
+  ['NotReadableError',translate("无法读取麦克风。")],
+  ['no-speech',translate("没有检测到语音。")],
   ['language-not-supported',unavailable],
   ['service-not-allowed',unavailable],
-  ['network','浏览器的本地听写服务已中断。'],
-  ['aborted','浏览器中断了本地听写。'],
+  ['network',translate("浏览器的本地听写服务已中断。")],
+  ['aborted',translate("浏览器中断了本地听写。")],
 ])
 
 function speechConstructor(win) {
@@ -59,8 +60,8 @@ export function createDictation({onChange,onText,win=window}) {
     release(session,!!error)
     if(text) onText(text)
     if(current || destroyed) return
-    if(error) publish('error',error+(text?' 已保留确认的文字。':''))
-    else publish('idle',text?'已将确认的文字放入草稿。':'没有识别到可放入草稿的文字。')
+    if(error) publish('error',error+(text?translate(" 已保留确认的文字。"):''))
+    else publish('idle',text?translate("已将确认的文字放入草稿。"):translate("没有识别到可放入草稿的文字。"))
   }
 
   function live(session) {
@@ -73,7 +74,7 @@ export function createDictation({onChange,onText,win=window}) {
     const session={phase:'checking',recognition:null,segments:[]}
     current=session
     installer=null
-    publish('checking','正在检查中文本地听写。')
+    publish('checking',translate("正在检查中文本地听写。"))
     if(current!==session) return
     let recognition
     try {
@@ -83,8 +84,8 @@ export function createDictation({onChange,onText,win=window}) {
       if(availability!=='available') {
         if(availability==='downloadable' && !installing && typeof Recognition.install==='function') installer=Recognition
         const preparing=availability==='downloading' || availability==='downloadable' && installing
-        const message=installer?'可下载本机中文语音包。浏览器可能需要联网。'
-          :preparing?'浏览器正在准备中文语音包，请稍后重试。':unavailable
+        const message=installer?translate("可下载本机中文语音包。浏览器可能需要联网。")
+          :preparing?translate("浏览器正在准备中文语音包，请稍后重试。"):unavailable
         finish(session,message)
         return
       }
@@ -114,9 +115,9 @@ export function createDictation({onChange,onText,win=window}) {
       if(session.phase==='checking') session.phase='listening'
       live(session)
     }
-    recognition.onerror=event=>finish(session,errors.get(event.error)??'本地听写未能完成。')
+    recognition.onerror=event=>finish(session,errors.get(event.error)??translate("本地听写未能完成。"))
     recognition.onend=()=>finish(session)
-    try {recognition.start()} catch(error) {finish(session,errors.get(error?.name)??'无法启动本地听写。')}
+    try {recognition.start()} catch(error) {finish(session,errors.get(error?.name)??translate("无法启动本地听写。"))}
   }
 
   async function install() {
@@ -127,7 +128,7 @@ export function createDictation({onChange,onText,win=window}) {
     const session={phase:'installing'}
     current=session
     installer=null
-    publish(session.phase,'浏览器正在准备本机中文语音包，可以继续发送文字。')
+    publish(session.phase,translate("浏览器正在准备本机中文语音包，可以继续发送文字。"))
     if(current!==session) return
     installing=true
     let installed=false
@@ -136,8 +137,8 @@ export function createDictation({onChange,onText,win=window}) {
     finally {installing=false}
     if(current!==session) return
     release(session,false)
-    if(installed) publish('idle','本机中文语音包已准备好，请再次点击开始听写。')
-    else publish('error','浏览器未能准备本机中文语音包。')
+    if(installed) publish('idle',translate("本机中文语音包已准备好，请再次点击开始听写。"))
+    else publish('error',translate("浏览器未能准备本机中文语音包。"))
   }
 
   function stop() {
@@ -147,15 +148,15 @@ export function createDictation({onChange,onText,win=window}) {
     session.phase='stopping'
     live(session)
     if(current!==session) return
-    session.stopTimer=setTimeout(()=>finish(session,'等待最后的听写结果超时。'),5000)
-    try {session.recognition.stop()} catch {finish(session,'无法正常结束本地听写。')}
+    session.stopTimer=setTimeout(()=>finish(session,translate("等待最后的听写结果超时。")),5000)
+    try {session.recognition.stop()} catch {finish(session,translate("无法正常结束本地听写。"))}
   }
 
   function cancel() {
     if(destroyed || (!current && !installer)) return
     installer=null
     if(current) release(current,true)
-    publish('idle','已取消本地听写。')
+    publish('idle',translate("已取消本地听写。"))
   }
 
   function destroy() {

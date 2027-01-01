@@ -1,3 +1,4 @@
+import {translate} from './localization.js'
 // Files come only from a user paste event. Keep image drafts and preview URLs
 // in this tab, under the exact destination key supplied by the composer.
 export const pictureLimits = Object.freeze({
@@ -5,7 +6,7 @@ export const pictureLimits = Object.freeze({
   bytes: 5 * 1024 * 1024,
   types: Object.freeze(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
 })
-export const pictureLimitMessage = '最多 4 张 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。'
+export const pictureLimitMessage = translate("最多 4 张 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。")
 
 export function clipboardImages(clipboard) {
   return [...clipboard?.files ?? []].filter(file => file.type?.startsWith('image/'))
@@ -15,7 +16,7 @@ export function encodePicture(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result).split(',')[1])
-    reader.onerror = () => reject(Error('无法读取图片，请重新粘贴。'))
+    reader.onerror = () => reject(Error(translate("无法读取图片，请重新粘贴。")))
     reader.onabort = reader.onerror
     reader.readAsDataURL(file)
   })
@@ -45,6 +46,7 @@ export function createPictureDrafts({createUrl, revokeUrl}) {
   return {
     list,
     count: key => list(key).length,
+    hasImages: () => drafts.size>0,
     add(key, entries) {
       const current = list(key)
       const seen = new Set(current.map(entry => entry.encoded))

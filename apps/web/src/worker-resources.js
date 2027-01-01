@@ -1,17 +1,18 @@
+import {language,translate} from './localization.js'
 const agentNames={
   'codex-cli':'Codex',
   'claude-cli':'Claude Code',
   'agy-cli':'Antigravity',
 }
 const availability={
-  available:'可用',
-  unavailable:'暂不可用',
-  rate_limited:'额度受限',
-  unknown:'状态未知',
+  available:translate("可用"),
+  unavailable:translate("暂不可用"),
+  rate_limited:translate("额度受限"),
+  unknown:translate("状态未知"),
 }
-const effortNames={none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高',ultra:'超高',persistent:'持续'}
-const resetFormat=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
-const numberFormat=new Intl.NumberFormat('zh-CN',{maximumFractionDigits:1})
+const effortNames={none:translate("无"),minimal:translate("极低"),low:translate("低"),medium:translate("中"),high:translate("高"),xhigh:translate("极高"),max:translate("最高"),ultra:translate("超高"),persistent:translate("持续")}
+const resetFormat=new Intl.DateTimeFormat(language,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+const numberFormat=new Intl.NumberFormat(language,{maximumFractionDigits:1})
 const rendered=new WeakMap()
 const effortsFor=values=>Array.isArray(values)
   ? [...new Set(values.slice(0,12).filter(value=>typeof value==='string' && /^[a-z][a-z0-9_-]{0,19}$/u.test(value) &&
@@ -75,55 +76,55 @@ function node(doc,tag,className,text) {
 
 function renderModels(doc,agent) {
   if (!agent.models.length) return node(doc,'p','worker-resource-note',
-    agent.source==='preset'?'暂无可显示的适配器预设。':agent.source==='catalog'?'本机模型目录当前没有可显示条目。':'模型目录未知。')
+    agent.source==='preset'?translate("暂无可显示的适配器预设。"):agent.source==='catalog'?translate("本机模型目录当前没有可显示条目。"):translate("模型目录未知。"))
   const details=node(doc,'details','worker-resource-models')
-  const name=agent.source==='catalog'?'本机模型目录':'适配器预设'
-  details.append(node(doc,'summary','',name+' · '+agent.models.length+' 项'+(agent.partial?'（部分）':'')))
+  const name=agent.source==='catalog'?translate("本机模型目录"):translate("适配器预设")
+  details.append(node(doc,'summary','',name+' · '+agent.models.length+translate(" 项")+(agent.partial?translate("（部分）"):'')))
   const list=node(doc,'ul')
   for(const model of agent.models) {
     const row=node(doc,'li')
     row.append(node(doc,'code','',model.id))
-    const properties=[model.isDefault?'目录默认':'',...model.efforts].filter(Boolean)
+    const properties=[model.isDefault?translate("目录默认"):'',...model.efforts].filter(Boolean)
     if (properties.length) row.append(node(doc,'small','',properties.join(' · ')))
     list.append(row)
   }
   details.append(list)
-  if (agent.source==='catalog') details.append(node(doc,'p','worker-resource-note','型号调用权限以客户端回执为准。'))
+  if (agent.source==='catalog') details.append(node(doc,'p','worker-resource-note',translate("型号调用权限以客户端回执为准。")))
   return details
 }
 
 function durationLabel(minutes) {
   if (!minutes) return ''
-  if (minutes%1440===0) return numberFormat.format(minutes/1440)+' 天'
-  if (minutes%60===0) return numberFormat.format(minutes/60)+' 小时'
-  return numberFormat.format(minutes)+' 分钟'
+  if (minutes%1440===0) return numberFormat.format(minutes/1440)+translate(" 天")
+  if (minutes%60===0) return numberFormat.format(minutes/60)+translate(" 小时")
+  return numberFormat.format(minutes)+translate(" 分钟")
 }
 
 function renderQuota(doc,agent) {
-  if (!agent.windows.length) return node(doc,'p','worker-resource-note','额度未知。')
+  if (!agent.windows.length) return node(doc,'p','worker-resource-note',translate("额度未知。"))
   const section=node(doc,'div','worker-resource-quota')
-  section.append(node(doc,'p','worker-resource-label','账号级额度'))
+  section.append(node(doc,'p','worker-resource-label',translate("账号级额度")))
   const list=node(doc,'ul')
   for(const window of agent.windows) {
     const row=node(doc,'li')
-    const name=window.scope==='primary'?'主窗口':'次窗口'
+    const name=window.scope==='primary'?translate("主窗口"):translate("次窗口")
     const duration=durationLabel(window.minutes)
     const used=numberFormat.format(window.used)
     const remaining=numberFormat.format(100-window.used)
     row.append(node(doc,'strong','',name+(duration?' · '+duration:'')),
-      node(doc,'span','',`已用 ${used}%，剩余 ${remaining}%`))
+      node(doc,'span','',translate("已用 {0}%，剩余 {1}%", used, remaining)))
     const meter=node(doc,'meter')
     meter.min=0
     meter.max=100
     meter.value=window.used
-    meter.setAttribute('aria-label',name+'使用百分比')
+    meter.setAttribute('aria-label',translate("{0}使用百分比",name))
     row.append(meter)
     if (window.reset) {
       const date=new Date(window.reset*1000)
-      const time=node(doc,'time','',resetFormat.format(date)+' 重置')
+      const time=node(doc,'time','',translate("{0} 重置",resetFormat.format(date)))
       time.dateTime=date.toISOString()
       row.append(time)
-    } else row.append(node(doc,'small','','重置时间未知'))
+    } else row.append(node(doc,'small','',translate("重置时间未知")))
     list.append(row)
   }
   section.append(list)
@@ -132,13 +133,13 @@ function renderQuota(doc,agent) {
 
 function renderHistory(doc,counts) {
   const section=node(doc,'div','worker-resource-history')
-  section.append(node(doc,'p','worker-resource-label','当前项目近期回执'))
+  section.append(node(doc,'p','worker-resource-label',translate("当前项目近期回执")))
   if (!counts) {
-    section.append(node(doc,'p','worker-resource-note','暂无可显示的回执。'))
+    section.append(node(doc,'p','worker-resource-note',translate("暂无可显示的回执。")))
     return section
   }
   const list=node(doc,'dl')
-  for(const [field,label] of [['answered','已完成'],['failed','失败或中断'],['verified','已验证']]) {
+  for(const [field,label] of [['answered',translate("已完成")],['failed',translate("失败或中断")],['verified',translate("已验证")]]) {
     const pair=node(doc,'div')
     pair.append(node(doc,'dt','',label),node(doc,'dd','',numberFormat.format(counts[field])))
     list.append(pair)
@@ -156,21 +157,24 @@ export function renderResources(container,snapshot) {
   const doc=container.ownerDocument
   const panel=node(doc,'div','worker-resources')
   if (!view.length) {
-    panel.append(node(doc,'p','worker-resource-note','暂无可显示的 Agent 能力。'))
+    panel.append(node(doc,'p','worker-resource-note',translate("暂无可显示的 Agent 能力。")))
   } else {
     for(const agent of view) {
       const card=node(doc,'section','worker-resource')
-      card.setAttribute('aria-label',agent.name+' 能力与额度')
+      card.setAttribute('aria-label',agent.name+translate(" 能力与额度"))
       const head=node(doc,'header','worker-resource-head')
       const status=node(doc,'span','worker-resource-status',availability[agent.status])
       status.dataset.state=agent.status
       head.append(node(doc,'h4','',agent.name),status)
       card.append(head,renderModels(doc,agent))
       if (agent.id!=='codex-cli') {
-        card.append(node(doc,'p','worker-resource-note','未指定型号或推理等级时，沿用本机 CLI 配置。'))
+        const note=agent.id==='claude-cli'
+          ?translate("未指定型号或推理等级时，Threads 不传对应参数。Claude Code 使用工作台设置文件；也可在成员设置中明确选择使用本机用户设置。")
+          :translate("未指定型号或推理等级时，沿用本机 CLI 配置。")
+        card.append(node(doc,'p','worker-resource-note',note))
         if (agent.efforts.length) {
           const preset=node(doc,'p','worker-resource-note')
-          preset.append(node(doc,'strong','','适配器推理等级'),doc.createTextNode(' '+agent.efforts.join(' · ')))
+          preset.append(node(doc,'strong','',translate("适配器推理等级")),doc.createTextNode(' '+agent.efforts.join(' · ')))
           card.append(preset)
         }
       }

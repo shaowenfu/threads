@@ -1,7 +1,11 @@
 import {memberEntries,loadMemberBody,memberTexts} from '/member-timeline.js'
 import {projectDialog,inviteDialog,memberOperation,memberButton,submitMemberOperation} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
+import {applyPageLanguage, language, saveLanguage, translate, translateApiError} from './localization.js'
+
 import {allowedPictures, clipboardImages, createPictureDrafts, encodePicture, pictureLimitMessage} from '/compose-images.js'
+
+applyPageLanguage(document)
 
 let leadUI,goalsUI,sourcesUI,workUI,backgroundUI,resourcesUI
 const earlier = new Set()
@@ -16,16 +20,16 @@ const button = (action, symbol, label, id = '') =>
 const text = value => `<span class="truncate">${esc(value)}</span>`
 const status = t => `<span class="status ${t.status}">${icon(t.status)}</span>`
 const isMobile = () => matchMedia('(max-width: 900px)').matches
-const verbs = {created: '创建了子会话', done: '标记为已完成', reopened: '重新打开了子会话'}
+const verbs = {created: translate("创建了子会话"), done: translate("标记为已完成"), reopened: translate("重新打开了子会话")}
 const deliveryLabels = {
-  received:'已收到', scheduled: '排队中', withdrawn: '已撤回', steering: '插话待确认', steered: '已插话', sending: '发送中', waiting: '等待 Codex 当前轮结束', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
-  held: '等待在 Claude Desktop 中批准', sent: '已发送，等待 Claude Desktop 接收',
-  answered: '已回复', waiting_user:'等你回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
+  received:translate("已收到"), scheduled: translate("排队中"), withdrawn: translate("已撤回"), steering: translate("插话待确认"), steered: translate("已插话"), sending: translate("发送中"), waiting: translate("等待 Codex 当前轮结束"), queued: translate("已进 Codex 队列，等待原会话"), running: translate("Codex 处理中"),
+  held: translate("等待在 Claude Desktop 中批准"), sent: translate("已发送，等待 Claude Desktop 接收"),
+  answered: translate("已回复"), waiting_user:translate("等你回复"), failed: translate("发送或执行失败"), unknown: translate("投递结果待确认"), cancelled: translate("已撤回")
 }
-const taskLabels = {running: '执行中', waiting_user:'等你回复', review: '待验收', stale: '已过期', blocked: '已阻塞', accepted: '已验收', returned: '已退回'}
+const taskLabels = {running: translate("执行中"), waiting_user:translate("等你回复"), review: translate("待验收"), stale: translate("已过期"), blocked: translate("已阻塞"), accepted: translate("已验收"), returned: translate("已退回")}
 // The brief groups retryable work under "blocked". Show the actual terminal
 // receipt next to the task without changing how the scheduler handles it.
-const stoppedTasks = {cancelled:'已取消',withdrawn:'已撤回',failed:'执行失败',unknown:'待核对'}
+const stoppedTasks = {cancelled:translate("已取消"),withdrawn:translate("已撤回"),failed:translate("执行失败"),unknown:translate("待核对")}
 function taskDisplay(task) {
   if (task?.status==='blocked' && Object.hasOwn(stoppedTasks,task.delivery)) {
     return {status:task.delivery,label:stoppedTasks[task.delivery]}
@@ -33,32 +37,32 @@ function taskDisplay(task) {
   if (task && Object.hasOwn(stoppedTasks,task.status)) return {status:task.status,label:stoppedTasks[task.status]}
   return {status:task?.status,label:task && Object.hasOwn(taskLabels,task.status)?taskLabels[task.status]:''}
 }
-const planLabels = {pending: '待开始', running: '进行中', blocked: '已阻塞', review: '待验收', done: '已完成'}
+const planLabels = {pending: translate("待开始"), running: translate("进行中"), blocked: translate("已阻塞"), review: translate("待验收"), done: translate("已完成")}
 const projectModeHints = {
-  create: '高频沟通，用户定方向，成员并行探索',
-  work: '按计划推进，Coordinator 主导关键步骤及验收'
+  create: translate("高频沟通，用户定方向，成员并行探索"),
+  work: translate("按计划推进，Coordinator 主导关键步骤及验收")
 }
 const projectMode = project => project?.mode === 'work' ? 'work' : 'create'
-const noticeLabels = {...deliveryLabels, waiting:'等待投递', queued:'已排队', running:'处理中', unknown:'待核对'}
+const noticeLabels = {...deliveryLabels, waiting:translate("等待投递"), queued:translate("已排队"), running:translate("处理中"), unknown:translate("待核对")}
 const taskAttention = new Set(['review', 'stale', 'blocked', 'returned'])
-const sessionLabels = {idle: '空闲', active: '忙碌', notLoaded: '未确认活跃状态', unknown: '状态未知'}
-const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。'
-const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
-const coordinatorInstructions = coordinator => coordinator?.managed ? '发送消息时使用本机 Codex 的模型和额度。' : coordinatorWake
+const sessionLabels = {idle: translate("空闲"), active: translate("忙碌"), notLoaded: translate("未确认活跃状态"), unknown: translate("状态未知")}
+const coordinatorScope = translate("同步绑定会话最近 10 轮的用户消息和最终回复，后续自动更新并显示执行进度和操作摘要。")
+const coordinatorWake = translate("请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。")
+const coordinatorInstructions = coordinator => coordinator?.managed ? translate("发送消息时使用本机 Codex 的模型和额度。") : coordinatorWake
 const coordinatorName = coordinator => (coordinator.managed ? 'Codex Coordinator · ' : 'Codex Desktop · ') + coordinator.name
 const childProviders = {'codex-desktop':'Codex Desktop', antigravity: 'Antigravity Desktop', claude: 'Claude Desktop'}
 const cliProviders = {'claude-cli': 'Claude Code CLI', 'agy-cli': 'Antigravity CLI', 'codex-cli': 'Codex CLI'}
-const cliExecutionLabels = {research: '只读调研', workspace: '工作区交付', review: '只读评审'}
-const workspaceLabels = {passed: '检查通过', failed: '检查失败', unverified: '待核对', pending: '检查待完成'}
+const cliExecutionLabels = {research: translate("只读调研"), workspace: translate("工作区交付"), review: translate("只读评审")}
+const workspaceLabels = {passed: translate("检查通过"), failed: translate("检查失败"), unverified: translate("待核对"), pending: translate("检查待完成")}
 const codexEfforts = ['default','minimal','low','medium','high','xhigh']
-const tokenCount = new Intl.NumberFormat('zh-CN')
-const cliChoice = t => [!t.model || t.model === 'default' ? '默认模型' : t.model,
-  !t.effort || t.effort === 'default' ? '默认等级' : t.effort].join(' · ')
+const tokenCount = new Intl.NumberFormat(language)
+const cliChoice = t => [!t.model || t.model === 'default' ? translate("默认模型") : t.model,
+  !t.effort || t.effort === 'default' ? translate("默认等级") : t.effort].join(' · ')
 const isCli = thread => Object.hasOwn(cliProviders, thread?.provider)
 const externalProvider = thread => isCli(thread) || Object.hasOwn(childProviders, thread?.provider) ? thread.provider : ''
 const externalSession = thread => externalProvider(thread) ? thread.sessionId || (isCli(thread) ? 'pending:' + thread.id : '') : ''
 const antigravityStatus = (connected, waiting = false) => childProviders.antigravity +
-  (!connected ? ' 未连接' : waiting ? ' 处理中' : ' 已连接')
+  (!connected ? translate(" 未连接") : waiting ? translate(" 处理中") : translate(" 已连接"))
 const pendingDeliveries = new Set(['sending', 'queued', 'running'])
 const claudePendingDeliveries = new Set([...pendingDeliveries, 'held', 'sent'])
 const waitingThreads = new Set()
@@ -67,29 +71,30 @@ function childConnection(thread) {
   if (!isCli(thread) && !externalSession(thread)) return null
   if (isCli(thread)) {
     const busy = thread.lastDelivery === 'running'
-    const state = thread.status === 'done' ? '已归档' : busy ? '执行中' : thread.lifecycle==='waiting_user' ? '等你回复'
-      : thread.lastDelivery === 'unknown' ? '中断 · 待核对' : thread.lastDelivery === 'failed' ? '执行失败'
-      : thread.lastDelivery === 'cancelled' ? '已取消' : thread.lastDelivery==='answered' ? '已回报' : '等待确认'
-    return {online:busy || state==='已回报' || state==='等你回复', busy, label:cliProviders[thread.provider] + ' · ' + state}
+    const state = thread.status === 'done' ? translate("已归档") : busy ? translate("执行中") : thread.lifecycle==='waiting_user' ? translate("等你回复")
+      : thread.lastDelivery === 'unknown' ? translate("中断 · 待核对") : thread.lastDelivery === 'failed' ? translate("执行失败")
+      : thread.lastDelivery === 'cancelled' ? translate("已取消") : thread.lastDelivery==='answered' ? translate("已回报") : translate("等待确认")
+    return {online:busy || thread.lastDelivery==='answered' || thread.lifecycle==='waiting_user' && thread.status!=='done', busy, label:cliProviders[thread.provider] + ' · ' + state}
   }
   const waiting = waitingThreads.has(thread.id)
   const agy = thread.provider === 'antigravity'
   if (agy && !state.antigravityConnected) {
-    return {online:false,waiting,label:antigravityStatus(false)+' · 可排队'}
+    return {online:false,waiting,label:antigravityStatus(false)+translate(" · 可排队")}
   }
   const online = thread.sessionStatus === 'idle' || thread.sessionStatus === 'active'
   const executing = runningChildren.has(thread.id)
   const busy = executing || thread.sessionStatus === 'active'
-  const label = executing ? (online ? '执行中' : '执行中 · 发送通道暂不可用')
-    : thread.sessionStatus==='offline' ? '等待打开原会话 · 可排队' : waiting ? '等待回复'
-    : busy ? '处理中 · 可排队' : online ? (agy ? '已连接 · 空闲' : '空闲') : '状态待核对 · 可排队'
+  const label = executing ? (online ? translate("执行中") : translate("执行中 · 发送通道暂不可用"))
+    : thread.sessionStatus==='offline' ? translate("等待打开原会话 · 可排队") : waiting ? translate("等待回复")
+    : busy ? translate("处理中 · 可排队") : online ? (agy ? translate("已连接 · 空闲") : translate("空闲")) : translate("状态待核对 · 可排队")
   return {online, waiting, busy, label: childProviders[thread.provider] + ' ' + label}
 }
 const isConversationEntry = m => ['message','prompt','reply','report'].includes(m.kind)
-const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
+const dateTime=new Intl.DateTimeFormat(language,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+const timeOnly=new Intl.DateTimeFormat(language,{hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
 function stamp(time) {
   const d = new Date(time), label = dateTime.format(d)
-  return `<time title="${label}">${d.toDateString() === new Date().toDateString() ? label.slice(-5) : label}</time>`
+  return `<time title="${label}">${d.toDateString() === new Date().toDateString() ? timeOnly.format(d) : label}</time>`
 }
 
 let state, project, active = null, target = null, filter = 'all', timer, connected = false
@@ -105,7 +110,7 @@ const settingUpCoordinators = new Set()
 const notesKey = id => 'local-notes:' + id
 const hasLeadFlow = row => row?.coordinationVersion === 5
 const leadHandoff = row => hasLeadFlow(row) ? row.lead?.handoff : undefined
-const handoffLabel = handoff => handoff.role==='coordinator' ? '回到自建 Coordinator' : '临时恢复原 Codex'
+const handoffLabel = handoff => handoff.role==='coordinator' ? translate("回到自建 Coordinator") : translate("临时恢复原 Codex")
 function stagesLeadDraft(row) {
   if (!hasLeadFlow(row) || row.coordinator || row.lead || sessionStorage.getItem(notesKey(row.id))) return false
   return !!sessionStorage.getItem(draftKey('setup')) || (!sessionStorage.getItem(draftKey()) &&
@@ -130,9 +135,9 @@ function showPictures(form) {
   list.replaceChildren(...draftImages.list(form.dataset.pictureDraft).map((entry,index) => {
     const remove = document.createElement('button')
     remove.type = 'button'
-    remove.title = '移除图片 ' + (index+1)
+    remove.title = translate("移除图片 ") + (index+1)
     remove.setAttribute('aria-label',remove.title)
-    remove.innerHTML = '<img alt="粘贴的图片">' + icon('x')
+    remove.innerHTML = `<img alt="${translate("粘贴的图片")}">` + icon('x')
     remove.querySelector('img').src = entry.url
     remove.onclick = () => {
       if (sendingDrafts.has(form.dataset.draft)) return
@@ -147,12 +152,12 @@ function showPictures(form) {
 // attached, so no later send can quietly leave the image out.
 function pictureRefusal(form) {
   if (form.dataset.thread) {
-    return isCli({provider:form.dataset.externalProvider}) ? '此成员仅接收文字，请在工作副本内引用文件。' : ''
+    return isCli({provider:form.dataset.externalProvider}) ? translate("此成员仅接收文字，请在工作副本内引用文件。") : ''
   }
-  if (target) return '指定子会话时只保存文字记录，不能附带图片。请先取消指定。'
+  if (target) return translate("指定子会话时只保存文字记录，不能附带图片。请先取消指定。")
   const lead = project?.lead
-  if (!lead?.active) return '当前主会话通道仅接收文字，图片未添加。自建 Coordinator 中支持图片的模型可以接收。'
-  if (!lead.imageInput) return `当前模型（${lead.model}）未确认支持图片输入（账号未连接或模型目录未声明），图片未添加。`
+  if (!lead?.active) return translate("当前主会话通道仅接收文字，图片未添加。自建 Coordinator 中支持图片的模型可以接收。")
+  if (!lead.imageInput) return translate("当前模型（{0}）未确认支持图片输入（账号未连接或模型目录未声明），图片未添加。", lead.model)
   return ''
 }
 app.addEventListener('paste', async e => {
@@ -165,7 +170,7 @@ app.addEventListener('paste', async e => {
   const {draft,pictureDraft:key} = form.dataset
   const refusal = pictureRefusal(form)
   if (refusal) return notify(refusal)
-  if (sendingDrafts.has(draft)) return notify('正在发送，请稍后再粘贴。')
+  if (sendingDrafts.has(draft)) return notify(translate("正在发送，请稍后再粘贴。"))
   if (!allowedPictures(files)) return notify(pictureLimitMessage)
   const pastedProject = projectId
   const previous = pendingPastes.get(key)
@@ -207,14 +212,14 @@ function connection(ok) {
   connected = ok
   app.classList.toggle('offline', !ok)
   document.querySelectorAll('.connection').forEach(el => {
-    el.title = ok ? '工作台服务已连接' : '工作台断开，正在重新连接'
+    el.title = ok ? translate("工作台服务已连接") : translate("工作台断开，正在重新连接")
     el.setAttribute('aria-label', el.title)
   })
 }
 async function refresh() {
   const sequence = ++refreshSequence
   const response = await fetch('/api/state', {cache:'no-store'})
-  if (!response.ok) throw Error('无法加载工作台')
+  if (!response.ok) throw Error(translate("无法加载工作台"))
   const next = await response.json()
   if ('leadRevision' in next && !leadUI) leadUI=await import('/lead.js')
   if (!backgroundUI && next.projects.some(p=>p.projectBackground)) backgroundUI=await import('/project-background.js')
@@ -269,7 +274,7 @@ async function readSource(p,name,sourceVersion) {
   const response=await fetch('/api/lead',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({type:'readSource',requestId:crypto.randomUUID(),projectId:p.id,version:p.lead.version,name,sourceVersion})})
   const result=await response.json()
-  if(!response.ok) throw Error(result.error || '读取资料失败')
+  if(!response.ok) throw Error(translateApiError(result.error, translate("读取资料失败")))
   return result
 }
 function setupLead(p) {
@@ -298,13 +303,13 @@ async function change(type, details, projectIdForSend = projectId, pictureKeys) 
   const result = await response.json()
   if (!response.ok) {
     if (response.status < 500) pending.delete(key)
-    const error = Error(result.error || '操作失败')
+    const error = Error(translateApiError(result.error, translate("操作失败")))
     error.status = response.status
     throw error
   }
   await refresh()
   pending.delete(key)
-  if (result.queuedInstead && projectIdForSend===projectId) notify('这一轮无法插话，消息已排队。')
+  if (result.queuedInstead && projectIdForSend===projectId) notify(translate("这一轮无法插话，消息已排队。"))
   return result.id
 }
 function select(id, child = null, reveal = false) {
@@ -332,13 +337,14 @@ function render() {
     modal.replaceChildren()
   }
   app.classList.toggle('no-project', !project)
+  $('#brief-button').disabled = !project
   if (!project) {
     leadUI?.draft.detach()
     active = projectId = threadId = target = null
     sessionStorage.removeItem('project')
     sessionStorage.removeItem('thread')
     document.title = 'Threads'
-    $('#projects').innerHTML = '<p class="hint">还没有项目</p>'
+    $('#projects').innerHTML = `<p class="hint">${translate("还没有项目")}</p>`
     $('#breadcrumb').textContent = 'Threads'
     for (const selector of ['#environments','#context','#write','#workers','#timeline','#coordinator-setup']) {
       const el = $(selector)
@@ -349,8 +355,8 @@ function render() {
     $('#write').hidden = $('#coordinator-setup').hidden = true
     $('#center').classList.add('empty')
     $('[data-first-background]')?.remove()
-    $('#welcome-title').textContent = '开始一个项目'
-    $('#context').innerHTML = '<button class="primary" data-action="project-new">' + icon('plus') + '新建项目</button>'
+    $('#welcome-title').textContent = translate("开始一个项目")
+    $('#context').innerHTML = '<button class="primary" data-action="project-new">' + icon('plus') + `${translate("新建项目")}</button>`
     return
   }
   const preserveScroll = previous?.id === project.id && projectMode(previous) !== projectMode(project)
@@ -376,7 +382,7 @@ function render() {
   $('#projects').innerHTML = state.projects.map(p => `
     <div class="project-row ${p.id === projectId ? 'selected' : ''}">
       <button data-action="project" data-id="${p.id}" title="${esc(p.path || p.name)}">${icon('folder')}${text(p.name)}</button>
-      ${button('edit','dots','项目设置',p.id)}
+      ${button('edit','dots',translate("项目设置"),p.id)}
     </div>`).join('')
   const envs = new Map(state.projects.map(p => [p.environment, p.id]))
   $('#environments').innerHTML = [...envs].map(([env,id]) => `
@@ -385,7 +391,7 @@ function render() {
   $('#breadcrumb').innerHTML = `<button data-action="edit">${icon('folder')}${text(project.name)}</button>
     <span class="slash">/</span><strong>Coordinator</strong>`
   renderProjectMode()
-  $('#context').innerHTML = `<button data-action="edit" title="${esc(project.path || '项目设置')}">${icon('folder')}${text(project.name)}</button>
+  $('#context').innerHTML = `<button data-action="edit" title="${esc(project.path || translate("项目设置"))}">${icon('folder')}${text(project.name)}</button>
     ${project.branch ? `<span>·</span><button data-action="edit">${icon('branch')}${text(project.branch)}</button>` : ''}`
   const tasks = new Map(project.brief?.tasks.map(task => [task.id, task]))
   indexBatchReplies(tasks)
@@ -411,21 +417,21 @@ function renderCoordinatorSetup(visible) {
   const setup = $('#coordinator-setup')
   setup.hidden = !visible
   $('#write').hidden = visible
-  const title = visible ? '设置项目的 Coordinator' : '今天想推进什么？'
+  const title = visible ? translate("设置项目的 Coordinator") : translate("今天想推进什么？")
   if ($('#welcome-title').textContent !== title) $('#welcome-title').textContent = title
   if (!visible) return
   if (setup.dataset.project !== projectId) {
     setup.dataset.project = projectId
-    setup.innerHTML = `<form class="coordinator-setup-form" aria-label="Coordinator 设置">
-      <label for="setup-path">本机项目目录</label>
+    setup.innerHTML = `<form class="coordinator-setup-form" aria-label="${translate("Coordinator 设置")}">
+      <label for="setup-path">${translate("本机项目目录")}</label>
       <input id="setup-path" name="path" maxlength="4096" autocapitalize="off" spellcheck="false"
-        placeholder="/home/用户名/项目目录" aria-describedby="setup-path-hint">
-      <p id="setup-path-hint">输入已有目录的绝对路径，空目录也可以。留空创建时会自动分配目录。</p>
+        placeholder="${translate("/home/用户名/项目目录")}" aria-describedby="setup-path-hint">
+      <p id="setup-path-hint">${translate("输入已有目录的绝对路径，空目录也可以。留空创建时会自动分配目录。")}</p>
       <div class="coordinator-setup-actions">
-        ${leadUI?'<button class="primary" type="submit" value="lead">设置自建 Coordinator</button>':''}
-        <button class="${leadUI?'secondary':'primary'}" type="submit" value="create">${icon('plus')}创建 Codex Coordinator</button>
-        <button class="secondary" type="submit" value="connect">${icon('pc')}连接现有 Codex Desktop</button>
-        <button class="setup-notes" type="button" data-action="local-notes">仅记笔记</button>
+        ${leadUI?`<button class="primary" type="submit" value="lead">${translate("设置自建 Coordinator")}</button>`:''}
+        <button class="${leadUI?'secondary':'primary'}" type="submit" value="create">${translate("{0}创建 Codex Coordinator", icon('plus'))}</button>
+        <button class="secondary" type="submit" value="connect">${translate("{0}连接现有 Codex Desktop", icon('pc'))}</button>
+        <button class="setup-notes" type="button" data-action="local-notes">${translate("仅记笔记")}</button>
       </div>
       <p class="setup-error" role="alert"></p>
     </form>`
@@ -452,12 +458,12 @@ function renderProjectMode() {
   bar.querySelectorAll('[data-action="project-mode"]').forEach(button => {
     if (hasLeadFlow(project)) {
       const work = button.dataset.id==='work'
-      button.lastChild.textContent = work ? '持续工作' : '创造'
+      button.lastChild.textContent = work ? translate("持续工作") : translate("创造")
       button.title = projectModeHints[work?'work':'create']
     } else if(button.dataset.id==='create' && leadUI) {
       const direct=project.coordinator && !project.lead
-      button.lastChild.textContent=direct?'直连':'创造'
-      button.title=direct?'继续使用原来的 Codex 会话。可单独设置自建 Coordinator。':'高频沟通，用户定方向，成员并行探索'
+      button.lastChild.textContent=direct?translate("直连"):translate("创造")
+      button.title=direct?translate("继续使用原来的 Codex 会话。可单独设置自建 Coordinator。"):translate("高频沟通，用户定方向，成员并行探索")
     }
     button.disabled = false
     button.setAttribute('aria-pressed', String(button.dataset.id === mode))
@@ -466,11 +472,11 @@ function renderProjectMode() {
   const hint = $('#project-mode-hint')
   const lead=project.lead
   const handoff = leadHandoff(project)
-  const policy = lead?.policy==='confirm' ? '派单前确认' : lead?.autoText===false ? '已分享背景，派单前确认' : lead?.policy==='cli' && !lead.background?.note && !lead.background?.sources?.length ? '授权内 CLI 自动派发' : '文本任务自动派发'
-  const caption=handoff?.role==='coordinator' ? '原 Codex 临时担任主会话' : lead?.active
-    ? (hasLeadFlow(project) ? (mode==='work' ? '下一轮按计划和验收推进' : '下一轮按创造模式推进')+' · ' : '')+
-      policy+' · 最多 '+lead.maxParallel+' 项并行'
-    : leadUI && project.coordinator && mode==='create' ? 'Codex 直连 · 沿用原会话' : projectModeHints[mode]
+  const policy = lead?.policy==='confirm' ? translate("派单前确认") : lead?.autoText===false ? translate("已分享背景，派单前确认") : lead?.policy==='cli' && !lead.background?.note && !lead.background?.sources?.length ? translate("授权内 CLI 自动派发") : translate("文本任务自动派发")
+  const caption=handoff?.role==='coordinator' ? translate("原 Codex 临时担任主会话") : lead?.active
+    ? (hasLeadFlow(project) ? (mode==='work' ? translate("下一轮按计划和验收推进") : translate("下一轮按创造模式推进"))+' · ' : '')+
+      policy+translate(" · 最多 ")+lead.maxParallel+translate(" 项并行")
+    : leadUI && project.coordinator && mode==='create' ? translate("Codex 直连 · 沿用原会话") : projectModeHints[mode]
   const info = project.historyNotice || caption
   if (hint.textContent!==info) hint.textContent=info
   hint.title = info
@@ -498,15 +504,15 @@ function renderProjectMode() {
     }
   }
 }
-const activityLabels = {running: '执行中', unconfirmed: '等待确认结果', interrupted: '已中断', failed: '执行失败'}
+const activityLabels = {running: translate("执行中"), unconfirmed: translate("等待确认结果"), interrupted: translate("已中断"), failed: translate("执行失败")}
 const activityIcons = {command:'terminal',files:'pen',tool:'layers',agent:'fork',context:'history',
   image:'image',search:'search',plan:'board'}
 function showActivityElapsed(entry, start, end) {
   const seconds = Math.max(0, Math.floor((end - start) / 1000))
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60
-  const duration = [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(' ')
+  const duration = [hours && translate("{0} 小时", hours), minutes && translate("{0} 分", minutes), translate("{0} 秒", seconds % 60)].filter(Boolean).join(' ')
   const elapsed = entry.querySelector('.activity-elapsed')
-  const label = end == null ? '' : '用时 ' + duration
+  const label = end == null ? '' : translate("用时 ") + duration
   if (elapsed.textContent !== label) elapsed.textContent = label
 }
 let activityClock
@@ -537,7 +543,7 @@ function activityStep(step) {
     if (url) {
       const preview = document.createElement('div')
       preview.className = 'activity-image'
-      preview.append(renderMessage({text: '', attachments: [{url, alt: '查看的图片'}]}))
+      preview.append(renderMessage({text: '', attachments: [{url, alt: translate("查看的图片")}]}))
       preview.querySelector('img').addEventListener('error', () => preview.remove(), {once:true})
       row.append(preview)
     }
@@ -550,7 +556,7 @@ function updateActivityEntry(entry, activity, before, closedByDefault = false) {
     entry.dataset.activityStatus = status
     const state = activityLabels[status]
     entry.querySelector('.activity-state').textContent = state
-      ? state + (completedAt || status === 'running' ? ' · ' : '') : completedAt ? '' : '执行过程'
+      ? state + (completedAt || status === 'running' ? ' · ' : '') : completedAt ? '' : translate("执行过程")
     if (!before || (!closedByDefault && (status === 'running' || before.status === 'running'))) {
       entry.querySelector('.activity-details').open = !closedByDefault && status === 'running'
     }
@@ -571,16 +577,16 @@ function updateActivityEntry(entry, activity, before, closedByDefault = false) {
 }
 const expandedMessages = new Set()
 const messageKey = id => JSON.stringify([projectId, id])
-const batchRoles = {test: '测试交付', code: '开发交付'}
+const batchRoles = {test: translate("测试交付"), code: translate("开发交付")}
 const batchTask = task => task?.batchId && Object.hasOwn(batchRoles, task.assignment?.role)
 const batchReplies = new Map()
 const currentBatchReplies = new Map()
 const batchResultLabel = result => {
-  if (result?.status === 'ready') return `候选交付 · ${result.files.length} 个文件`
-  if (result?.status === 'invalid') return '交付格式或文件范围不匹配'
-  if (result?.status === 'old') return '旧派单交付 · 仅供参考'
-  if (result?.status === 'unmatched') return '无法确认交付对应的派单'
-  return '等待本次交付'
+  if (result?.status === 'ready') return translate("候选交付 · {0} 个文件", result.files.length)
+  if (result?.status === 'invalid') return translate("交付格式或文件范围不匹配")
+  if (result?.status === 'old') return translate("旧派单交付 · 仅供参考")
+  if (result?.status === 'unmatched') return translate("无法确认交付对应的派单")
+  return translate("等待本次交付")
 }
 function parseBatchFiles(text, paths) {
   if (!Array.isArray(paths) || !paths.length || paths.some(path => typeof path !== 'string' || !path)) return
@@ -626,7 +632,7 @@ function renderBatchReply(bubble, result) {
   const template = document.createElement('template')
   template.innerHTML = `<details class="batch-file code-block">
     <summary>${icon('down')}<code></code></summary>
-    <div class="code-toolbar"><span>源码预览</span><button type="button" class="code-copy" data-action="copy-code">复制代码</button></div>
+    <div class="code-toolbar"><span>${translate("源码预览")}</span><button type="button" class="code-copy" data-action="copy-code">${translate("复制代码")}</button></div>
     <pre tabindex="0"><code></code></pre>
   </details>`
   for (const {path, content} of result.files) {
@@ -657,15 +663,15 @@ const messageSizes = new ResizeObserver(entries => {
     }
   }
 })
-const exchangeKinds = {assignment:'派单',report:'回报',peer:'成员往来',response:'回信',notice:'来信'}
+const exchangeKinds = {assignment:translate("派单"),report:translate("回报"),peer:translate("成员往来"),response:translate("回信"),notice:translate("来信")}
 function exchangeEntry(m, childId) {
   const x = m.exchange
   const template = document.createElement('template')
-  const kind = exchangeKinds[x.kind] || '内信'
+  const kind = exchangeKinds[x.kind] || translate("内信")
   const state = m.cancelling ? 'stopping' : x.status || m.delivery || m.reportStatus
-  const label = m.stale ? '已过期' : m.cancelling ? '停止中' : ['report','assignment','peer'].includes(x.kind) && state==='cancelled' ? '已取消'
+  const label = m.stale ? translate("已过期") : m.cancelling ? translate("停止中") : ['report','assignment','peer'].includes(x.kind) && state==='cancelled' ? translate("已取消")
     : taskLabels[state] || noticeLabels[state] || kind
-  const from = x.from || '成员', to = x.to || '成员'
+  const from = x.from || translate("成员"), to = x.to || translate("成员")
   const direction = from + ' → ' + to
   const notice = !m.threadId && ['notice','response'].includes(x.kind)
   const projected = Boolean(childId && notice)
@@ -674,7 +680,7 @@ function exchangeEntry(m, childId) {
     project.messages.find(item => item.threadId === traceChild && item.id === x.messageId && (item.id !== m.id || !childId))?.id ||
     project.messages.find(item => item.threadId === traceChild && item.id === x.runId && item.id !== m.id)?.id
   const canTrace = projected || (project.threads.some(thread => thread.id === traceChild) && (!childId || trace))
-  const traceLabel = projected ? (project.lead?.active ? '在派单详情定位原文' : '在中栏定位原文') : trace ? '在子会话中定位' : '打开子会话'
+  const traceLabel = projected ? (project.lead?.active ? translate("在派单详情定位原文") : translate("在中栏定位原文")) : trace ? translate("在子会话中定位") : translate("打开子会话")
   const expandedKey = draftKey('exchange:' + m.id)
   const expanded = sessionStorage.getItem(expandedKey) === '1'
   const canCancel = !projected && m.kind === 'prompt' && m.id === x.messageId &&
@@ -688,17 +694,17 @@ function exchangeEntry(m, childId) {
       ${canTrace ? `<button type="button" class="icon" data-action="result" data-id="${esc(projectId)}"
         data-child="${esc(traceChild)}" data-entry="${esc(trace)}" ${projected ? 'data-keep-thread' : ''}
         title="${traceLabel}" aria-label="${traceLabel}">${icon('thread')}</button>` : ''}
-      ${canCancel ? `<button type="button" class="exchange-link" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
+      ${canCancel ? `<button type="button" class="exchange-link" data-action="cancel-coordinator" data-id="${esc(m.id)}">${translate("撤回")}</button>` : ''}
     </div>
     <div class="exchange-body" ${expanded ? '' : 'hidden'}>
       ${m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
       <div class="rich-message"></div>
       <div class="exchange-links">
-        ${button('copy','copy','复制原文',m.id)}
+        ${button('copy','copy',translate("复制原文"),m.id)}
         ${x.taskId ? `<button type="button" class="exchange-link" data-action="brief-task" data-id="${esc(x.taskId)}">
-          ${icon('board')}查看任务与交付</button>` : ''}
-        ${x.version != null ? `<span>要求 v${esc(x.version)}</span>` : ''}
-        ${x.attempt != null ? `<span>第 ${esc(x.attempt)} 次派发</span>` : ''}
+          ${translate("{0}查看任务与交付", icon('board'))}</button>` : ''}
+        ${x.version != null ? `<span>${translate("要求 v{0}", esc(x.version))}</span>` : ''}
+        ${x.attempt != null ? `<span>${translate("第 {0} 次派发", esc(x.attempt))}</span>` : ''}
       </div>
     </div>
   </article>`
@@ -709,7 +715,7 @@ function exchangeEntry(m, childId) {
     renderBatchReply(content, m.batchReply)
     const original = document.createElement('details')
     const summary = document.createElement('summary')
-    summary.textContent = '查看原文'
+    summary.textContent = translate("查看原文")
     original.append(summary,renderMessage(m))
     content.append(original)
   } else content.append(renderMessage(m))
@@ -742,33 +748,33 @@ function feedEntry(m, childId) {
       (m.reportStatus ? cliProviders['claude-cli'] : project.coordinator?.managed && !desktop ? 'Codex Coordinator' : 'Codex Desktop')
     const inbound = prompt && Object.hasOwn(childProviders, m.sender)
     const session = m.sessionName && m.sessionName!==provider ? provider + ' · ' + m.sessionName : provider
-    const author = m.progress ? (m.legacy?'成员 · 旧进度摘要':'成员 · 进度') : m.source==='lead' ? (prompt?'我':'Coordinator') : m.reportStatus ? session +
-      (m.reportStatus === 'answered' ? ' · 任务回报' : ' · 状态通知') : reply ? (providerId ? provider : 'Codex')
-      : inbound ? [childProviders[m.sender] + ' 主动来信', m.senderTitle].filter(Boolean).join(' · ')
+    const author = m.progress ? (m.legacy?translate("成员 · 旧进度摘要"):translate("成员 · 进度")) : m.source==='lead' ? (prompt?translate("我"):'Coordinator') : m.reportStatus ? session +
+      (m.reportStatus === 'answered' ? translate(" · 任务回报") : translate(" · 状态通知")) : reply ? (providerId ? provider : 'Codex')
+      : inbound ? [childProviders[m.sender] + translate(" 主动来信"), m.senderTitle].filter(Boolean).join(' · ')
       : prompt && m.sender === 'coordinator' ? 'Coordinator'
-      : prompt && desktop ? (providerId ? '我 · ' + provider : '我 · Desktop') : '我'
+      : prompt && desktop ? (providerId ? translate("我 · ") + provider : translate("我 · Desktop")) : translate("我")
     const delivery = Object.hasOwn(deliveryLabels, m.delivery) ? m.delivery : 'unknown'
-    const deliveryLabel = isCli(m) && delivery==='running' ? '执行中' : providerId && delivery === 'running' ? provider + ' 处理中'
-      : providerId && delivery === 'cancelled' ? '已取消'
-      : providerId === 'antigravity' && delivery === 'queued' ? '等待 Antigravity Desktop 会话' : deliveryLabels[delivery]
+    const deliveryLabel = isCli(m) && delivery==='running' ? translate("执行中") : providerId && delivery === 'running' ? provider + translate(" 处理中")
+      : providerId && delivery === 'cancelled' ? translate("已取消")
+      : providerId === 'antigravity' && delivery === 'queued' ? translate("等待 Antigravity Desktop 会话") : deliveryLabels[delivery]
     const sent = prompt && m.source!=='lead' && (!desktop || m.delivery)
-    const reportTag = m.stale ? '过期回报 · 仅供参考' : m.reportStatus && !m.taskId ? '旧版回报 · 未关联任务'
-      : m.taskId && m.taskVersion != null ? `任务要求 v${m.taskVersion}` : ''
+    const reportTag = m.stale ? translate("过期回报 · 仅供参考") : m.reportStatus && !m.taskId ? translate("旧版回报 · 未关联任务")
+      : m.taskId && m.taskVersion != null ? translate("任务要求 v{0}", m.taskVersion) : ''
     const collapsible = !reply && !inbound
     const expanded = collapsible && expandedMessages.has(messageKey(m.id))
     template.innerHTML = `<article class="note${reply ? ' reply' : ''}${desktop ? ' desktop-message' : ''}" data-entry="${esc(m.id)}">
-      <div class="line entry-meta"><strong class="truncate" title="${esc(m.source==='lead' ? m.sessionName || author : reply || (desktop && !inbound) ? session : author)}">${esc(author)}</strong>${stamp(m.createdAt)}${button('copy','copy','复制原文',m.id)}
-        ${collapsible ? `<button type="button" class="message-toggle" data-action="toggle-message" data-id="${esc(m.id)}" aria-expanded="${expanded}" hidden>${expanded ? '收起' : '展开'}</button>` : ''}
+      <div class="line entry-meta"><strong class="truncate" title="${esc(m.source==='lead' ? m.sessionName || author : reply || (desktop && !inbound) ? session : author)}">${esc(author)}</strong>${stamp(m.createdAt)}${button('copy','copy',translate("复制原文"),m.id)}
+        ${collapsible ? `<button type="button" class="message-toggle" data-action="toggle-message" data-id="${esc(m.id)}" aria-expanded="${expanded}" hidden>${expanded ? translate("收起") : translate("展开")}</button>` : ''}
       </div>
       ${reportTag ? `<span class="report-tag${m.stale ? ' stale' : ''}">${esc(reportTag)}</span>` : ''}
       <div class="bubble rich-message"></div>
       ${childId && m.questionOpen ? `<button class="exchange-link" type="button" data-action="reply-member-question"
-        data-id="${esc(m.id)}">回复此问题</button>` : ''}
+        data-id="${esc(m.id)}">${translate("回复此问题")}</button>` : ''}
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
         <span>${deliveryLabel}</span>
-        ${delivery === 'scheduled' || ((delivery === 'waiting' || delivery === 'queued') && !m.threadId) ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
-        ${delivery==='unknown' && m.source==='member-chat' && m.threadId && isCli(m) ? `<button type="button" data-action="resolve-chat" data-id="${esc(m.id)}">核对中断</button>` : ''}
+        ${delivery === 'scheduled' || ((delivery === 'waiting' || delivery === 'queued') && !m.threadId) ? `<button type="button" data-action="cancel-coordinator" data-id="${esc(m.id)}">${translate("撤回")}</button>` : ''}
+        ${delivery==='unknown' && m.source==='member-chat' && m.threadId && isCli(m) ? `<button type="button" data-action="resolve-chat" data-id="${esc(m.id)}">${translate("核对中断")}</button>` : ''}
       </div>` : ''}
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
@@ -776,11 +782,11 @@ function feedEntry(m, childId) {
     if (m.detail?.clarification?.answer) bubble.append(leadUI.draft.answer(m))
     else if (m.batchReply) renderBatchReply(bubble, m.batchReply)
     else if (m.batchReport) {
-      bubble.innerHTML = `<button type="button" class="batch-report" data-action="brief-task" data-id="${esc(m.taskId)}">${icon('board')}查看交付与验收</button>`
+      bubble.innerHTML = `<button type="button" class="batch-report" data-action="brief-task" data-id="${esc(m.taskId)}">${translate("{0}查看交付与验收", icon('board'))}</button>`
     } else if(m.body) void loadMemberBody(bubble,m,projectId)
     else {
       if(isCli(m) && m.kind==='reply' && (/^【回复过长/u.test(m.text) || m.text.length===100000))
-        bubble.append(document.createTextNode('旧记录可能仅有节选，无法恢复缺失正文。'))
+        bubble.append(document.createTextNode(translate("旧记录可能仅有节选，无法恢复缺失正文。")))
       bubble.append(renderMessage(m))
       memberTexts.set(bubble,m.text)
     }
@@ -829,7 +835,7 @@ function timelineView(el) {
   jump.type = 'button'
   jump.className = 'timeline-latest'
   jump.hidden = true
-  jump.title = jump.ariaLabel = '回到底部'
+  jump.title = jump.ariaLabel = translate("回到底部")
   jump.innerHTML = icon('down')
   el.before(frame)
   frame.append(el,jump)
@@ -971,35 +977,35 @@ function composer(el, id = '') {
         <div class="target"></div>
         ${lead ? leadUI.draft.banner : ''}
         <div class="draft-images"></div>
-        <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
-        ${setupDraft ? '<p class="setup-draft-status" id="setup-draft-status">草稿保存在此标签页。设置后可手动发送。</p>' : ''}
-        ${lead || managed ? '<div data-outbox-note hidden><div class="delivery"><span role="status"></span><span hidden><button type="button">取回草稿</button></span></div></div>' : ''}
+        <textarea rows="2" maxlength="32000" aria-label="${main ? translate("Coordinator 消息") : translate("子会话消息")}"></textarea>
+        ${setupDraft ? `<p class="setup-draft-status" id="setup-draft-status">${translate("草稿保存在此标签页。设置后可手动发送。")}</p>` : ''}
+        ${lead || managed ? `<div data-outbox-note hidden><div class="delivery"><span role="status"></span><span hidden><button type="button">${translate("取回草稿")}</button></span></div></div>` : ''}
         <div class="tools">
-          ${main && !setupDraft ? button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
-          ${setupDraft ? `<button type="button" class="primary" data-action="lead-setup" aria-haspopup="dialog">设置自建 Coordinator</button>
-            <button type="button" class="setup-notes" data-action="local-notes">仅记笔记</button>`
+          ${main && !setupDraft ? button('mention','at',translate("指定子会话")) + '<span class="rule"></span>' : ''}
+          ${setupDraft ? `<button type="button" class="primary" data-action="lead-setup" aria-haspopup="dialog">${translate("设置自建 Coordinator")}</button>
+            <button type="button" class="setup-notes" data-action="local-notes">${translate("仅记笔记")}</button>`
           : main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
-            : managed ? `<button type="button" class="mode" data-action="cli-settings" aria-label="设置成员模型" aria-haspopup="dialog"></button>
-               <button type="button" class="send-option member-stop" data-action="stop-member" hidden>停止</button>`
+            : managed ? `<button type="button" class="mode" data-action="cli-settings" aria-label="${translate("设置成员模型")}" aria-haspopup="dialog"></button>
+               <button type="button" class="send-option member-stop" data-action="stop-member" hidden>${translate("停止")}</button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
           ${lead ? leadUI.draft.tools : ''}
-          ${coordinator ? `<button class="send-option steer" type="submit" value="steer" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>
-            <button class="send-option explicit-queue" type="submit" value="queue" title="按序排队，等当前轮结束再发送">排队</button>` : ''}
-          <button ${setupDraft ? 'hidden' : ''} class="send${lead || coordinator || sessionId ? ' queue' : ''}" type="submit" value="queue">${lead || coordinator || sessionId ? '<span>排队</span>' : ''}${icon('arrow')}</button>
+          ${coordinator ? `<button class="send-option steer" type="submit" value="steer" title="${translate("立即补充到 Codex 当前轮 · Ctrl + Enter")}">${translate("插话")}</button>
+            <button class="send-option explicit-queue" type="submit" value="queue" title="${translate("按序排队，等当前轮结束再发送")}">${translate("排队")}</button>` : ''}
+          <button ${setupDraft ? 'hidden' : ''} class="send${lead || coordinator || sessionId ? ' queue' : ''}" type="submit" value="queue">${lead || coordinator || sessionId ? `<span>${translate("排队")}</span>` : ''}${icon('arrow')}</button>
         </div>
       </form>`
     el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
   }
   const area = el.querySelector('textarea')
-  area.placeholder = setupDraft ? '先写下项目目标或想法…' : lead ? (lead.modelMissing?'请先更换模型或等级，消息将在本机排队…':!lead.connected?'原账号未连接，发送后将在本机排队…':
-    lead.hold?'队列暂停中，消息将在本机排队…':'告诉 Coordinator 目标，或继续讨论正在进行的任务…'+(lead.imageInput?'（可粘贴图片）':'')) : main && coordinator ? coordinator.managed
-    ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
-    : '发给 Codex Desktop，输入 @ 指定本地子会话…'
-    : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
+  area.placeholder = setupDraft ? translate("先写下项目目标或想法…") : lead ? (lead.modelMissing?translate("请先更换模型或等级，消息将在本机排队…"):!lead.connected?translate("原账号未连接，发送后将在本机排队…"):
+    lead.hold?translate("队列暂停中，消息将在本机排队…"):translate("告诉 Coordinator 目标，或继续讨论正在进行的任务…")+(lead.imageInput?translate("（可粘贴图片）"):'')) : main && coordinator ? coordinator.managed
+    ? translate("告诉 Coordinator 目标和验收条件，也可以请它分派子任务…")
+    : translate("发给 Codex Desktop，输入 @ 指定本地子会话…")
+    : main && !dest ? translate("记录想法或任务，输入 @ 指定子会话…")
     : managed && project.messages.some(m=>m.threadId===id && m.questionOpen)
-      ? '直接和成员交谈。要回答待回复的问题，请点击「回复此问题」。'
-    : managed ? (thread.lastDelivery === 'running' ? '直接留言，当前轮结束后发送…' : thread.execution === 'workspace' ? '与成员对话，继续使用原工作副本…' : thread.execution === 'research' ? '继续调研原提交，只读，不运行测试…' : '直接发给这个成员，仅在此会话显示…')
-    : sessionId ? `发给 ${providerName}，可粘贴图片…` : '写给这个子会话，可粘贴图片…'
+      ? translate("直接和成员交谈。要回答待回复的问题，请点击「回复此问题」。")
+    : managed ? (thread.lastDelivery === 'running' ? translate("直接留言，当前轮结束后发送…") : thread.execution === 'workspace' ? translate("与成员对话，继续使用原工作副本…") : thread.execution === 'research' ? translate("继续调研原提交，只读，不运行测试…") : translate("直接发给这个成员，仅在此会话显示…"))
+    : sessionId ? translate("发给 {0}，可粘贴图片…", providerName) : translate("写给这个子会话，可粘贴图片…")
   const form = area.form
   const pictureKey = lead ? key+':pictures:'+JSON.stringify([project.coordinator?.id,lead.provider,lead.profileId,lead.model]) : key
   const previousPictures = form.dataset.pictureDraft
@@ -1009,7 +1015,7 @@ function composer(el, id = '') {
   if (setupDraft) area.setAttribute('aria-describedby','setup-draft-status')
   if (previousPictures!==pictureKey) {
     showPictures(form)
-    if (previousPictures && draftImages.count(previousPictures)) notify('图片草稿已保留在原模型。')
+    if (previousPictures && draftImages.count(previousPictures)) notify(translate("图片草稿已保留在原模型。"))
   }
   form.dataset.lead=lead?.conversation || ''
   form.dataset.leadVersion = lead?.version ?? ''
@@ -1021,17 +1027,17 @@ function composer(el, id = '') {
   const send = form.querySelector('.send')
   if (managed) {
     const busy = thread.lastDelivery === 'running'
-    send.firstElementChild.textContent = busy ? '排队' : '发送'
+    send.firstElementChild.textContent = busy ? translate("排队") : translate("发送")
     const stop = form.querySelector('.member-stop')
     const current = project.messages.findLast(m => m.threadId === id && m.kind === 'prompt' && m.delivery === 'running')
     stop.hidden = !current
     stop.dataset.id = current?.id || ''
-    stop.textContent = current?.cancelling ? '停止中' : '停止'
+    stop.textContent = current?.cancelling ? translate("停止中") : translate("停止")
     stop.disabled = Boolean(current?.cancelling)
   }
   if(lead) {
     const queue=!lead.connected || lead.hold || project.coordination.projectPause || project.coordination.turns.some(t=>t.status==='running'||t.status==='queued')
-    send.firstElementChild.textContent=queue?'排队':'发送'
+    send.firstElementChild.textContent=queue?translate("排队"):translate("发送")
   }
   const automatic = coordinator && projectMode(project) === 'create'
   if (coordinator) {
@@ -1041,12 +1047,12 @@ function composer(el, id = '') {
     steer.hidden = Boolean(automatic)
     queue.hidden = !automatic
     send.value = automatic ? 'auto' : 'queue'
-    const action = automatic ? '发送' : '排队'
+    const action = automatic ? translate("发送") : translate("排队")
     if (send.firstElementChild.textContent !== action) send.firstElementChild.textContent = action
   }
   const coordinatorLabel = coordinator?.managed ? 'Codex Coordinator' : 'Codex Desktop'
-  send.setAttribute('aria-label', lead ? '发送给 Coordinator' : coordinator ? (automatic ? '发送给 ' : '排队发给 ') + coordinatorLabel
-    : managed ? '直接发给 ' + providerName : sessionId ? '排队发给 ' + providerName : '保存消息')
+  send.setAttribute('aria-label', lead ? translate("发送给 Coordinator") : coordinator ? (automatic ? translate("发送给 ") : translate("排队发给 ")) + coordinatorLabel
+    : managed ? translate("直接发给 ") + providerName : sessionId ? translate("排队发给 ") + providerName : translate("保存消息"))
   updateSendButton(area)
   if (main) leadUI?.draft.compose(form,project,{update:updateComposer,updateSend:updateSendButton,
     escape:esc,dialog,notify,send:leadAction},textOutboxes.get(form.dataset.outbox)?.draft)
@@ -1056,14 +1062,14 @@ function composer(el, id = '') {
     : lead || hasLeadFlow(project) && !coordinator && !dest ? 'lead-setup' : 'coordinators'
   if (!main) mode.disabled = handoff?.threadId===id
   const label = lead ? leadUI.leadName(lead) : coordinator ? coordinatorName(coordinator)
-    : managed ? providerName + ' · ' + cliChoice(thread) : sessionId ? providerName + ' · ' + (thread.sessionName || sessionId.slice(-8)) : '本地记录'
+    : managed ? providerName + ' · ' + cliChoice(thread) : sessionId ? providerName + ' · ' + (thread.sessionName || sessionId.slice(-8)) : translate("本地记录")
   if (mode.title !== label) {
     mode.title = label
     mode.innerHTML = `${icon('pc')}${text(label)}${icon('down')}`
   }
   mode.classList.toggle('bound', Boolean(lead || coordinator || sessionId))
   if (main) el.querySelector('.target').innerHTML = dest
-    ? `<button type="button" data-action="unmention" title="取消指定子会话">@${text(dest.title)}${icon('x')}</button>` : ''
+    ? `<button type="button" data-action="unmention" title="${translate("取消指定子会话")}">@${text(dest.title)}${icon('x')}</button>` : ''
 }
 function updateSendButton(area) {
   const form = area.form
@@ -1072,9 +1078,9 @@ function updateSendButton(area) {
   const send = form.querySelector('.send')
   send.disabled = form.hasAttribute('data-listening') || form.hasAttribute('data-setup-draft') || (!area.value.trim() && !draftImages.count(pictureDraft)) || sendingDrafts.has(draft) || pendingPastes.has(pictureDraft)
   form.querySelectorAll('.send-option[type=submit]').forEach(button => {button.disabled = send.disabled})
-  send.title = form.dataset.lead ? 'Enter 发送，忙时按顺序排队。Shift + Enter 换行' : isCli({provider}) ? '直接对话，忙时按序排队。设置在下一轮生效。' : status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
-    : send.value === 'auto' ? 'Enter 优先插话，当前轮无法接收时排队。Ctrl + Enter 只插话，Shift + Enter 换行'
-      : coordinator || sessionId ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
+  send.title = form.dataset.lead ? translate("Enter 发送，忙时按顺序排队。Shift + Enter 换行") : isCli({provider}) ? translate("直接对话，忙时按序排队。设置在下一轮生效。") : status?.online === false ? translate("{0} 恢复并空闲后自动发送，可撤回", childProviders[provider])
+    : send.value === 'auto' ? translate("Enter 优先插话，当前轮无法接收时排队。Ctrl + Enter 只插话，Shift + Enter 换行")
+      : coordinator || sessionId ? translate("Enter 排队发送，Shift + Enter 换行") : translate("Enter 保存，Shift + Enter 换行")
 }
 function updateComposer(area) {
   leadUI?.draft.changed(area.form)
@@ -1118,20 +1124,20 @@ function showTextOutbox(form, outbox) {
   for (const item of outbox.items) counts[item.status]++
   const otherModel = outbox.items.filter(item=>item.pictureDraft && item.pictureDraft!==form.dataset.pictureDraft)
     .filter(item=>item.status==='draft' || item.status==='unknown').length
-  status.textContent = [counts.sending?'正在发送':'',counts.queued?counts.queued+' 条本机待发':'',
-    counts.unknown?counts.unknown+' 条发送结果待核对':'',counts.draft?counts.draft+' 条草稿待取回':'',otherModel?otherModel+' 条图文草稿请切回原模型取回':''].filter(Boolean).join(' · ')
+  status.textContent = [counts.sending?translate("正在发送"):'',counts.queued?counts.queued+translate(" 条本机待发"):'',
+    counts.unknown?counts.unknown+translate(" 条发送结果待核对"):'',counts.draft?counts.draft+translate(" 条草稿待取回"):'',otherModel?otherModel+translate(" 条图文草稿请切回原模型取回"):''].filter(Boolean).join(' · ')
   note.firstElementChild.hidden = !status.textContent
   note.hidden = !status.textContent && !note.querySelector('.previous-drafts')
   const saved = outbox.items.find(item=>(item.status==='draft' || item.status==='unknown') &&
     (!item.pictureDraft || item.pictureDraft===form.dataset.pictureDraft))
   recovery.hidden = !saved
-  button.textContent = saved?.status==='unknown'?'取回待核对原文':'取回草稿'
-  if (saved?.unbound) button.textContent='核对旧版草稿'
+  button.textContent = saved?.status==='unknown'?translate("取回待核对原文"):translate("取回草稿")
+  if (saved?.unbound) button.textContent=translate("核对旧版草稿")
   button.onclick = () => {
     if (!saved) return
     if (saved.unbound) {
-      dialog('旧版草稿','<p>无法核实原账号或发送结果。请在原会话核对，需要时手动复制。</p><div class="draft-original">'+
-        esc(saved.text)+'</div>','已核对，移出待取回',()=>{
+      dialog(translate("旧版草稿"),`<p>${translate("无法核实原账号或发送结果。请在原会话核对，需要时手动复制。")}</p><div class="draft-original">`+
+        esc(saved.text)+'</div>',translate("已核对，移出待取回"),()=>{
           outbox.items.splice(outbox.items.indexOf(saved),1)
           saveTextOutbox(outbox)
           showTextOutbox(form,outbox)
@@ -1148,13 +1154,13 @@ function showTextOutbox(form, outbox) {
     area.value = saved.text
     if (form.dataset.lead) leadUI.draft.restore(form,saved)
     if (saved.images?.length) draftImages.restore(pictureDraft,saved.images)
-    else if (saved.pictures) notify('这条原稿的图片已随页面刷新清除，请重新粘贴。')
+    else if (saved.pictures) notify(translate("这条原稿的图片已随页面刷新清除，请重新粘贴。"))
     outbox.imageRetry=saved.status==='unknown' && saved.images?.length ? saved.data : undefined
     showPictures(form)
     updateComposer(area)
     showTextOutbox(form,outbox)
     area.focus()
-    if (saved.status==='unknown') notify(outbox.imageRetry?'同一会话重发未改动的图文时将沿用原请求编号。':'请先在原会话核对发送结果，再决定是否发送取回的原文。')
+    if (saved.status==='unknown') notify(outbox.imageRetry?translate("同一会话重发未改动的图文时将沿用原请求编号。"):translate("请先在原会话核对发送结果，再决定是否发送取回的原文。"))
   }
 }
 
@@ -1194,7 +1200,7 @@ function offerPreviousDrafts(form,outbox) {
   const note = form.querySelector('[data-outbox-note]')
   const row = document.createElement('div')
   row.className = 'delivery previous-drafts'
-  row.innerHTML = '<button type="button" aria-haspopup="dialog">核对原会话草稿</button>'
+  row.innerHTML = `<button type="button" aria-haspopup="dialog">${translate("核对原会话草稿")}</button>`
   row.firstChild.onclick = () => {
     if (!form.isConnected || form.dataset.lead!==project.lead?.conversation) return
     const entries = previousDrafts(outbox)
@@ -1203,13 +1209,13 @@ function offerPreviousDrafts(form,outbox) {
       showTextOutbox(form,outbox)
       return
     }
-    dialog('原会话草稿','<p data-prior-drafts>本标签页中同一账号的旧稿。请先核对发送结果，按需手动复制。</p>'+
+    dialog(translate("原会话草稿"),`<p data-prior-drafts>${translate("本标签页中同一账号的旧稿。请先核对发送结果，按需手动复制。")}</p>`+
       entries.map(item=>{
-        const status = ['queued','sending','unknown'].includes(item.status)?'发送结果待核对':'未发送'
-        const kind = item.clarification==='reframe'?'找术语':item.clarification?'复述确认':'普通消息'
+        const status = ['queued','sending','unknown'].includes(item.status)?translate("发送结果待核对"):translate("未发送")
+        const kind = item.clarification==='reframe'?translate("找术语"):item.clarification?translate("复述确认"):translate("普通消息")
         const pictures = item.images.length
-          ? '<div class="draft-images">'+item.images.map(entry=>'<img alt="原会话草稿图片" src="'+esc(entry.url)+'">').join('')+'</div>'
-          : item.pictures ? '<p>原草稿的图片已随页面刷新清除。</p>' : ''
+          ? '<div class="draft-images">'+item.images.map(entry=>`<img alt="${translate("原会话草稿图片")}" src="${esc(entry.url)}">`).join('')+'</div>'
+          : item.pictures ? `<p>${translate("原草稿的图片已随页面刷新清除。")}</p>` : ''
         return '<p>'+status+' · '+kind+'</p><div class="draft-original">'+esc(item.text)+'</div>'+pictures
       }).join(''))
   }
@@ -1278,7 +1284,7 @@ async function drainTextOutbox(outbox) {
       const thread = p?.threads.find(thread=>thread.id===item.data.threadId)
       const bound = item.conversation ? p?.lead?.active && p.lead.conversation===item.conversation && p.lead.version===item.data.version
         : thread?.status==='open' && externalProvider(thread)===item.provider && externalSession(thread)===item.data.sessionId
-      if (!bound || p.coordinator?.id!==item.owner) throw Error('会话绑定或设置已变化。')
+      if (!bound || p.coordinator?.id!==item.owner) throw Error(translate("会话绑定或设置已变化。"))
       item.status = 'sending'
       render()
       const route = item.conversation ? (item.images?.length?'/api/lead/images':'/api/lead') : '/api/action'
@@ -1289,9 +1295,9 @@ async function drainTextOutbox(outbox) {
       const result = await response.json()
       if (!response.ok) {
         if (response.status<500 && response.status!==408) item.status = 'draft'
-        throw Error(result.error || '工作台暂时无法确认发送。')
+        throw Error(translateApiError(result.error, translate("工作台暂时无法确认发送。")))
       }
-      if (!result.id) throw Error('未收到消息回执。')
+      if (!result.id) throw Error(translate("未收到消息回执。"))
       outbox.items.splice(outbox.items.indexOf(item),1)
       if (item.images) {
         draftImages.release(item.images)
@@ -1316,7 +1322,7 @@ async function drainTextOutbox(outbox) {
     } catch (issue) {
       if (item.status==='sending') item.status = 'unknown'
       for (const pending of outbox.items) if (pending.status==='queued') pending.status = 'draft'
-      if (render()) notify(issue.message+(item.images?.length?' 可从发送框取回图文。':' 可从发送框取回原文。'))
+      if (render()) notify(issue.message+(item.images?.length?translate(" 可从发送框取回图文。"):translate(" 可从发送框取回原文。")))
       break
     }
   }
@@ -1358,7 +1364,7 @@ function markdownPreview(token) {
       row.map(cell=>cell.tokens.map(markdownPreview).join('')).join(' ')).join(' ')
     case 'list': return token.items.map(markdownPreview).join(' ')
     case 'list_item': case 'blockquote': return token.tokens.map(markdownPreview).join(' ')
-    case 'image': return token.text || '[图片]'
+    case 'image': return token.text || translate("[图片]")
     case 'br': return ' '
     case 'html': case 'def': return ''
     case 'text': return token.tokens?.map(markdownPreview).join('') ??
@@ -1375,12 +1381,12 @@ function replyPreview(message) {
   if (message.text && globalThis.marked?.lexer) {
     try { result = shortPreview(globalThis.marked.lexer(message.text,{gfm:true}).map(markdownPreview).join(' '),100) } catch {}
   }
-  result ||= message.attachments?.length ? '[图片]' : message.text ? '成员已回复' : ''
+  result ||= message.attachments?.length ? translate("[图片]") : message.text ? translate("成员已回复") : ''
   replyPreviews.set(message,result)
   return result
 }
 const memberLabels = {
-  working:'正在工作', idle:'空闲', waiting_user:'等你回复', waiting_peer:'等待成员', blocked:'受阻', archived:'已归档'
+  working:translate("正在工作"), idle:translate("空闲"), waiting_user:translate("等你回复"), waiting_peer:translate("等待成员"), blocked:translate("受阻"), archived:translate("已归档")
 }
 function memberState(t) {
   if (Object.hasOwn(memberLabels, t.lifecycle)) return t.lifecycle
@@ -1399,17 +1405,17 @@ function memberList(threads) {
     groups[Object.hasOwn(groups, value) ? value : 'attention'].push(t)
   }
   const archived = groups.archived.length
-  const tabs = [['all','当前',threads.length - archived],['archived','已归档',archived]]
-  const sections = filter === 'archived' ? [['archived','已归档']]
-    : [['working','正在工作'],['attention','需要关注'],['idle','空闲']]
+  const tabs = [['all',translate("当前"),threads.length - archived],['archived',translate("已归档"),archived]]
+  const sections = filter === 'archived' ? [['archived',translate("已归档")]]
+    : [['working',translate("正在工作")],['attention',translate("需要关注")],['idle',translate("空闲")]]
   const latestTasks = latestMemberTasks()
   const dispatches = latestMemberDispatches()
   const content = sections.filter(([key]) => groups[key].length).map(([key,label]) =>
     `<section class="member-group"><h3>${label}<span>${groups[key].length}</span></h3>
       ${rows(groups[key], key, latestTasks, dispatches)}</section>`).join('')
-  return `<nav class="tabs" aria-label="子会话范围">${tabs.map(([value,label,count]) =>
+  return `<nav class="tabs" aria-label="${translate("子会话范围")}">${tabs.map(([value,label,count]) =>
     `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label} ${count}</button>`).join('')}</nav>
-    <div class="thread-list">${content || `<p class="hint">${filter === 'archived' ? '暂无归档记录' : '当前没有子会话'}</p>`}</div>`
+    <div class="thread-list">${content || `<p class="hint">${filter === 'archived' ? translate("暂无归档记录") : translate("当前没有子会话")}</p>`}</div>`
 }
 function memberAction(t) {
   return memberOperation(project,t,isCli(t),runningChildren.has(t.id) || waitingThreads.has(t.id) ||
@@ -1419,10 +1425,10 @@ function memberAction(t) {
 function confirmMemberStatus(id) {
   const p=project
   const thread=p.threads.find(t=>t.id===id)
-  if(!thread) throw Error('会话已变化，请刷新列表。')
+  if(!thread) throw Error(translate("会话已变化，请刷新列表。"))
   const op=memberAction(thread)
   if(op.reason) throw Error(op.reason)
-  dialog(op.label+'子会话',`<p>${op.label}「${esc(thread.title)}」？</p><p>保留历史记录，不发送消息。</p>`,op.label,async()=>{
+  dialog(op.label+translate("子会话"),`<p>${op.label}「${esc(thread.title)}」？</p><p>${translate("保留历史记录，不发送消息。")}</p>`,op.label,async()=>{
     const current=project?.threads.find(t=>t.id===id)
     const same=projectId===p.id && current && current.sessionId===thread.sessionId &&
       current.provider===thread.provider && p.lead?.version===project.lead?.version
@@ -1431,7 +1437,7 @@ function confirmMemberStatus(id) {
     if(projectId!==p.id) return
     if(thread.status==='open' && sessionStorage.getItem('target:'+p.id)===id) sessionStorage.removeItem('target:'+p.id)
     if(threadId===id) select(p.id,null,true)
-    notify('已'+op.label+'「'+thread.title+'」')
+    notify(translate("已")+op.label+'「'+thread.title+'」')
   })
 }
 function rows(threads, group, latestTasks, dispatches) {
@@ -1441,10 +1447,10 @@ function rows(threads, group, latestTasks, dispatches) {
     const latest = project.messages.findLast(m => m.threadId === t.id && m.kind !== 'activity')
     const progress = runningChildren.get(t.id)
     const candidate = batchReplies.get(latest?.id)
-    const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
-      : latest?.exchange ? (latest.exchange.kind==='report'?'成员已回报，进入查看原文':'成员往来 · 展开查看')
+    const preview = progress ? (progress.steps.at(-1)?.text || translate("执行中…"))
+      : latest?.exchange ? (latest.exchange.kind==='report'?translate("成员已回报，进入查看原文"):translate("成员往来 · 展开查看"))
       : candidate ? batchResultLabel(candidate) : latest?.kind==='reply' ? replyPreview(latest) : latest && isConversationEntry(latest)
-        ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : ''
+        ? (latest.text || (latest.attachments?.length ? translate("[图片]") : '')) : ''
     const summary = t.lifecycleReason || preview
     const binding = childConnection(t)
     const dispatch = dispatches.get(t.id)
@@ -1457,9 +1463,9 @@ function rows(threads, group, latestTasks, dispatches) {
         ${attention ? `<span class="member-alert">${memberLabels[value]}</span>` : ''}
         ${binding ? `<span class="thread-session-status${t.provider === 'antigravity' ? ' antigravity-status' : ''}"
           data-connected="${binding.online}" data-waiting="${Boolean(binding.online && (binding.waiting || binding.busy))}">${binding.label}</span>` : ''}
-        ${taskLabel ? `<span class="brief-status" data-status="${esc(taskState)}" title="最近任务 · ${taskLabel}">任务 · ${taskLabel}</span>` : ''}
+        ${taskLabel ? `<span class="brief-status" data-status="${esc(taskState)}" title="${translate("最近任务 · {0}", taskLabel)}">${translate("任务 · {0}", taskLabel)}</span>` : ''}
       </span>` : ''}
-      ${heading && heading!==t.title ? `<span class="preview thread-dispatch" title="${esc(heading)}">最近任务 · ${esc(shortPreview(heading,40))}</span>` : ''}
+      ${heading && heading!==t.title ? `<span class="preview thread-dispatch" title="${esc(heading)}">${translate("最近任务 · {0}", esc(shortPreview(heading,40)))}</span>` : ''}
       ${summary ? `<span class="preview">${esc(summary)}</span>` : ''}</button>
       ${memberButton(t,memberAction(t),esc)}</div>`
   }).join('')
@@ -1488,28 +1494,27 @@ function renderManagedDetails(el, thread) {
   const key = JSON.stringify([thread.execution, usage, workspace])
   if (managedDetails.get(el) === key) return
   managedDetails.set(el, key)
-  const counts = usage && [['输入', usage.input], ['输出', usage.output], ['缓存输入', usage.cached], ['推理', usage.reasoning]]
+  const counts = usage && [[translate("输入"), usage.input], [translate("输出"), usage.output], [translate("缓存输入"), usage.cached], [translate("推理"), usage.reasoning]]
     .filter(([,count]) => Number.isSafeInteger(count) && count >= 0)
     .map(([label,count]) => label + ' ' + tokenCount.format(count))
   const usageText = counts?.length ? counts.join(' · ') + ' tokens' : ''
   const check = workspace && (Object.hasOwn(workspaceLabels, workspace.status) ? workspaceLabels[workspace.status] : '')
-  const verdict=status=>({pass:'通过',assertion:'断言失败',fail:'执行失败',unavailable:'环境不可用'})[status]||'未测'
+  const verdict=status=>({pass:translate("通过"),assertion:translate("断言失败"),fail:translate("执行失败"),unavailable:translate("环境不可用")})[status]||translate("未测")
   const detailsOpen = el.querySelector('details')?.open
-  const usageLine = usage?.model || usageText ? `<p>最近一轮${usage?.model ? ' · ' + esc(usage.model) : ''}
-      ${usageText ? `<span>${usageText}</span>` : ''}</p>` : ''
+  const usageLine = usage?.model || usageText ? `<p>${translate("最近一轮{0}\n      {1}", usage?.model ? ' · ' + esc(usage.model) : '', usageText ? `<span>${usageText}</span>` : '')}</p>` : ''
   const refs = workspace?.citations
   const workspaceCheck = thread.execution === 'research' ? (refs ? `<details ${detailsOpen ? 'open' : ''}>
-      <summary>引用核对 · 命中 ${refs.matched.length} · 未命中 ${refs.mismatched}</summary>
-      <p>提交 <code title="${esc(workspace.base)}">${esc(workspace.base.slice(0,12))}</code> · 仅核实原文位置，结论仍需审查。</p>
-      ${refs.truncated ? '<p>部分引文超出核对上限，未逐条检查。</p>' : ''}
-      ${!refs.matched.length && !refs.mismatched ? '<p>未找到可核对的引用。</p>' : ''}
+      <summary>${translate("引用核对 · 命中 {0} · 未命中 {1}", refs.matched.length, refs.mismatched)}</summary>
+      <p>${translate("提交")} <code title="${esc(workspace.base)}">${esc(workspace.base.slice(0,12))}</code> ${translate("· 仅核实原文位置，结论仍需审查。")}</p>
+      ${refs.truncated ? `<p>${translate("部分引文超出核对上限，未逐条检查。")}</p>` : ''}
+      ${!refs.matched.length && !refs.mismatched ? `<p>${translate("未找到可核对的引用。")}</p>` : ''}
       ${refs.matched.length ? '<ul>' + refs.matched.map(ref => '<li><code>' + esc(ref.path) + ':' + ref.line + '</code></li>').join('') + '</ul>' : ''}
     </details>` : '') : check ? `<details ${detailsOpen ? 'open' : ''}>
-      <summary>文件变更 <span data-check="${esc(workspace.status)}">${check}</span></summary>
-      ${workspace.base?`<p>提交基线 <code title="${esc(workspace.base)}">${esc(workspace.base.slice(0,12))}</code></p>`:''}
-      ${workspace.project?`<p>项目测试 · 基线${verdict(workspace.project.baseline?.status)} · 候选${verdict(workspace.project.candidate?.status)}</p>`:''}
+      <summary>${translate("文件变更")} <span data-check="${esc(workspace.status)}">${check}</span></summary>
+      ${workspace.base?`<p>${translate("提交基线")} <code title="${esc(workspace.base)}">${esc(workspace.base.slice(0,12))}</code></p>`:''}
+      ${workspace.project?`<p>${translate("项目测试 · 基线{0} · 候选{1}", verdict(workspace.project.baseline?.status), verdict(workspace.project.candidate?.status))}</p>`:''}
       ${workspace.paths?.length ? `<ul>${workspace.paths.map(path => `<li><code>${esc(path)}</code></li>`).join('')}</ul>` : ''}
-      ${workspace.messageId && workspace.paths?.length ? `<a href="/api/workspace.patch?message=${encodeURIComponent(workspace.messageId)}" download="threads.patch">下载变更补丁</a>` : ''}
+      ${workspace.messageId && workspace.paths?.length ? `<a href="/api/workspace.patch?message=${encodeURIComponent(workspace.messageId)}" download="threads.patch">${translate("下载变更补丁")}</a>` : ''}
       ${workspace.reason ? `<p>${esc(workspace.reason)}</p>` : ''}
     </details>` : ''
   el.innerHTML = usageLine + workspaceCheck
@@ -1517,19 +1522,19 @@ function renderManagedDetails(el, thread) {
 function renderWorkers(preserveScroll = false) {
   const pane = $('#workers')
   const threads = [...project.threads].reverse()
-  const close = button('dismiss','x','关闭子会话面板')
-  const dispatchLink=project.dispatchRecords?.length?'<button type="button" class="secondary" data-action="dispatches" aria-haspopup="dialog">派单详情</button>':''
+  const close = button('dismiss','x',translate("关闭子会话面板"))
+  const dispatchLink=project.dispatchRecords?.length?`<button type="button" class="secondary" data-action="dispatches" aria-haspopup="dialog">${translate("派单详情")}</button>`:''
   const invite = project.residentDispatch
-    ? '<button type="button" class="invite-member" data-action="invite-member" aria-haspopup="dialog" title="邀请已有会话">邀请</button>' : ''
+    ? `<button type="button" class="invite-member" data-action="invite-member" aria-haspopup="dialog" title="${translate("邀请已有会话")}">${translate("邀请")}</button>` : ''
   if (!active) {
     const key = 'list:' + projectId + ':' + filter
-    const markup = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
+    const markup = `<header class="topbar">${icon('chats')}<strong>${translate("子会话")}</strong><span class="count">${threads.length}</span>
       <div class="spacer"></div>${dispatchLink}${invite}<span class="mobile">${close}</span></header>
       ${threads.length ? memberList(threads)
       : `<div class="worker-empty">
         <div class="sketch"><i></i><b><em></em></b></div>
-        <strong>还没有子会话</strong>
-        <p>子会话创建后会显示在这里</p>
+        <strong>${translate("还没有子会话")}</strong>
+        <p>${translate("子会话创建后会显示在这里")}</p>
       </div>`}`
     const sameList = pane.dataset.view === key
     if (sameList && markup === workerListMarkup) return
@@ -1558,8 +1563,8 @@ function renderWorkers(preserveScroll = false) {
     saveMemberList(pane)
     pane.dataset.view = key
     pane.innerHTML = `<header class="topbar">
-      ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>${invite}
-      <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
+      ${button('list','back',translate("返回子会话列表"))}<strong>${translate("子会话")}</strong><div class="spacer"></div>${invite}
+      <span class="desktop">${button('expand','expand',translate("展开或还原"))}</span>${button('dismiss','x',translate("关闭详情"))}
       </header><div class="detail-head"><h2></h2>
       <div class="line"><span class="member-state"></span><span class="member-controls"></span></div>
       <p class="member-reason" hidden></p>
@@ -1567,13 +1572,13 @@ function renderWorkers(preserveScroll = false) {
         <span class="thread-session-status" role="status" hidden></span>
         <span class="cli-execution" hidden></span>
         <button type="button" class="mode edit-thread-binding" data-action="thread-sessions" data-id="${esc(active.id)}"
-          aria-haspopup="dialog" hidden>更改接入</button>
+          aria-haspopup="dialog" hidden>${translate("更改接入")}</button>
       </div>
       <div class="managed-details"></div>
       <div class="thread-task" hidden>
         <button type="button" data-action="brief-task" aria-haspopup="dialog">${icon('board')}<span class="truncate"></span><span class="brief-status"></span></button>
         <p class="thread-task-result"></p>
-      </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
+      </div></div><section class="timeline" aria-label="${translate("子会话记录")}" aria-live="polite"></section>
       <div class="child-write"></div>`
   }
   briefText(pane,'.detail-head h2',active.title)
@@ -1585,7 +1590,7 @@ function renderWorkers(preserveScroll = false) {
     controls.dataset.key = controlsKey
     const modelButton = managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
       title="${esc(cliChoice(active))}" ${done?'disabled':''}>
-      ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>`
+      ${text((active.lastDelivery === 'running' ? translate("下轮 · ") : '') + cliChoice(active))}</button>`
       : ''
     controls.innerHTML = operation ? modelButton + memberButton(active,operation,esc,true) : ''
     if (focused) matchingControl(controls,focused)?.focus({preventScroll:true})
@@ -1601,8 +1606,8 @@ function renderWorkers(preserveScroll = false) {
     member.innerHTML = memberDot(lifecycle) + memberLabels[lifecycle]
   }
   const reason = pane.querySelector('.member-reason')
-  const reasonText = actingAsLead ? '原 Codex 正临时担任主会话。请在中栏继续对话。'
-    : original ? '原 Codex 保留为常驻成员。可直接对话，派单需另行授权。' : active.lifecycleReason || ''
+  const reasonText = actingAsLead ? translate("原 Codex 正临时担任主会话。请在中栏继续对话。")
+    : original ? translate("原 Codex 保留为常驻成员。可直接对话，派单需另行授权。") : active.lifecycleReason || ''
   reason.hidden = !reasonText
   if (reason.textContent !== reasonText) reason.textContent = reasonText
   const write = pane.querySelector('.child-write')
@@ -1614,7 +1619,7 @@ function renderWorkers(preserveScroll = false) {
       delete write.dataset.key
     }
     if (managed && !actingAsLead && !write.firstElementChild) write.innerHTML = '<p class="cli-note"></p>'
-    if (managed && !actingAsLead) briefText(write,'.cli-note',done?'已归档，恢复后可在这里继续对话':'原会话未确认或项目目录不可用，当前只读。')
+    if (managed && !actingAsLead) briefText(write,'.cli-note',done?translate("已归档，恢复后可在这里继续对话"):translate("原会话未确认或项目目录不可用，当前只读。"))
   }
   const details = pane.querySelector('.managed-details')
   if (managed) renderManagedDetails(details, active)
@@ -1632,7 +1637,7 @@ function renderWorkers(preserveScroll = false) {
     binding.dataset.waiting = Boolean(connection.online && (connection.waiting || connection.busy))
     const name = [active.sessionName,sessionId].filter(Boolean).join(' · ')
     binding.title = !connection.online && Object.hasOwn(childProviders,active.provider)
-      ? '请在 ' + childProviders[active.provider] + ' 中打开原会话，连接并空闲后将自动按顺序发送。\n' + name : name
+      ? translate("请在 ") + childProviders[active.provider] + translate(" 中打开原会话，连接并空闲后将自动按顺序发送。\n") + name : name
     if (binding.textContent !== connection.label) binding.textContent = connection.label
   }
   const task = latestMemberTasks().get(active.id)
@@ -1642,16 +1647,16 @@ function renderWorkers(preserveScroll = false) {
     const link = taskPanel.querySelector('button')
     const label = taskPanel.querySelector('.brief-status')
     link.dataset.id = task.id
-    link.title = `查看任务 · ${task.title}`
+    link.title = translate("查看任务 · {0}", task.title)
     const display = taskDisplay(task)
     label.dataset.status = display.status
     briefText(taskPanel, '.truncate', task.title)
-    briefText(taskPanel, '.brief-status', display.label || '状态未知')
+    briefText(taskPanel, '.brief-status', display.label || translate("状态未知"))
     briefText(taskPanel, '.thread-task-result', batchTask(task) ? batchResultLabel(currentBatchReplies.get(task.id))
       : task.status !== 'stale' && task.summary
         ? project.messages.some(m=>m.threadId===active.id && m.kind==='reply' &&
             (m.exchange?.runId===task.messageId || m.originRunId===task.messageId))
-          ? '交付正文见下方' : '仅有摘要或状态记录 · '+task.summary
+          ? translate("交付正文见下方") : translate("仅有摘要或状态记录 · ")+task.summary
         : '')
   }
   const notes = project.messages.filter(m => (m.threadId === active.id && (isConversationEntry(m) || m.kind === 'activity')) ||
@@ -1666,9 +1671,9 @@ function renderWorkers(preserveScroll = false) {
 
 function dialog(title, body, submit, action) {
   modal.className = ''
-  modal.innerHTML = `<header><h2 id="dialog-title">${title}</h2>${button('cancel','x','关闭')}</header>
+  modal.innerHTML = `<header><h2 id="dialog-title">${title}</h2>${button('cancel','x',translate("关闭"))}</header>
     ${submit ? `<form id="dialog-form">${body}<p class="error" role="alert"></p>
-      <footer><button type="button" class="secondary" data-action="cancel">取消</button><button class="primary" type="submit">${submit}</button></footer>
+      <footer><button type="button" class="secondary" data-action="cancel">${translate("取消")}</button><button class="primary" type="submit">${submit}</button></footer>
     </form>` : body}`
   if (!modal.open) modal.showModal()
   modal.querySelector('input, textarea')?.focus()
@@ -1689,7 +1694,7 @@ function projectForm(p) {
   projectDialog(p, {dialog,modal,change,select,icon,esc,notify})
 }
 function search() {
-  dialog('搜索', '<input id="query" type="search" placeholder="搜索项目、子会话和消息" aria-label="搜索工作台"><div id="results" class="results"></div>')
+  dialog(translate("搜索"), `<input id="query" type="search" placeholder="${translate("搜索项目、子会话和消息")}" aria-label="${translate("搜索工作台")}"><div id="results" class="results"></div>`)
   const query = $('#query')
   query.oninput = () => {
     const term = query.value.trim().toLocaleLowerCase()
@@ -1708,58 +1713,58 @@ function search() {
         }
       }
     }
-    $('#results').innerHTML = matches.join('') || '<p class="hint">没有找到相关内容</p>'
+    $('#results').innerHTML = matches.join('') || `<p class="hint">${translate("没有找到相关内容")}</p>`
   }
   query.oninput()
 }
 function showBrief(taskId) {
-  dialog('项目简报', `<nav class="brief-nav" aria-label="简报目录">
-    <button type="button" data-action="brief-section" data-id="brief-orders-title" hidden>派单详情</button>
-    <button type="button" data-action="brief-section" data-id="brief-plan-title" hidden>工作计划</button>
-    <button type="button" data-action="brief-section" data-id="brief-task-title">任务清单</button>
-    <button type="button" data-action="brief-section" data-id="brief-inbox-title">成员来信</button>
+  dialog(translate("项目简报"), `<nav class="brief-nav" aria-label="${translate("简报目录")}">
+    <button type="button" data-action="brief-section" data-id="brief-orders-title" hidden>${translate("派单详情")}</button>
+    <button type="button" data-action="brief-section" data-id="brief-plan-title" hidden>${translate("工作计划")}</button>
+    <button type="button" data-action="brief-section" data-id="brief-task-title">${translate("任务清单")}</button>
+    <button type="button" data-action="brief-section" data-id="brief-inbox-title">${translate("成员来信")}</button>
   </nav><div class="brief-scroll">
     <p class="brief-project"></p>
     <details class="brief-resources" hidden>
-      <summary>成员模型与额度</summary>
+      <summary>${translate("成员模型与额度")}</summary>
       <div class="resource-actions">
-        <span>仅统计本项目各 CLI 最近 64 次派单。模型目录不代表调用权限。</span>
-        <button type="button" class="secondary" data-action="refresh-resources" hidden>刷新 Codex</button>
+        <span>${translate("仅统计本项目各 CLI 最近 64 次派单。模型目录不代表调用权限。")}</span>
+        <button type="button" class="secondary" data-action="refresh-resources" hidden>${translate("刷新 Codex")}</button>
       </div>
       <div class="resource-cards"></div>
     </details>
     <section id="brief-orders" hidden>
-      <h3 id="brief-orders-title" tabindex="-1">派单详情与协调记录</h3>
-      <details class="brief-steps" hidden><summary>任务进度与依赖</summary>
+      <h3 id="brief-orders-title" tabindex="-1">${translate("派单详情与协调记录")}</h3>
+      <details class="brief-steps" hidden><summary>${translate("任务进度与依赖")}</summary>
         <p class="lead-work-next" hidden></p>
-        <ol class="lead-work-steps" aria-label="任务进度清单"></ol>
+        <ol class="lead-work-steps" aria-label="${translate("任务进度清单")}"></ol>
       </details>
       <div class="brief-orders-list"></div>
     </section>
     <section class="brief-plan" aria-labelledby="brief-plan-title" hidden>
       <div class="brief-plan-header">
-        <h3 tabindex="-1" id="brief-plan-title">${icon('board')}工作计划 <span class="brief-plan-version"></span></h3>
+        <h3 tabindex="-1" id="brief-plan-title">${translate("{0}工作计划", icon('board'))} <span class="brief-plan-version"></span></h3>
         <div class="brief-plan-progress" hidden>
-          <progress aria-label="工作计划进度"></progress><span></span>
+          <progress aria-label="${translate("工作计划进度")}"></progress><span></span>
         </div>
       </div>
       <p class="brief-plan-goal"></p>
       <ol class="brief-plan-steps" role="list"></ol>
     </section>
     <details class="brief-item brief-contexts" hidden>
-      <summary><span class="brief-identity"><strong>共享资料</strong></span><span class="count"></span>${icon('down')}</summary>
+      <summary><span class="brief-identity"><strong>${translate("共享资料")}</strong></span><span class="count"></span>${icon('down')}</summary>
       <ul class="brief-details brief-context-list"></ul>
     </details>
     <div class="brief-grid">
       <section aria-labelledby="brief-task-title">
-        <h3 tabindex="-1" id="brief-task-title">任务清单 <span class="count"></span></h3>
+        <h3 tabindex="-1" id="brief-task-title">${translate("任务清单")} <span class="count"></span></h3>
         <div id="brief-tasks"></div>
-        <p class="brief-empty" id="brief-tasks-empty">还没有任务。可以让 Coordinator 分派任务。</p>
+        <p class="brief-empty" id="brief-tasks-empty">${translate("还没有任务。可以让 Coordinator 分派任务。")}</p>
       </section>
       <section aria-labelledby="brief-inbox-title">
-        <h3 tabindex="-1" id="brief-inbox-title">成员来信 <span class="count"></span></h3>
+        <h3 tabindex="-1" id="brief-inbox-title">${translate("成员来信")} <span class="count"></span></h3>
         <div id="brief-inbox"></div>
-        <p class="brief-empty" id="brief-inbox-empty">还没有成员主动来信。</p>
+        <p class="brief-empty" id="brief-inbox-empty">${translate("还没有成员主动来信。")}</p>
       </section>
     </div>
   </div>`)
@@ -1792,25 +1797,25 @@ function syncBriefPlan(plan) {
   const bar = progress.querySelector('progress')
   bar.max = steps.length || 1
   bar.value = done
-  briefText(progress, 'span', `已完成 ${done} / ${steps.length}`)
+  briefText(progress, 'span', translate("已完成 {0} / {1}", done, steps.length))
   briefText(section, '.brief-plan-version', plan ? `v${plan.version}` : '')
   briefText(section, '.brief-plan-goal', plan?.goal || (project.coordinator
-    ? '尚无计划。可以请 Coordinator 整理目标和步骤。' : '绑定 Coordinator 后可以建立工作计划。'))
+    ? translate("尚无计划。可以请 Coordinator 整理目标和步骤。") : translate("绑定 Coordinator 后可以建立工作计划。")))
   const titles = new Map(steps.map(step => [step.id, step.title]))
   const ready = new Set(plan?.ready)
   const list = section.querySelector('.brief-plan-steps')
   const markup = steps.map(step => {
     const status = Object.hasOwn(planLabels, step.status) ? step.status : 'pending'
     const dependencies = step.dependsOn.map(id => titles.get(id) || id).join('、')
-    const statusLabel = status === 'pending' && ready.has(step.id) ? '可开始' : planLabels[status]
-    const evidenceLabel = status === 'blocked' ? '受阻原因' : status === 'done' ? '验收依据' : '证据'
+    const statusLabel = status === 'pending' && ready.has(step.id) ? translate("可开始") : planLabels[status]
+    const evidenceLabel = status === 'blocked' ? translate("受阻原因") : status === 'done' ? translate("验收依据") : translate("证据")
     return `<li data-status="${status}">
       <div class="brief-plan-step">
-        <strong>${esc(step.title)}</strong>${step.critical ? '<span class="plan-critical">关键步骤</span>' : ''}
+        <strong>${esc(step.title)}</strong>${step.critical ? `<span class="plan-critical">${translate("关键步骤")}</span>` : ''}
         <span class="brief-status" data-status="${status}">${statusLabel}</span>
       </div>
       ${step.owner || dependencies ? `<p class="brief-plan-meta">${esc([
-        step.owner, dependencies && `依赖 ${dependencies}`
+        step.owner, dependencies && translate("依赖 {0}", dependencies)
       ].filter(Boolean).join(' · '))}</p>` : ''}
       ${step.evidence ? `<p class="brief-plan-evidence"><span>${evidenceLabel}</span> ${esc(step.evidence)}</p>` : ''}
     </li>`
@@ -1826,25 +1831,25 @@ function briefItem(task) {
     </summary>
     <div class="brief-details">
       ${task ? `<dl>
-        <div class="brief-requirement"><dt>当前要求</dt><dd></dd></div>
-        <div class="brief-context-reference" hidden><dt>引用的共享资料</dt><dd></dd></div>
-        <div class="brief-batch-paths" hidden><dt>授权文件</dt><dd><code></code></dd></div>
-        <div class="brief-batch-base" hidden><dt>原始基线</dt><dd><code></code></dd></div>
+        <div class="brief-requirement"><dt>${translate("当前要求")}</dt><dd></dd></div>
+        <div class="brief-context-reference" hidden><dt>${translate("引用的共享资料")}</dt><dd></dd></div>
+        <div class="brief-batch-paths" hidden><dt>${translate("授权文件")}</dt><dd><code></code></dd></div>
+        <div class="brief-batch-base" hidden><dt>${translate("原始基线")}</dt><dd><code></code></dd></div>
         <div class="brief-result"><dt></dt><dd></dd></div>
         <div class="brief-evidence"><dt></dt><dd></dd></div>
       </dl>
       <section class="brief-verification" hidden>
-        <h4>${icon('check')}独立验收 <span class="brief-status"></span></h4>
+        <h4>${translate("{0}独立验收", icon('check'))} <span class="brief-status"></span></h4>
         <p class="brief-verification-summary"></p>
         <dl>
-          <div><dt>基线</dt><dd><code></code></dd></div>
-          <div><dt>验收修订</dt><dd><code></code></dd></div>
-          <div class="brief-verification-files"><dt>文件</dt><dd><code></code></dd></div>
+          <div><dt>${translate("基线")}</dt><dd><code></code></dd></div>
+          <div><dt>${translate("验收修订")}</dt><dd><code></code></dd></div>
+          <div class="brief-verification-files"><dt>${translate("文件")}</dt><dd><code></code></dd></div>
         </dl>
       </section>` : '<p class="brief-letter"></p>'}
       <div class="brief-footer">
         <time></time>
-        <button type="button" data-action="result">${icon('chats')}<span>打开子会话</span></button>
+        <button type="button" data-action="result">${icon('chats')}<span>${translate("打开子会话")}</span></button>
       </div>
     </div>`
   return row
@@ -1854,25 +1859,25 @@ function updateBriefItem(row, entry, task, threads) {
   const candidate = assignment ? currentBatchReplies.get(entry.id) : null
   briefText(row, '.brief-identity strong', task ? entry.title : entry.owner)
   briefText(row, '.brief-meta', task
-    ? [entry.owner, `要求 v${entry.version}`, entry.attempt > 0 ? `第 ${entry.attempt} 次派发` : '',
-      assignment ? `${batchRoles[assignment.role]} · ${assignment.paths.length} 个授权文件` : ''].filter(Boolean).join(' · ') : '')
+    ? [entry.owner, translate("要求 v{0}", entry.version), entry.attempt > 0 ? translate("第 {0} 次派发", entry.attempt) : '',
+      assignment ? translate("{0} · {1} 个授权文件", batchRoles[assignment.role], assignment.paths.length) : ''].filter(Boolean).join(' · ') : '')
   const label = row.querySelector('.brief-status')
   const display = task && taskDisplay(entry)
   const status = task ? display.status : entry.delivery
   label.dataset.status = status
   briefText(row, '.brief-status', task
-    ? (display.label || '状态未知')
-    : (Object.hasOwn(noticeLabels, status) ? noticeLabels[status] : '投递状态未知'))
+    ? (display.label || translate("状态未知"))
+    : (Object.hasOwn(noticeLabels, status) ? noticeLabels[status] : translate("投递状态未知")))
   if (task) {
     const outdated = (entry.summary || entry.evidence) && (entry.status === 'stale' || (entry.runVersion && entry.runVersion !== entry.version))
-    const run = entry.runVersion > 0 ? ` · 派发时要求 v${entry.runVersion}` : ''
-    briefText(row, '.brief-requirement dd', entry.requirement || '未记录要求。')
+    const run = entry.runVersion > 0 ? translate(" · 派发时要求 v{0}", entry.runVersion) : ''
+    briefText(row, '.brief-requirement dd', entry.requirement || translate("未记录要求。"))
     const reference = row.querySelector('.brief-context-reference')
     reference.hidden = !entry.context
     if (entry.context) {
       const {name, version, latest} = entry.context
       const update = Number.isFinite(latest) && latest !== version
-        ? ` · 最新 v${latest}，请按最新版重新核对。` : ''
+        ? translate(" · 最新 v{0}，请按最新版重新核对。", latest) : ''
       briefText(reference, 'dd', `「${name}」v${version}${update}`)
     }
     row.querySelector('.brief-batch-paths').hidden = !assignment
@@ -1880,16 +1885,16 @@ function updateBriefItem(row, entry, task, threads) {
     if (assignment) {
       briefText(row, '.brief-batch-paths code', assignment.paths.join('\n'))
       briefText(row, '.brief-batch-base code', assignment.baseline)
-      briefText(row, '.brief-result dt', '候选摘要' + run)
+      briefText(row, '.brief-result dt', translate("候选摘要") + run)
       const candidateSummary = candidate?.status === 'ready'
-        ? candidate.files.map(file => `${file.path} · ${file.content.length} 字符`).join('\n')
+        ? candidate.files.map(file => translate("{0} · {1} 字符", file.path, file.content.length)).join('\n')
         : batchResultLabel(candidate)
       briefText(row, '.brief-result dd', candidateSummary)
     } else {
-      briefText(row, '.brief-result dt', (outdated ? '过期结果 · 仅供参考' : '结果摘要') + run)
-      briefText(row, '.brief-result dd', entry.summary || '暂无结果。')
+      briefText(row, '.brief-result dt', (outdated ? translate("过期结果 · 仅供参考") : translate("结果摘要")) + run)
+      briefText(row, '.brief-result dd', entry.summary || translate("暂无结果。"))
     }
-    briefText(row, '.brief-evidence dt', outdated ? '过期结果的证据' : '验收证据')
+    briefText(row, '.brief-evidence dt', outdated ? translate("过期结果的证据") : translate("验收证据"))
     briefText(row, '.brief-evidence dd', entry.evidence || '')
     row.querySelector('.brief-evidence').hidden = !entry.evidence
     const verification = row.querySelector('.brief-verification')
@@ -1899,7 +1904,7 @@ function updateBriefItem(row, entry, task, threads) {
       const verificationStatus = verification.querySelector('.brief-status')
       const stale = entry.verification.stale || entry.status === 'stale' || (entry.runVersion && entry.runVersion !== entry.version)
       verificationStatus.dataset.status = stale ? 'stale' : passed ? 'accepted' : 'returned'
-      briefText(verification, '.brief-status', stale ? '记录已过期' : passed ? '通过' : '未通过')
+      briefText(verification, '.brief-status', stale ? translate("记录已过期") : passed ? translate("通过") : translate("未通过"))
       briefText(verification, '.brief-verification-summary', summary)
       briefText(verification, 'dl > div:nth-child(1) code', baseline)
       briefText(verification, 'dl > div:nth-child(2) code', revision)
@@ -1917,7 +1922,7 @@ function updateBriefItem(row, entry, task, threads) {
     if (!time.hidden) {
       const date = new Date(timestamp)
       time.dateTime = date.toISOString()
-      time.textContent = (task ? '更新于 ' : '收到于 ') + dateTime.format(date)
+      time.textContent = (task ? translate("更新于 ") : translate("收到于 ")) + dateTime.format(date)
     }
   }
   const link = row.querySelector('.brief-footer button')
@@ -1925,7 +1930,7 @@ function updateBriefItem(row, entry, task, threads) {
   link.dataset.id = projectId
   link.dataset.child = entry.threadId
   link.dataset.entry = candidate?.id || (task ? entry.messageId || '' : '')
-  briefText(link, 'span', candidate ? '查看成员交付' : '打开子会话')
+  briefText(link, 'span', candidate ? translate("查看成员交付") : translate("打开子会话"))
 }
 function syncBriefItems(id, entries, task, threads) {
   const list = $(id)
@@ -2017,7 +2022,7 @@ function renderBrief() {
   const trigger = $('#brief-button')
   briefText(trigger, '.brief-attention', String(attention))
   trigger.querySelector('.brief-attention').hidden = !attention
-  trigger.setAttribute('aria-label', attention ? `项目简报，${attention} 项任务需关注` : '项目简报')
+  trigger.setAttribute('aria-label', attention ? translate("项目简报，{0} 项任务需关注", attention) : translate("项目简报"))
   if (!modal.open || !modal.classList.contains('project-brief')) return
 
   const focused = modal.contains(document.activeElement) ? document.activeElement : null
@@ -2054,27 +2059,27 @@ function renderBrief() {
 function mention() {
   if(project.lead?.active) {
     const threads=project.threads.filter(t=>t.status==='open')
-    return dialog('进入成员对话',`<p>打开右栏，在成员原会话中直接交谈。中栏草稿会保留。</p>
-      <div class="results">${threads.map(t=>`<button data-action="thread" data-id="${esc(t.id)}">${memberDot(memberState(t))}${text(t.title)}</button>`).join('')||'<p>派发后可在这里选择成员。</p>'}</div>`)
+    return dialog(translate("进入成员对话"),`<p>${translate("打开右栏，在成员原会话中直接交谈。中栏草稿会保留。")}</p>
+      <div class="results">${threads.map(t=>`<button data-action="thread" data-id="${esc(t.id)}">${memberDot(memberState(t))}${text(t.title)}</button>`).join('')||`<p>${translate("派发后可在这里选择成员。")}</p>`}</div>`)
   }
   const threads = project.threads.filter(t => t.status === 'open' && !isCli(t))
-  dialog('指定子会话', `<p>${project.coordinator
-    ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
-    : '输入框里的内容将保存到选中的子会话。'} 要发送到桌面会话，请使用右侧子会话的输入框。</p>
+  dialog(translate("指定子会话"), `<p>${translate("{0} 要发送到桌面会话，请使用右侧子会话的输入框。", project.coordinator
+    ? translate("选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。")
+    : translate("输入框里的内容将保存到选中的子会话。"))}</p>
     <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${memberDot(memberState(t))}${text(t.title)}</button>`).join('')}
     </div>`)
 }
 async function coordinators() {
   const selectedProject = project
   const bound = selectedProject.coordinator
-  dialog('选择 Coordinator 会话', `<p>${coordinatorScope} 切换时会保留原有草稿。</p>
+  dialog(translate("选择 Coordinator 会话"), `<p>${translate("{0} 切换时会保留原有草稿。", coordinatorScope)}</p>
     <p>${coordinatorInstructions(bound)}</p>
     <div class="results coordinator-options" data-bound="${esc(bound?.id)}">
       <button data-action="bind-coordinator" ${bound ? '' : 'disabled'}>
-        ${icon('pc')}<span>本地记录</span>${bound ? '' : '<small>当前使用</small>'}</button>
-      ${bound ? '' : `<button data-action="create-coordinator">${icon('plus')}创建 Codex Coordinator</button>`}
-      ${selectedProject.path ? '<div class="coordinator-sessions" aria-live="polite"><p>正在查找同一项目的 Codex Desktop 会话…</p></div>'
-        : `<button data-action="edit">${icon('folder')}设置用于连接 Desktop 的项目目录</button>`}
+        ${icon('pc')}<span>${translate("本地记录")}</span>${bound ? '' : `<small>${translate("当前使用")}</small>`}</button>
+      ${bound ? '' : `<button data-action="create-coordinator">${translate("{0}创建 Codex Coordinator", icon('plus'))}</button>`}
+      ${selectedProject.path ? `<div class="coordinator-sessions" aria-live="polite"><p>${translate("正在查找同一项目的 Codex Desktop 会话…")}</p></div>`
+        : `<button data-action="edit">${translate("{0}设置用于连接 Desktop 的项目目录", icon('folder'))}</button>`}
     </div>
     <p class="error" role="alert"></p>`)
   const list = modal.querySelector('.coordinator-sessions')
@@ -2082,15 +2087,15 @@ async function coordinators() {
   try {
     const response = await fetch('/api/coordinators?' + new URLSearchParams({projectId: selectedProject.id}), {cache:'no-store'})
     const result = await response.json()
-    if (!response.ok) throw Error(result.error || '无法加载 Codex Desktop 会话')
+    if (!response.ok) throw Error(translateApiError(result.error, translate("无法加载 Codex Desktop 会话")))
     if (!list.isConnected || !modal.open) return
     list.innerHTML = result.sessions.map(session => {
       const selected = bound?.id === session.id
       const statusLabel = Object.hasOwn(sessionLabels, session.status) ? sessionLabels[session.status] : sessionLabels.unknown
       return `<button data-action="bind-coordinator" data-id="${esc(session.id)}" title="${esc(session.name)} · ${esc(session.id)}" ${selected ? 'disabled' : ''}>
         ${icon('chats')}<span>${text(session.name)}<small>${esc(session.id.slice(-8))} · ${statusLabel}</small></span>
-        ${selected ? '<small>已绑定</small>' : ''}</button>`
-    }).join('') || '<p>当前项目没有可选的 Codex Desktop 会话。</p>'
+        ${selected ? `<small>${translate("已绑定")}</small>` : ''}</button>`
+    }).join('') || `<p>${translate("当前项目没有可选的 Codex Desktop 会话。")}</p>`
   } catch (error) {
     if (list.isConnected && modal.open) list.textContent = error.message
   }
@@ -2122,7 +2127,7 @@ async function submitCoordinatorSetup(form, action) {
   const path = form.elements.path.value.trim()
   errorLine.textContent = ''
   if (action === 'connect' && !path) {
-    errorLine.textContent = '请输入现有 Codex Desktop 会话所在的项目目录。'
+    errorLine.textContent = translate("请输入现有 Codex Desktop 会话所在的项目目录。")
     form.elements.path.focus()
     return
   }
@@ -2181,22 +2186,22 @@ async function threadSessions(id) {
   if (!thread) return
   const selectedProjectId = projectId
   const bound = externalSession(thread)
-  dialog('选择子会话接入', `<p>绑定后，右侧输入框会发送到选中的会话，发送的消息和回复也会留在此子会话。</p>
+  dialog(translate("选择子会话接入"), `<p>${translate("绑定后，右侧输入框会发送到选中的会话，发送的消息和回复也会留在此子会话。")}</p>
     <div class="thread-session-options">
       <div class="results coordinator-options">
         <button data-action="bind-thread" data-child="${esc(id)}" data-provider="${externalProvider(thread)}" ${bound ? '' : 'disabled'}>
-          ${icon('pc')}<span>本地记录</span><small>${bound ? '解除绑定' : '当前使用'}</small></button>
+          ${icon('pc')}<span>${translate("本地记录")}</span><small>${bound ? translate("解除绑定") : translate("当前使用")}</small></button>
         ${Object.entries(childProviders).map(([provider, name]) => `
           <section class="thread-session-group" data-provider="${provider}" aria-labelledby="sessions-${provider}">
             <h3 id="sessions-${provider}">${name}</h3>
             ${provider === 'antigravity' ? `<p class="thread-session-status antigravity-status" data-connected="${Boolean(state.antigravityConnected)}" role="status">${antigravityStatus(state.antigravityConnected)}</p>` : ''}
-            <div class="coordinator-sessions" aria-live="polite"><p>正在查找本机 ${name} 会话…</p></div>
+            <div class="coordinator-sessions" aria-live="polite"><p>${translate("正在查找本机 {0} 会话…", name)}</p></div>
           </section>`).join('')}
       </div>
       <form class="manual-thread-binding" hidden>
-        <label>Antigravity Desktop 会话 UUID<input name="sessionId" maxlength="36" required autocapitalize="off" spellcheck="false"
+        <label>${translate("Antigravity Desktop 会话 UUID")}<input name="sessionId" maxlength="36" required autocapitalize="off" spellcheck="false"
           pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"></label>
-        <button class="primary" type="submit">绑定会话</button>
+        <button class="primary" type="submit">${translate("绑定会话")}</button>
       </form>
     </div>
     <p class="error" role="alert"></p>`)
@@ -2216,7 +2221,7 @@ async function threadSessions(id) {
       const query = new URLSearchParams({projectId: selectedProjectId})
       const response = await fetch(`/api/${provider==='codex-desktop'?'coordinators':provider+'/sessions'}?${query}`, {cache:'no-store'})
       const result = await response.json()
-      if (!response.ok) throw Error(result.error || '无法加载 ' + name + ' 会话')
+      if (!response.ok) throw Error(translateApiError(result.error, translate("无法加载 ") + name + translate(" 会话")))
       if (!options.isConnected || !modal.open) return
       if (provider === 'antigravity') {
         const status = group.querySelector('.antigravity-status')
@@ -2230,10 +2235,10 @@ async function threadSessions(id) {
         return `<button data-action="bind-thread" data-id="${esc(session.id)}" data-child="${esc(id)}" data-provider="${provider}"
           title="${esc(session.name)} · ${esc(session.id)}" ${selected ? 'disabled' : ''}>
           ${icon('chats')}<span>${text(session.name)}<small>${esc(session.id.slice(-8))} · ${statusLabel}</small></span>
-          ${selected ? '<small>已绑定</small>' : ''}</button>`
+          ${selected ? `<small>${translate("已绑定")}</small>` : ''}</button>`
       }).join('') || (provider === 'antigravity'
-        ? '<p>会话列表为空。可以输入会话 UUID 绑定。</p>'
-        : `<p>当前项目没有可选的 ${name} 会话。</p>`)
+        ? `<p>${translate("会话列表为空。可以输入会话 UUID 绑定。")}</p>`
+        : `<p>${translate("当前项目没有可选的 {0} 会话。", name)}</p>`)
     } catch (error) {
       if (!options.isConnected || !modal.open) return
       list.textContent = error.message
@@ -2246,12 +2251,12 @@ async function loadCodexCapabilities(form) {
   const statusLine = form.querySelector('.codex-capabilities')
   try {
     const response = await fetch('/api/codex-capabilities', {cache:'no-store'})
-    if (!response.ok) throw Error('无法加载 Codex 模型与额度。')
+    if (!response.ok) throw Error(translate("无法加载 Codex 模型与额度。"))
     const {models, available, windows, asOf} = await response.json()
     if (!form.isConnected || !modal.open) return
     const list = form.querySelector('datalist')
-    list.replaceChildren(new Option('沿用 Codex 默认模型', 'default'),
-      ...models.map(item => new Option(item.default ? item.model + ' · 默认' : item.model, item.model)))
+    list.replaceChildren(new Option(translate("沿用 Codex 默认模型"), 'default'),
+      ...models.map(item => new Option(item.default ? item.model + translate(" · 默认") : item.model, item.model)))
     function showEfforts() {
       const selected = model.value.trim()
       const supported = selected === 'default' ? models.find(item => item.default) : models.find(item => item.model === selected)
@@ -2262,13 +2267,13 @@ async function loadCodexCapabilities(form) {
     }
     model.addEventListener('input', showEfforts)
     showEfforts()
-    const limits = windows.map(limit => `额度已用 ${tokenCount.format(limit.usedPercent)}%` +
-      (limit.resetsAt ? ` · ${dateTime.format(limit.resetsAt * 1000)} 重置` : ''))
-    statusLine.textContent = [available === false ? '当前账户额度受限' : '', ...limits].filter(Boolean).join(' / ')
-    if (!statusLine.textContent && available === null) statusLine.textContent = '额度暂不可用。'
-    if (asOf) statusLine.title = '更新于 ' + dateTime.format(asOf)
+    const limits = windows.map(limit => translate("额度已用 {0}%", tokenCount.format(limit.usedPercent)) +
+      (limit.resetsAt ? translate(" · {0} 重置", dateTime.format(limit.resetsAt * 1000)) : ''))
+    statusLine.textContent = [available === false ? translate("当前账户额度受限") : '', ...limits].filter(Boolean).join(' / ')
+    if (!statusLine.textContent && available === null) statusLine.textContent = translate("额度暂不可用。")
+    if (asOf) statusLine.title = translate("更新于 ") + dateTime.format(asOf)
   } catch {
-    if (form.isConnected && modal.open) statusLine.textContent = '暂时无法读取 Codex 模型与额度。'
+    if (form.isConnected && modal.open) statusLine.textContent = translate("暂时无法读取 Codex 模型与额度。")
   }
 }
 async function coordinatorHandoff() {
@@ -2280,15 +2285,15 @@ async function coordinatorHandoff() {
   const role = handoff.role==='coordinator' ? 'member' : 'coordinator'
   const label = handoffLabel(handoff)
   const reason = role==='coordinator'
-    ? '原 Codex 将在原会话继续，并重新获得本项目的主会话权限，可查阅简报和已发布资料。自建主对话与历史会保留。'+
-      (handoff.managed ? '' : '对这个常驻成员的现有派单授权将撤销。')
-    : (handoff.managed ? '原托管 Codex 会保留原会话并交回主会话权限。'
-      : '原 Codex 将回到右栏并交回主会话权限。再次派单需要重新授权。')+
-      '自建 Coordinator 会继续原来的主对话。原账号未连接时，消息会留在本机排队。'
+    ? translate("原 Codex 将在原会话继续，并重新获得本项目的主会话权限，可查阅简报和已发布资料。自建主对话与历史会保留。")+
+      (handoff.managed ? '' : translate("对这个常驻成员的现有派单授权将撤销。"))
+    : (handoff.managed ? translate("原托管 Codex 会保留原会话并交回主会话权限。")
+      : translate("原 Codex 将回到右栏并交回主会话权限。再次派单需要重新授权。"))+
+      translate("自建 Coordinator 会继续原来的主对话。原账号未连接时，消息会留在本机排队。")
   dialog(label,`<p><strong>${esc(handoff.name)}</strong></p><p>${reason}</p>
-    <p>还有执行中、排队或待核对的工作时，请先在原会话和任务回执中处理。</p>`,label,async ()=>{
-    if (projectId!==p.id) throw Error('项目已切换，请重新核对。')
-    if (review && !review.input.checked) throw Error('请先在原会话核对结果未知的记录。')
+    <p>${translate("还有执行中、排队或待核对的工作时，请先在原会话和任务回执中处理。")}</p>`,label,async ()=>{
+    if (projectId!==p.id) throw Error(translate("项目已切换，请重新核对。"))
+    if (review && !review.input.checked) throw Error(translate("请先在原会话核对结果未知的记录。"))
     if (review) review.input.disabled = true
     try {
       await leadAction(p,'handoff',{role,confirm:true,...(review ? {handoffStamp:review.stamp} : {})})
@@ -2304,14 +2309,45 @@ async function coordinatorHandoff() {
     review.input.onchange = () => { submit.disabled = !review.input.checked }
   }
 }
+function languageControls() {
+  return `<div class="setting interface-language"><span>${translate("界面语言")}</span>
+    <div class="line"><button type="button" class="secondary" data-action="set-language" data-id="zh-CN"
+      lang="zh-CN" aria-pressed="${language==='zh-CN'}">${translate("简体中文")}</button>
+      <button type="button" class="secondary" data-action="set-language" data-id="en"
+      lang="en" aria-pressed="${language==='en'}">English</button></div></div>`
+}
+function changeLanguage(value) {
+  if (value===language) return
+  if (document.querySelector('dialog[open]:not(#modal)') || modal.open && !modal.querySelector('.interface-language')) {
+    notify(translate("请先关闭当前对话框，再切换界面语言。"))
+    return
+  }
+  if (sendingDrafts.size) {
+    notify(translate("请等待当前消息发送完成，再切换界面语言。"))
+    return
+  }
+  const pendingPictures=[...textOutboxes.values()].some(outbox=>outbox.items.some(item=>item.images?.length))
+  if (draftImages.hasImages() || pendingPastes.size || pendingPictures || app.querySelector('[data-listening]')) {
+    notify(translate("请先处理未发送的图片或结束录音，再切换界面语言。"))
+    return
+  }
+  try {
+    if (!saveLanguage(value)) return
+    if (globalThis.threadsDesktop?.reloadForLanguage) globalThis.threadsDesktop.reloadForLanguage(value)
+    else location.reload()
+  }
+  catch { notify(translate("浏览器未能保存语言偏好。")) }
+}
+globalThis.threadsDesktop?.onLanguageRequested?.(changeLanguage)
+
 function settings() {
-  if (!project) return dialog('工作台设置', `<div class="setting"><span>外观</span><button class="secondary" data-action="theme">切换外观</button></div>`)
-  dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
-    <div class="setting"><span>外观</span><button class="secondary" data-action="theme">${theme() === 'dark' ? '切换到浅色' : '切换到深色'}</button></div>
-    <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.lead?.active?leadUI.leadName(project.lead):project.coordinator ? coordinatorName(project.coordinator) : '本地记录')}${icon('down')}</button></div>
-    ${leadHandoff(project)?`<div class="setting"><span>原 Codex</span><button class="secondary" data-action="coordinator-handoff">${handoffLabel(leadHandoff(project))}</button></div>`:''}
-    <p>${project.lead?.active?'Coordinator 使用选定的独立模型。成员对话留在各自会话中。':coordinatorScope+' '+coordinatorInstructions(project.coordinator)}</p>
-    <p>Enter 发送或保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。</p>`)
+  if (!project) return dialog(translate("工作台设置"), `${languageControls()}<div class="setting"><span>${translate("外观")}</span><button class="secondary" data-action="theme">${translate("切换外观")}</button></div>`)
+  dialog(translate("工作台设置"), `${languageControls()}<div class="setting"><span>${translate("本地服务")}</span><span><i class="connection"></i>${connected ? translate("已连接") : translate("重新连接中")}</span></div>
+    <div class="setting"><span>${translate("外观")}</span><button class="secondary" data-action="theme">${theme() === 'dark' ? translate("切换到浅色") : translate("切换到深色")}</button></div>
+    <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.lead?.active?leadUI.leadName(project.lead):project.coordinator ? coordinatorName(project.coordinator) : translate("本地记录"))}${icon('down')}</button></div>
+    ${leadHandoff(project)?`<div class="setting"><span>${translate("原 Codex")}</span><button class="secondary" data-action="coordinator-handoff">${handoffLabel(leadHandoff(project))}</button></div>`:''}
+    <p>${project.lead?.active?translate("Coordinator 使用选定的独立模型。成员对话留在各自会话中。"):coordinatorScope+' '+coordinatorInstructions(project.coordinator)}</p>
+    <p>${translate("Enter 发送或保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。")}</p>`)
 }
 function toggleWorkers() {
   if (isMobile()) app.classList.toggle('show-workers')
@@ -2342,6 +2378,8 @@ async function handle(action, el) {
       break
     case 'cancel': modal.close(); break
     case 'settings': settings(); break
+    case 'language': dialog(translate("界面语言"),languageControls()); break
+    case 'set-language': changeLanguage(id); break
     case 'coordinator-handoff': await coordinatorHandoff(); break
     case 'coordinators':
       if (project.lead?.active || hasLeadFlow(project) && !project.coordinator) setupLead(project)
@@ -2382,10 +2420,10 @@ async function handle(action, el) {
       const selected=project.id
       const message=project.messages.find(m=>m.id===id && m.source==='member-chat' && m.delivery==='unknown')
       const thread=message && project.threads.find(t=>t.id===message.threadId && t.confirmed && isCli(t))
-      if(!thread?.sessionId) throw Error('请先核对原成员身份和消息状态。')
+      if(!thread?.sessionId) throw Error(translate("请先核对原成员身份和消息状态。"))
       const fields={threadId:thread.id,sessionId:thread.sessionId,messageId:id,confirmed:true}
-      return dialog('核对中断','<p>请在原会话检查这条消息是否已经执行。确认后将结束本条记录，不会重发。排在后面的消息会继续发送。</p>',
-        '已核对，继续队列',()=>change('resolveMemberChat',fields,selected))
+      return dialog(translate("核对中断"),`<p>${translate("请在原会话检查这条消息是否已经执行。确认后将结束本条记录，不会重发。排在后面的消息会继续发送。")}</p>`,
+        translate("已核对，继续队列"),()=>change('resolveMemberChat',fields,selected))
     }
     case 'stop-member':
       if (id) {
@@ -2424,17 +2462,17 @@ async function handle(action, el) {
     }
     case 'environment': {
       const env = state.projects.find(p => p.id === id).environment
-      dialog('环境中的项目', `<p>${esc(env)}</p><div class="results">${state.projects.filter(p => p.environment === env).map(p =>
+      dialog(translate("环境中的项目"), `<p>${esc(env)}</p><div class="results">${state.projects.filter(p => p.environment === env).map(p =>
         `<button data-action="result" data-id="${p.id}">${icon('folder')}${text(p.name)}</button>`).join('')}</div>`)
       break
     }
     case 'refresh-resources': {
       if(!project.lead?.active || !project.lead.probeCodex) break
       el.disabled=true
-      el.textContent='查询中…'
+      el.textContent=translate("查询中…")
       try { await leadAction(project,'refreshResources',{}) }
       catch(error) { notify(error.message) }
-      finally { el.disabled=false;el.textContent='刷新 Codex' }
+      finally { el.disabled=false;el.textContent=translate("刷新 Codex") }
       break
     }
     case 'dispatches':
@@ -2448,14 +2486,14 @@ async function handle(action, el) {
     }
     case 'search': search(); break
     case 'history':
-      dialog('项目动态', `<div class="results">${project.messages.filter(m => m.kind !== 'activity').toReversed().slice(0,100).map(m => `
+      dialog(translate("项目动态"), `<div class="results">${project.messages.filter(m => m.kind !== 'activity').toReversed().slice(0,100).map(m => `
         <button data-action="result" data-id="${esc(projectId)}" data-child="${esc(m.threadId)}" data-entry="${esc(m.id)}">
-          ${icon(m.threadId ? 'thread' : 'layers')}${text((verbs[m.kind] || '') + ' ' + m.text)}${stamp(m.createdAt)}</button>`).join('') || '<p class="hint">还没有项目动态</p>'}</div>`)
+          ${icon(m.threadId ? 'thread' : 'layers')}${text((verbs[m.kind] || '') + ' ' + m.text)}${stamp(m.createdAt)}</button>`).join('') || `<p class="hint">${translate("还没有项目动态")}</p>`}</div>`)
       break
     case 'result': {
       if (!state.projects.some(p => p.id === id)) {
         modal.close()
-        notify('项目已删除。')
+        notify(translate("项目已删除。"))
         break
       }
       if (el.hasAttribute('data-keep-thread') && id === projectId) {
@@ -2509,30 +2547,30 @@ async function handle(action, el) {
       const model = customModel
         ? `<input name="model" value="${esc(member.model ?? 'default')}" maxlength="128" required
             pattern="[A-Za-z0-9][A-Za-z0-9._:\\x2F\\x2D]{0,127}" autocapitalize="off" spellcheck="false"
-            title="输入 default 或有效的 ${cliProviders[member.provider]} 模型标识"
+            title="${translate("输入 default 或有效的 {0} 模型标识", cliProviders[member.provider])}"
             ${codex ? 'list="codex-model-options"' : ''}>`
-        : `<select name="model">${options(choices,selection,{default:'沿用 CLI 配置',custom:'自定义模型 ID…',
-            'MiniMax-M4-Highspeed':'MiniMax-M4-Highspeed · 按量计费'})}</select>`
+        : `<select name="model">${options(choices,selection,{default:translate("沿用 CLI 配置"),custom:translate("自定义模型 ID…"),
+            'MiniMax-M4-Highspeed':translate("MiniMax-M4-Highspeed · 按量计费")})}</select>`
       const efforts = agy ? ['default','none','low','medium','high','xhigh','max']
         : codex ? codexEfforts : profile?.efforts ?? ['low','medium','high']
       dialog(cliProviders[member.provider],`
-        <p>Agent 已固定。调整从下一轮开始生效，不打断当前任务。</p>
-        <label>模型${model}</label>
-        ${profile ? `<label data-custom-claude hidden>模型 ID<input name="customId" disabled required maxlength="128" autocapitalize="off" spellcheck="false"
-          value="${selection==='custom' ? esc(member.model) : ''}" placeholder="例如 MiniMax-M4"></label>
+        <p>${translate("Agent 已固定。调整从下一轮开始生效，不打断当前任务。")}</p>
+        <label>${translate("模型{0}", model)}</label>
+        ${profile ? `<label data-custom-claude hidden>${translate("模型 ID")}<input name="customId" disabled required maxlength="128" autocapitalize="off" spellcheck="false"
+          value="${selection==='custom' ? esc(member.model) : ''}" placeholder="${translate("例如 MiniMax-M4")}"></label>
           ${userProfile ? `<div class="handoff-check">
             <label><input name="userSettings" type="checkbox" aria-describedby="profile-warning"
-              ${member.userSettings?'checked':''} ${pending?'disabled':''}>使用本机 Claude Code 用户设置</label>
-            <p id="profile-warning">仅在你信任服务端 ~/.claude/settings.json 时勾选。续接时，原会话上下文和后续消息可能发给其中配置的服务商。</p>
-            ${pending?'<p>请等此成员的任务和待发消息处理完，再切换设置来源。</p>':''}
-          </div>` : profile.profile ? '<p>工作台已指定 Claude Code 设置文件。</p>' : ''}
-          <p>MiniMax 需要已配置的兼容网关。实际型号以回执为准。</p>
-          ${member.usage?.model ? `<p>上轮实际模型 · ${esc(member.usage.model)}</p>` : ''}` : ''}
+              ${member.userSettings?'checked':''} ${pending?'disabled':''}>${translate("使用本机 Claude Code 用户设置")}</label>
+            <p id="profile-warning">${translate("仅在你信任服务端 ~/.claude/settings.json 时勾选。续接时，原会话上下文和后续消息可能发给其中配置的服务商。")}</p>
+            ${pending?`<p>${translate("请等此成员的任务和待发消息处理完，再切换设置来源。")}</p>`:''}
+          </div>` : profile.profile ? `<p>${translate("工作台已指定 Claude Code 设置文件。")}</p>` : ''}
+          <p>${translate("MiniMax 需要已配置的兼容网关。实际型号以回执为准。")}</p>
+          ${member.usage?.model ? `<p>${translate("上轮实际模型 · {0}", esc(member.usage.model))}</p>` : ''}` : ''}
         ${codex ? '<datalist id="codex-model-options"></datalist>' : ''}
-        <label>推理等级<select name="effort">${options(efforts,member.effort ?? 'default',{default:'沿用 CLI 配置'})}</select></label>
+        <label>${translate("推理等级")}<select name="effort">${options(efforts,member.effort ?? 'default',{default:translate("沿用 CLI 配置")})}</select></label>
         ${codex ? '<p class="codex-capabilities" role="status"></p>' : ''}
-        ${customModel ? `<p>填写 default 以沿用 ${cliProviders[member.provider]} 的默认设置。</p>` : ''}`,
-        '保存',data=>change('cliSettings',{threadId:member.id,
+        ${customModel ? `<p>${translate("填写 default 以沿用 {0} 的默认设置。", cliProviders[member.provider])}</p>` : ''}`,
+        translate("保存"),data=>change('cliSettings',{threadId:member.id,
           ...(userProfile && !pending && !!data.userSettings!==member.userSettings ? {userSettings:!!data.userSettings} : {}),
           model:data.model==='custom' && profile ? data.customId.trim() : data.model,effort:data.effort},project))
       if (profile) {
@@ -2554,18 +2592,18 @@ async function handle(action, el) {
         const bubble=el.closest('[data-entry]')?.querySelector('.rich-message')
         const message=project.messages.find(m=>m.id===id)
         const original=memberTexts.get(bubble) ?? (!message?.body && message?.text)
-        if(typeof original!=='string') return notify('请等待正文加载完成')
+        if(typeof original!=='string') return notify(translate("请等待正文加载完成"))
         await navigator.clipboard.writeText(original)
       }
-      notify('已复制')
+      notify(translate("已复制"))
       break
     case 'reply-member-question': {
       const question=project.messages.find(m=>m.id===id && m.questionOpen)
       const thread=project.threads.find(t=>t.id===question?.threadId)
-      if(!thread?.sessionId) return notify('原问题已更新，请刷新后核对。')
+      if(!thread?.sessionId) return notify(translate("原问题已更新，请刷新后核对。"))
       const p=projectId
-      dialog('回复成员问题','<label>回复<textarea name="text" rows="5" maxlength="32000" required></textarea></label>',
-        '发送回复',({text})=>change('sendMemberChat',{threadId:thread.id,sessionId:thread.sessionId,questionId:id,text},p))
+      dialog(translate("回复成员问题"),`<label>${translate("回复")}<textarea name="text" rows="5" maxlength="32000" required></textarea></label>`,
+        translate("发送回复"),({text})=>change('sendMemberChat',{threadId:thread.id,sessionId:thread.sessionId,questionId:id,text},p))
       break
     }
     case 'toggle-message': {
@@ -2575,21 +2613,21 @@ async function handle(action, el) {
       else expandedMessages.delete(key)
       el.closest('.note').querySelector('.message-plain').toggleAttribute('data-collapsed', !expanded)
       el.setAttribute('aria-expanded', expanded)
-      el.textContent = expanded ? '收起' : '展开'
+      el.textContent = expanded ? translate("收起") : translate("展开")
       break
     }
     case 'copy-code':
       await navigator.clipboard.writeText(el.closest('.code-block').querySelector('pre code').textContent)
-      notify('已复制代码')
+      notify(translate("已复制代码"))
       break
     case 'copy-writing':
       await navigator.clipboard.writeText(el.closest('.writing-block').querySelector('.writing-content').innerText)
-      notify('已复制文稿')
+      notify(translate("已复制文稿"))
       break
     case 'preview-image': {
       const image = el.querySelector('img')
       if (!mediaUrl(image?.getAttribute('src'))) break
-      dialog('图片预览', '')
+      dialog(translate("图片预览"), '')
       modal.className = 'image-preview'
       const preview = document.createElement('img')
       preview.src = image.src
@@ -2653,20 +2691,20 @@ app.addEventListener('submit', async e => {
   const images = draftImages.list(pictureDraft)
   if ((!area.value.trim() && !images.length) || sendingDrafts.has(key) || pendingPastes.has(pictureDraft)) return
   const refusal = images.length && pictureRefusal(form)
-  if (refusal) return notify(refusal+' 草稿中的原图已保留。')
+  if (refusal) return notify(refusal+translate(" 草稿中的原图已保留。"))
   const child = rightThread || target
   const childThread = project.threads.find(t => t.id === child)
   const handoff = leadHandoff(project)
   if (child && handoff?.threadId===child && handoff.role==='coordinator') {
-    notify('原 Codex 正临时担任主会话，请在中栏继续。草稿已保留。')
+    notify(translate("原 Codex 正临时担任主会话，请在中栏继续。草稿已保留。"))
     return
   }
   if (childThread?.status === 'done') {
-    notify('子会话已完成。请先重新打开，或取消指定。')
+    notify(translate("子会话已完成。请先重新打开，或取消指定。"))
     return
   }
   if (rightThread && ((externalSession(childThread) || '') !== sessionId || externalProvider(childThread) !== provider)) {
-    notify('子会话接入已更改。草稿已保留。')
+    notify(translate("子会话接入已更改。草稿已保留。"))
     return
   }
   const mode = e.submitter?.value || form.querySelector('.send').value
@@ -2678,7 +2716,7 @@ app.addEventListener('submit', async e => {
     const protection = draftProtection(form)
     // Discussion turns are text only. Keep everything so the user decides.
     if (images.length && (protection.clarification || discussionShortcut.test(value.trimStart()))) {
-      notify('需求讨论暂不接收图片。草稿已保留，请先移除图片或结束讨论。')
+      notify(translate("需求讨论暂不接收图片。草稿已保留，请先移除图片或结束讨论。"))
       return
     }
     const destination = form.dataset.lead
@@ -2733,7 +2771,7 @@ app.addEventListener('submit', async e => {
       select(projectId, child)
     }
   } catch (error) {
-    notify((coordinator || sessionId) && error.status === 409 ? `${error.message}。草稿已保留。` : error.message)
+    notify((coordinator || sessionId) && error.status === 409 ? translate("{0}。草稿已保留。", error.message) : error.message)
   } finally {
     sendingDrafts.delete(key)
     if (savedProject === projectId) {
@@ -2748,7 +2786,7 @@ const events = new EventSource('/api/events')
 function load() {
   refresh().catch(() => {
     connection(false)
-    notify('连接工作台失败，正在重试…')
+    notify(translate("连接工作台失败，正在重试…"))
     setTimeout(load, 3000)
   })
 }
@@ -2764,4 +2802,4 @@ load()
 
 // Older, still-running workbenches can continue to display the existing page
 // during an upgrade. New send routes fail closed until the service reloads.
-import('/panes.js').then(({setupPanes}) => setupPanes(app)).catch(() => notify('请重启工作台以启用新布局和排队发送。'))
+import('/panes.js').then(({setupPanes}) => setupPanes(app)).catch(() => notify(translate("请重启工作台以启用新布局和排队发送。")))

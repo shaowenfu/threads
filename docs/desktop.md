@@ -2,6 +2,8 @@
 
 [简体中文](desktop.zh-CN.md) · [Run from source](../README.md#run-locally)
 
+The default language is Simplified Chinese. Open **界面语言 → English** in the desktop menu to change the workbench, menus and local login prompts together. The application remembers the preference on this device.
+
 ## Choose where to run the workbench
 
 | Environment | Start after extraction | Where your work runs |
@@ -65,8 +67,8 @@ The Windows client leaves WSL commands and system settings under your control. I
 
    Next time, run just `~/Threads-linux-x64/threads-workbench`. If the port or directory is busy, check the existing service before continuing.
 
-2. Open [the workbench](http://127.0.0.1:4317) from Windows. Extract `Threads-win32-x64.zip` and open `Threads.exe`. If the connection fails, check WSL localhost forwarding, the service version and the port, then select **重试** (Retry). Keep the port private to this computer.
-3. **已连接** in the title bar means the window is using an existing service. Closing this window leaves the service running. If the connection drops, restore the original service and let the window reconnect. Review pending messages and the original session before resending anything.
+2. Open [the workbench](http://127.0.0.1:4317) from Windows. Extract `Threads-win32-x64.zip` and open `Threads.exe`. If the connection fails, check WSL localhost forwarding, the service version and the port, then select **Retry**. Keep the port private to this computer.
+3. **Connected** in the title bar means the window is using an existing service. Closing this window leaves the service running. If the connection drops, restore the original service and let the window reconnect. Review pending messages and the original session before resending anything.
 
 The client uses IPv4 loopback at `127.0.0.1:4317` by default. For a custom service `PORT`, fully exit the client and set `THREADS_DESKTOP_PORT` to the same number before relaunching it. The client checks the application name, protocol version and response headers at `GET /api/desktop`. It rejects incompatible services, redirects and timeouts. The check identifies a compatible protocol. It cannot authenticate another local process. Use Threads only on a trusted machine.
 
@@ -75,7 +77,7 @@ The client uses IPv4 loopback at `127.0.0.1:4317` by default. For a custom servi
 The default database is `~/.threads-local/workbench/workbench.sqlite`, shared with the web workbench under the same Linux user. To change it, set `THREADS_HOME` before starting the service to a short, private, writable absolute path on the Linux filesystem. Leave room for the local bridge socket. When connecting to an existing service, that service determines the data directory.
 
 - Wait for tasks to finish and save unsent drafts. Press **Ctrl+C** in the terminal to stop a standalone workbench.
-- **内置服务** in the title bar means the Linux desktop window started the service. Closing that window stops the service for all connected clients. Use the standalone launcher if you want the service to outlive the window.
+- **Built-in service** in the title bar means the Linux desktop window started the service. Closing that window stops the service for all connected clients. Use the standalone launcher if you want the service to outlive the window.
 - Project records persist in SQLite. Expect to reconnect accounts and temporary sessions after a restart. Save drafts separately.
 
 ### Before upgrading or rolling back
@@ -102,7 +104,7 @@ The renderer has no Node.js access. It blocks external navigation, pop-ups and d
 
 ### Sign in to ChatGPT
 
-Select **登录 ChatGPT** or reauthorize an account in the focused desktop window. Choose **继续登录** at the native confirmation prompt. Verify the account in your system browser, finish authorization and return to Threads. The settings view updates automatically. Canceling the prompt leaves the browser closed.
+Select **Sign in to ChatGPT** or reauthorize an account in the focused desktop window. Choose **Continue** at the native confirmation prompt. Verify the account in your system browser, finish authorization and return to Threads. The settings view updates automatically. Canceling the prompt leaves the browser closed.
 
 Signing in from Windows also requires access to a temporary loopback port in WSL. Forwarding port 4317 alone can open the UI while leaving the callback unreachable. If needed, use a browser in the service's environment or a configured OpenRouter account. Never share callback URLs or expose the service to the network.
 
@@ -122,6 +124,7 @@ npm run package --prefix apps/desktop/build
 Find the output in `apps/desktop/dist/`. Linux can also build the Windows client with `npm run package --prefix apps/desktop/build -- win32`. The development version defaults to `0.6.0`. Set `THREADS_DESKTOP_VERSION` to three decimal components, each from 0 to 65535 without leading zeros. The [packager](../apps/desktop/build/package.mjs) pins Electron and verifies its downloads against platform-specific SHA-256 values. Update both checksums when changing Electron. Review the ASAR glob dependency override in the [build manifest](../apps/desktop/build/package.json) and refresh its separate lockfile when upgrading build tools.
 
 - **Linux terminal.** Run `node scripts/check-desktop-headless.mjs` to check startup without system development tools, duplicate launches, interruption and restart. Optionally pass the path to an extracted `Threads-linux-x64` directory.
+- **Native language checks on Linux.** With Xvfb, dbus, at-spi2-core and python3-dbus, run `xvfb-run -a dbus-run-session -- node scripts/check-desktop.mjs --check-native --check-clipboard` in an isolated test environment. This checks the native title, menus and language after a restart.
 - **Linux graphical app.** Run `node scripts/check-desktop.mjs` in a graphical session or `xvfb-run -a node scripts/check-desktop.mjs --check-clipboard` on an isolated virtual display. The clipboard option overwrites that display's clipboard. Tests cover the three panes, renderer isolation, service reuse, SQLite persistence and shutdown.
 - **Windows client.** Run `node scripts/check-desktop-client.mjs` on Windows or in a Linux graphical session. It uses a synthetic local service to test the packaged window, permission boundaries and exit. It does not exercise real WSL forwarding.
 

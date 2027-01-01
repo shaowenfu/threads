@@ -686,3 +686,9 @@ dialog .error { color: #df5955 }
 @media (max-width: 900px) {
   .member-status-action { min-height: 44px }
 }
+
+.welcome-language { margin-block:5px 0; padding:3px 7px; color:var(--low); font-size:12px }
+.interface-language { flex-wrap:wrap }
+.interface-language button[aria-pressed=true] { color:var(--accent); background:var(--chosen) }
+:lang(en) .no-messages:after { content:'No messages yet' }
+:lang(en) #workers [data-activity-status="running"] .activity-steps:empty::before { content:'Waiting for activity from this session…' }

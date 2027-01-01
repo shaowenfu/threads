@@ -11,6 +11,8 @@ const assets={
   '/style.css':'text/css',
   '/worker-resources.css':'text/css',
   '/worker-resources.js':'text/javascript',
+  '/localization.js':'text/javascript',
+  '/locale-en.js':'text/javascript',
 }
 const pageHtml=`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -114,7 +116,7 @@ try {
   await claude.getByText('MiniMax-M4',{exact:true}).waitFor()
   assert.equal(await claude.getByText('本机模型目录',{exact:true}).count(),0)
   await agy.getByText('模型目录未知。',{exact:true}).waitFor()
-  assert.equal(await claude.getByText(/沿用本机 CLI 配置/).count(),1)
+  assert.equal(await claude.getByText(/可在成员设置中明确选择使用本机用户设置/).count(),1)
   assert.equal(await agy.getByText(/沿用本机 CLI 配置/).count(),1)
   assert.equal(await agy.getByText('额度未知。',{exact:true}).count(),1)
 

@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises'
 const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE||'playwright')
 const browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
 const origin='http://localhost:43176'
-const assets=['/style.css','/lead-work.css','/lead-work.js']
+const assets=['/style.css','/lead-work.css','/lead-work.js','/localization.js','/locale-en.js']
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/lead-work.css">
 <div id="lead-goals"></div><div id="lead-work"></div>

@@ -23,6 +23,8 @@ THREADS_UI_CHROMIUM=/absolute/path/to/chromium npm --prefix scripts/ui-smoke tes
 
 | 检查 | 覆盖 |
 | --- | --- |
+| [中英切换](../scripts/check-localization.mjs) | 切换语言、刷新、保留草稿与原文、保护项目删除和窄屏布局 |
+| [成员模型](../scripts/check-cli-model-switch.mjs) | 同一成员下轮切换 MiniMax、排队时保护网关、逐份验收与恢复 |
 | [CLI 权限](../scripts/check-cli-permissions-ui.mjs) | 限定授权、单独审批、聊天继续、停止、验收、归档和恢复 |
 | [自动核验](../scripts/check-lead-automation.mjs) | 逐项目授权、按证据验收文本、保留待核对结果、继续依赖任务与撤回授权 |
 | [成员模型与额度](../scripts/check-worker-resources.mjs) | 显示预设、可见型号、未知或已用额度、项目统计及撤销授权 |

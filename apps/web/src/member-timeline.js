@@ -1,3 +1,4 @@
+import {translate} from './localization.js'
 import {renderMessage} from './rich.js'
 
 // Reassemble before Markdown parsing so a page boundary cannot split a fence.
@@ -15,7 +16,7 @@ export async function loadMemberBody(bubble,m,project) {
     status.disabled=true
     try {
       while(chunks.length<pages) {
-        status.textContent='加载正文 '+(chunks.length+1)+' / '+pages
+        status.textContent=translate("加载正文 ")+(chunks.length+1)+' / '+pages
         query.set('page',chunks.length)
         const response=await fetch('/api/member-output?'+query,{cache:'no-store'})
         if (!bubble.isConnected) return
@@ -29,7 +30,7 @@ export async function loadMemberBody(bubble,m,project) {
       bubble.replaceChildren(renderMessage({...m,text}))
       memberTexts.set(bubble,text)
     } catch {
-      status.textContent='正文加载中断，点击继续'
+      status.textContent=translate("正文加载中断，点击继续")
       status.disabled=false
     }
   }

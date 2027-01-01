@@ -26,10 +26,11 @@ async function fixture(t) {
   const original={id:randomUUID(),name:'原有 Codex 会话',cwd:path,source:'vscode',status:{type:'idle'}}
   const deliveries=[], turns=[], uncertainInputs=[], modelCalls=[], requests=[], unexpected=[], pageErrors=[]
   const hold=Promise.withResolvers()
-  let browser,app,connected=false,heldText,delayedRead
+  let browser,app,connected=false,heldText,delayedRead,delayedState
   t.after(async()=>{
     hold.resolve()
     delayedRead?.release()
+    delayedState?.release()
     await browser?.close()
     if(app?.server.listening) {
       const closed=once(app.server,'close')
@@ -142,6 +143,10 @@ async function fixture(t) {
       unexpected.push(url.origin)
       return route.abort()
     }
+    if(url.pathname==='/api/state' && delayedState) {
+      delayedState.arrive()
+      await delayedState.ready
+    }
     if(request.method()==='POST') {
       const action=request.postDataJSON()
       requests.push({route:url.pathname,action})
@@ -191,6 +196,11 @@ async function fixture(t) {
   await page.goto(origin)
   return {page,composer,center,child,workers,modal,modelDialog,handoff,row,create,configure,find,post,until,
     send,original,deliveries,record,finish,uncertainInputs,modelCalls,requests,holdModel(text){heldText=text;return hold.resolve},
+    holdState() {
+      const first=Promise.withResolvers(),pending=Promise.withResolvers()
+      delayedState={arrive:first.resolve,ready:pending.promise,release:pending.resolve}
+      return {first:first.promise,release(){delayedState=undefined;pending.resolve()}}
+    },
     holdSourceRead(name) {
       const response=Promise.withResolvers(),pending=Promise.withResolvers()
       delayedRead={name,arrive:response.resolve,ready:pending.promise,release:pending.resolve}
@@ -616,7 +626,14 @@ test('brief sources preserve previews and require the current full version and c
   assert.deepEqual(modelCalls,[])
 
   await close()
-  await page.reload()
+  // The button already exists in the static HTML. A slow state request must
+  // not allow the first click to silently disappear during initialization.
+  const pendingState=f.holdState()
+  try {
+    await page.reload()
+    await pendingState.first
+    assert.equal(await page.locator('#brief-button').isDisabled(),true)
+  } finally { pendingState.release() }
   await openBrief()
   await list.getByText(third,{exact:true}).waitFor()
   await close()

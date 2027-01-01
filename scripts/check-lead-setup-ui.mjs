@@ -52,7 +52,7 @@ try {
     const {pathname} = url
     const json = (obj,status=200)=>route.fulfill({status,json:obj})
     if (pathname==='/' && !url.search) return route.fulfill({contentType:'text/html',body:html})
-    if (['/lead-setup.js','/lead-setup.css','/style.css'].includes(pathname) && !url.search) {
+    if (['/lead-setup.js','/lead-setup.css','/style.css','/localization.js','/locale-en.js'].includes(pathname) && !url.search) {
       return route.fulfill({contentType:pathname.endsWith('.js')?'text/javascript':'text/css',
         body:await readFile(new URL('../apps/web/src'+pathname,import.meta.url))})
     }

@@ -11,6 +11,8 @@ const checks = [
   'member-conversation',
   'resident-ui',
   'timeline-ui',
+  'localization',
+  'cli-model-switch',
 ]
 
 if (process.argv.length > 2) {
