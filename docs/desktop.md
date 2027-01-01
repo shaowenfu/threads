@@ -84,7 +84,7 @@ The default database is `~/.threads-local/workbench/workbench.sqlite`, shared wi
 
 1. Review pending work, pause affected projects and save unfinished working copies. Queued deliveries may resume when a restored service starts.
 2. Stop every service using the directory before replacing files. Keep a private copy of the entire stopped data directory and preserve project files separately. Never extract a new build over a running installation or update its source checkout in place.
-3. From a Linux or WSL source checkout, the [backup tool](backup.zh-CN.md) can also create a consistent SQLite snapshot with referenced pasted images. It excludes project files, member working copies, native chat histories and account credentials. The following example uses the default data directory. Choose a new output directory outside it. Both paths must be absolute and the output parent must already exist.
+3. From a Linux or WSL source checkout, the [backup tool](backup.md) can also create a consistent SQLite snapshot with referenced pasted images. It excludes project files, member working copies, native chat histories and account credentials. The following example uses the default data directory. Choose a new output directory outside it. Both paths must be absolute and the output parent must already exist.
 
    ```sh
    node scripts/backup-workbench.mjs \

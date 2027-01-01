@@ -2,15 +2,22 @@
 
 [简体中文](README.zh-CN.md) · [User guide](docs/guide.md) · [Desktop preview](docs/desktop.md) · [Contributing](CONTRIBUTING.md)
 
-Threads recreates the Project Coordinator workflow of Claude Code Projects for local projects with different coding agents and models. Give the Coordinator a goal, keep talking while members work, and open their own conversations to follow progress, answer questions, or review a delivery.
+**One local workbench for your coding agents.**
+
+Keep talking to the Coordinator while members work in parallel. Open any member’s conversation to ask a follow-up, check what the agents told each other and review each delivery separately.
+
+Threads is an independent project recreating the Project Coordinator workflow of Claude Code Projects across local Codex, Claude Code and Antigravity environments.
 
 [![Threads workbench showing the Coordinator and a member conversation](docs/media/threads-demo.gif)](docs/media/threads-demo.mp4)
 
-This short [screen recording](docs/media/threads-demo.mp4) uses the real workbench with simulated members and model responses. See [how to reproduce it](docs/media/README.md).
+**[One timeout, two reviews. Is it safe to click Retry?](docs/blog/README.md)** See how two members split an API review and how one follow-up changes the acceptance test.
+
+This 39-second [screen recording](docs/media/threads-demo.mp4) uses the real workbench with simulated members and model responses. See [how to reproduce it](docs/media/README.md).
 
 ## Run locally
 
-Already running Threads? Keep the old directory and its dependencies intact. [Back up before upgrading](docs/backup.zh-CN.md). To try this version alongside the old one, [unpack it separately and use the isolated preview](docs/desktop.md).
+Already running Threads? Keep the old directory and its dependencies intact. [Back up before upgrading](docs/backup.md). To try this version alongside the old one, [unpack it separately and use the isolated preview](docs/desktop.md).
+
 Use npm and the latest Node.js 24 patch release (24.2.0 or later) on Linux or WSL.
 
 ```sh
@@ -20,7 +27,7 @@ npm start
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317). Keep the service running while you work. Use `PORT` to choose another loopback port.
 
-The **Threads Desktop** preview is optional. Linux x64 includes a local workbench and can also reuse a compatible running service. The Windows x64 client connects to an existing WSL workbench. Desktop clients require a compatible service. Upgrade older services before connecting, and back up your data first. Preview archives are unsigned. Verify the matching SHA-256 checksum and keep the extracted directory together. [Desktop setup and limits](docs/desktop.md) · [Backup and recovery](docs/backup.zh-CN.md)
+The **Threads Desktop** preview is optional. Linux x64 includes a local workbench and can also reuse a compatible running service. The Windows x64 client connects to an existing WSL workbench. Desktop clients require a compatible service. Upgrade older services before connecting, and back up your data first. Preview archives are unsigned. Verify the matching SHA-256 checksum and keep the extracted directory together. [Desktop setup and limits](docs/desktop.md) · [Backup and recovery](docs/backup.md)
 
 **Interface language** · Choose **中文 / English** on the welcome screen, in **设置 → 界面语言** (Settings → Interface language), or in the desktop menu. Threads remembers your choice on this device. Project names, messages, code and model replies stay in their original language.
 
@@ -56,6 +63,8 @@ This setup connects to local sessions with compatible clients. [Codex Cloud inte
 
 ## Contribute
 
-Report a reproducible collaboration issue or propose an adapter using synthetic data. Run `npm run check` for type checks and local tests. The browser smoke suite exercises the actual workbench with simulated providers and sessions. [Contributing](CONTRIBUTING.md) · [中文贡献指南](docs/contributing.zh-CN.md) · [Architecture](docs/architecture.md) · [Offline browser tests](docs/ui-smoke.zh-CN.md) · [Desktop CI](.github/workflows/desktop.yml)
+New here? Pick one interaction from the demo. Tell us what you expected and what happened in [issue #20](https://github.com/shaowenfu/threads/issues/20). Synthetic examples, clearer setup steps and improvements for the agent you use are all welcome.
+
+ Run `npm run check` for type checks and local tests. The browser smoke suite exercises the actual workbench with simulated providers and sessions. [Contributing](CONTRIBUTING.md) · [中文贡献指南](docs/contributing.zh-CN.md) · [Architecture](docs/architecture.md) · [Offline browser tests](docs/ui-smoke.zh-CN.md) · [Desktop CI](.github/workflows/desktop.yml)
 
 Threads is distributed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

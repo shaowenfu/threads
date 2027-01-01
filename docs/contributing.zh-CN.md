@@ -37,6 +37,10 @@ fixture_dir="$(mktemp -d)" &&
 
 适配提案请给出原生接口和已核对的客户端版本。说明如何识别正确的项目和原会话，忙时或离线时能做什么，如何把回复与原请求对应起来。写清哪些消息或文件会传给对方，何时需要用户确认，以及遇到重启或状态不明怎样处理。附上游文档和脱敏或合成的事件示例。可参考[命令行事件解析测试](../tests/agy-cli.test.mjs)和[桌面成员模拟测试](../tests/resident-members.test.mjs)。
 
+## 改进项目演示
+
+请同步更新[中文博文](blog/zh-CN.md)与[英文博文](blog/README.md)。安装依赖后在项目根目录运行 `mkdir -p .threads-local`，然后运行 `node scripts/build-blog.mjs .threads-local/blog-preview`。输出目录必须是新目录。生成后可以离线打开 `zh-CN.html` 或 `index.html`。如需重录，请参考[合成演示说明](media/README.md)。桌面版自动构建会在 `threads-blog` 中附上两种语言的页面和本地视频。
+
 ## 提交和验收 PR
 
 每个 PR 聚焦一项改动，再运行 `npm run check` 做 TypeScript 检查和完整测试。涉及路由、绑定或存储时，请说明改动前后的可见行为。列出定向测试命令、结果、跳过项和已知限制，分别标明模拟和真实联测。经授权在临时项目里做过真实联测时，请附客户端版本。

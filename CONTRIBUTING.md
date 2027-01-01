@@ -37,6 +37,10 @@ Start with the [feature or adapter template](.github/ISSUE_TEMPLATE/proposal.md)
 
 For an adapter, identify the native interface and tested host version. Explain how it finds the intended project and exact session, what actions are possible when that session is busy or offline, and how a reply is matched to its request. Describe which messages and files cross the boundary, when user confirmation is needed, and how a restart or uncertain delivery is handled. Link the relevant upstream documentation and use sanitized or synthetic events in fixtures. See the [CLI event parser tests](tests/agy-cli.test.mjs) and [desktop member fixtures](tests/resident-members.test.mjs) for examples.
 
+## Improve the walkthrough
+
+Edit the [English](docs/blog/README.md) and [Chinese](docs/blog/zh-CN.md) articles together. After installing dependencies, run `mkdir -p .threads-local` followed by `node scripts/build-blog.mjs .threads-local/blog-preview` with a **new** output folder inside an existing directory. Open `index.html` or `zh-CN.html` directly. The optional [recording guide](docs/media/README.md) shows how to recreate the footage without a model account. The desktop workflow attaches the two static pages and local video in the `threads-blog` artifact.
+
 ## Submit a pull request
 
 Keep the patch focused and run `npm run check` for the TypeScript checks and test suite. For routing, binding or storage changes, show the relevant behavior before and after the change. Include the targeted commands and results, any checks you skipped, and remaining limitations. Label simulated checks and live checks separately. Include the host version for any live check you performed in an authorized disposable project.

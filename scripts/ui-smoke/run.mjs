@@ -12,6 +12,7 @@ const checks = [
   'resident-ui',
   'timeline-ui',
   'localization',
+  'blog',
   'cli-model-switch',
 ]
 

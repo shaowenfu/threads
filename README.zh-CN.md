@@ -2,15 +2,22 @@
 
 [English](README.md) · [使用指南](docs/guide.zh-CN.md) · [桌面预览版](docs/desktop.zh-CN.md) · [贡献指南](docs/contributing.zh-CN.md)
 
-Threads 在本地项目中复刻 Claude Code Projects 的 Project Coordinator 协作体验，支持不同的编程 Agent 和模型。把目标交给 Coordinator，成员并行工作时仍可继续主对话，也可以打开成员原会话看进度、回答问题和验收交付。
+**一个本地工作台，协调多个编程 Agent。**
+
+把目标交给中间的 Coordinator，让右侧的成员并行处理。你可以继续讨论需求，也可以直接打开某位成员的原会话追问细节，核对他们之间的消息，再逐份验收交付。
+
+Threads 是独立项目，目标是复刻 Claude Code Projects 的 Project Coordinator 协作体验，接入本机的 Codex、Claude Code 和 Antigravity。
 
 [![Threads 工作台中的 Coordinator 和成员会话](docs/media/threads-demo.gif)](docs/media/threads-demo.mp4)
 
-[自制录屏](docs/media/threads-demo.mp4)使用真实工作台，成员和模型回复为离线模拟。[如何重录](docs/media/README.md)
+**[创建 Issue 超时了，还能再点一次吗？](docs/blog/zh-CN.md)** 这个例子展示了两位成员怎么分工，以及用户中途补充的一句话怎样改变验收标准。
+
+[39 秒自制录屏](docs/media/threads-demo.mp4)使用真实工作台，成员和模型回复为离线模拟。[如何重录](docs/media/README.md)
 
 ## 本地启动
 
 已有工作台在运行时，请保留原目录和依赖，先[备份](docs/backup.zh-CN.md)。如需并排试用，请[另行解压并用独立目录启动](docs/desktop.zh-CN.md)。
+
 在 Linux 或 WSL 的仓库目录使用 Node.js 24 最新补丁版（最低 24.2.0）和 npm。
 
 ```sh
@@ -59,6 +66,8 @@ npm start
 
 ## 参与贡献
 
-欢迎用合成数据复现协作问题，或提出新的适配需求。在仓库根目录执行 `npm run check` 可运行类型检查和本地测试。浏览器冒烟测试使用模拟模型和成员会话，覆盖真实工作台。[贡献指南](docs/contributing.zh-CN.md) · [架构](docs/architecture.md) · [离线浏览器测试](docs/ui-smoke.zh-CN.md) · [桌面 CI](.github/workflows/desktop.yml)
+第一次参与，可以从录屏里挑一个操作，告诉我们哪一步让你犹豫。欢迎在 [Issue #20](https://github.com/shaowenfu/threads/issues/20) 分享合成示例、预期和实际结果，也欢迎为你熟悉的本机 Agent 补充适配或文档。
+
+在仓库根目录执行 `npm run check` 可运行类型检查和本地测试。浏览器冒烟测试使用模拟模型和成员会话，覆盖真实工作台。[贡献指南](docs/contributing.zh-CN.md) · [架构](docs/architecture.md) · [离线浏览器测试](docs/ui-smoke.zh-CN.md) · [桌面 CI](.github/workflows/desktop.yml)
 
 Threads 采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。
