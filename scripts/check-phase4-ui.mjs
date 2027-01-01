@@ -201,7 +201,12 @@ try {
   await waitFor(s=>s.messages.some(m=>m.source==='member-chat' && m.delivery==='scheduled'),'direct chat queued while member works')
   await click('#workers .cli-choice')
   const form=page.locator('#dialog-form')
+  const profile=form.locator('[name=userSettings]')
   if(mini) {
+    if(!process.env.THREADS_CLAUDE_SETTINGS) {
+      assert.ok(await profile.isDisabled(),'disable gateway changes while work or a message is pending')
+      assert.ok(!await profile.isChecked())
+    } else assert.equal(await profile.count(),0)
     await form.locator('[name=model]').selectOption('custom')
     await form.locator('[name=customId]').fill('MiniMax-M2.5')
   }
@@ -234,6 +239,21 @@ try {
   }
   assert.ok(all.messages.some(m=>m.source==='member-chat'&&m.kind==='reply'&&m.text.includes('147')))
   await page.getByText(/追加后共\s*147\s*件/u).last().waitFor()
+  if(mini && !process.env.THREADS_CLAUDE_SETTINGS) {
+    // Only toggle the preference against an offline runner; do not launch a
+    // model or open any local settings to exercise this UI.
+    for(const enabled of [true,false]) {
+      await click('#workers .cli-choice')
+      assert.equal(await profile.isChecked(),!enabled)
+      assert.ok(await profile.isEnabled())
+      await form.getByText(/原会话上下文和后续消息/u).waitFor()
+      await profile.setChecked(enabled)
+      await form.locator('button[type=submit]').click()
+      await form.waitFor({state:'hidden'})
+      await waitFor(s=>s.threads.find(t=>t.id===selected.threadId)?.userSettings===enabled,'remember selected gateway')
+    }
+    assert.equal(launches.length,3)
+  }
   await openDispatches(page)
   const reportsInView=page.locator('#brief-orders .exchange-entry')
   await reportsInView.last().waitFor()

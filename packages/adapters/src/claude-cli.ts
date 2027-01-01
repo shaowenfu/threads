@@ -1,17 +1,18 @@
 import {claudeSessionBusy} from './claude.ts'
 import {homedir} from 'node:os'
-import {isAbsolute,join} from 'node:path'
-import {existsSync} from 'node:fs'
-import {spawn} from 'node:child_process'
+import {isAbsolute,join,relative,sep} from 'node:path'
+import {closeSync,constants,existsSync,fstatSync,openSync,realpathSync} from 'node:fs'
+import {spawn,type ChildProcessWithoutNullStreams} from 'node:child_process'
 import type {Readable} from 'node:stream'
 import {claudeGatewayInSandbox,nativeWorkspaceLaunch,reportedModel,tokenCount,WorkspaceIsolationFailure} from './native-workspace.ts'
 
 export class ClaudeFailure extends Error {
-  constructor(reason:'account'|'rejected'|'busy'|'quota'|'model'|'profile') {
+  constructor(reason:'account'|'rejected'|'busy'|'quota'|'model'|'profile'|'user-profile') {
     super(reason==='account' ? 'Claude 账号暂停使用，请在原客户端检查账号状态。' :
       reason==='quota' ? 'Claude Code 报告额度或速率受限。请核对所用服务、额度和重置时间，或调整成员模型。' :
       reason==='model' ? '提供方无法使用此模型。请核对模型 ID 和 Claude Code 网关设置。' :
       reason==='profile' ? '工作台指定的 Claude Code 设置文件不可用，请在启动工作台的环境中检查路径。' :
+      reason==='user-profile' ? '无法加载默认的 Claude Code 用户设置。请确认其目录及设置文件由你拥有、没有链接且位于项目之外。' :
       reason==='busy' ? '原会话正在其他客户端中运行，已停止接管。' : 'Claude Code 明确返回错误，未收到有效答复。')
   }
 }
@@ -42,6 +43,7 @@ export type ClaudeRun = {
   sessionId:string; resume:boolean; model:string; effort:string; path:string; text:string
   execution?:'workspace'|'review'|'research'; onUsage?:(usage:NativeUsage)=>void
   memberInstructions?:string
+  userSettings?:boolean; projectPath?:string
   onStopped?:()=>void
 }
 export type Progress = (kind:'agent'|'commentary'|'tool', text:string,block?:string,replace?:boolean,complete?:boolean)=>void
@@ -223,6 +225,40 @@ async function* claudeLines(stream:Readable) {
   if(pending) yield pending
 }
 
+// Open only the trusted, fixed file. Pin the parent directories and then the
+// file without reading its bytes, so a rename cannot redirect this launch.
+function openUserSettings(project:string) {
+  const home=homedir()
+  const profile=join(home,'.claude')
+  const file=join(profile,'settings.json')
+  const flags=constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK
+  const safe=(fd:number)=> {
+    const {uid,mode}=fstatSync(fd)
+    return uid===process.getuid?.() && (mode&0o022)===0
+  }
+  const owner=(fd:number)=>'/proc/self/fd/'+fd
+  let homeFd:number|undefined, profileFd:number|undefined, settingsFd:number|undefined
+  try {
+    if(process.platform!=='linux' || !isAbsolute(home) || realpathSync(home)!==home ||
+        (process.env.CLAUDE_CONFIG_DIR && process.env.CLAUDE_CONFIG_DIR!==profile)) throw Error()
+    const child=relative(realpathSync(project),file)
+    if(!isAbsolute(child) && child!=='..' && !child.startsWith('..'+sep)) throw Error()
+    homeFd=openSync(home,flags|constants.O_DIRECTORY)
+    profileFd=openSync(join(owner(homeFd),'.claude'),flags|constants.O_DIRECTORY)
+    if(!safe(homeFd) || !safe(profileFd)) throw Error()
+    settingsFd=openSync(join(owner(profileFd),'settings.json'),flags)
+    const info=fstatSync(settingsFd)
+    if(!info.isFile() || info.nlink!==1 || !safe(settingsFd)) throw Error()
+    return settingsFd
+  } catch {
+    if(settingsFd!==undefined) closeSync(settingsFd)
+    throw new ClaudeFailure('user-profile')
+  } finally {
+    if(profileFd!==undefined) closeSync(profileFd)
+    if(homeFd!==undefined) closeSync(homeFd)
+  }
+}
+
 export async function executeClaude(binary:string,job:ClaudeRun,progress:Progress,signal:AbortSignal) {
   if (signal.aborted) {
     job.onStopped?.()
@@ -234,22 +270,37 @@ export async function executeClaude(binary:string,job:ClaudeRun,progress:Progres
   }
   const settingsFile=process.env.THREADS_CLAUDE_SETTINGS
   if (settingsFile && (!isAbsolute(settingsFile) || !existsSync(settingsFile))) throw new ClaudeFailure('profile')
+  const fd=!settingsFile && job.userSettings===true?openUserSettings(job.projectPath??job.path):undefined
+  const settingsFds={entry:3,profile:4}
+  if(fd!==undefined) for(const key of Object.keys(inherited)) {
+    if (/^(?:ANTHROPIC_|CLAUDE_CODE_(?:OAUTH_TOKEN$|USE_))/u.test(key)) delete inherited[key]
+  }
   const execution = job.execution === 'research' || job.execution === 'workspace' ? job.execution : undefined
   const research = execution === 'research'
-  const args = claudeArgs(job,execution && settingsFile ? claudeGatewayInSandbox : settingsFile)
-  const launch = execution ? await nativeWorkspaceLaunch(binary,job.path,{kind:'claude',
-    policy:research?claudeResearchPolicy:claudeWorkspacePolicy,gateway:settingsFile},signal,execution).catch(error=>{
-    if (signal.aborted) job.onStopped?.()
-    throw error
-  }) : undefined
-  if (signal.aborted) {
-    launch?.cleanup()
-    job.onStopped?.()
-    throw Error('执行已取消。')
-  }
+  const gateway=settingsFile || (fd===undefined?undefined:settingsFds)
+  let launch:Awaited<ReturnType<typeof nativeWorkspaceLaunch>>|undefined
   const detached = process.platform !== 'win32'
-  const proc = spawn(launch?.binary ?? binary,[...(launch?.args ?? []),...args],
-    {cwd:launch?.cwd ?? job.path,env:launch?.env ?? inherited,detached,stdio:['pipe','pipe','pipe']})
+  let proc:ChildProcessWithoutNullStreams
+  try {
+    const path=gateway===undefined?undefined:execution?claudeGatewayInSandbox:
+      typeof gateway==='string'?gateway:'/proc/self/fd/'+gateway.entry
+    const args=claudeArgs(job,path)
+    if(execution) launch=await nativeWorkspaceLaunch(binary,job.path,{kind:'claude',
+      policy:research?claudeResearchPolicy:claudeWorkspacePolicy,gateway},signal,execution)
+    signal.throwIfAborted()
+    // Bubblewrap consumes a descriptor per mount. Both refer to the same
+    // inode, pinning the explicit entry and protecting the user's usual path.
+    const stdio:Array<'pipe'|number>=['pipe','pipe','pipe']
+    if(fd!==undefined) stdio.push(fd,...(execution?[fd]:[]))
+    proc=spawn(launch?.binary ?? binary,[...(launch?.args ?? []),...args],
+      {cwd:launch?.cwd ?? job.path,env:launch?.env ?? inherited,detached,stdio}) as ChildProcessWithoutNullStreams
+  } catch(error) {
+    launch?.cleanup()
+    if(signal.aborted) job.onStopped?.()
+    throw error
+  } finally {
+    if(fd!==undefined) closeSync(fd)
+  }
   const exited = new Promise<number|null>(resolve=>{
     proc.once('error',()=>{})
     proc.once('close',resolve)

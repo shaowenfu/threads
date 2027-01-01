@@ -45,7 +45,7 @@ async function checkNamespaces(signal: AbortSignal) {
 }
 
 type WorkspaceProvider =
-  | {kind: 'claude'; policy: (paths: {home: string; profile: string}) => object; gateway?: string}
+  | {kind: 'claude'; policy: (paths: {home: string; profile: string}) => object; gateway?: string | {entry:number;profile:number}}
   | {kind: 'agy'; settings: string}
 
 const agyWorkspaceConfig = [
@@ -192,7 +192,9 @@ export async function nativeWorkspaceLaunch(binary: string, path: string, provid
       if (existsSync(global)) mount(global)
       if (process.env.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = profile
       if (provider.gateway) {
-        mount(provider.gateway, claudeGatewayInSandbox)
+        if(typeof provider.gateway==='string') mount(provider.gateway,claudeGatewayInSandbox)
+        else args.push('--ro-bind-fd',String(provider.gateway.entry),claudeGatewayInSandbox,
+          '--ro-bind-fd',String(provider.gateway.profile),join(profile,'settings.json'))
         env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1'
       }
       replace('/etc/claude-code/managed-settings.json', JSON.stringify(provider.policy({home,profile})))

@@ -2501,6 +2501,9 @@ async function handle(action, el) {
       const codex = member.provider === 'codex-cli'
       const customModel = agy || codex
       const profile = !customModel && state.claudeCli
+      const userProfile = profile && !profile.profile && typeof member.userSettings === 'boolean'
+      const pending = userProfile && state.projects.find(p => p.id === project)?.messages.some(m =>
+        m.threadId === member.id && ['running','scheduled','queued'].includes(m.delivery))
       const choices = profile ? [...profile.models,'custom'] : ['haiku','sonnet','opus']
       const selection = member.model && !choices.includes(member.model) ? 'custom' : member.model
       const model = customModel
@@ -2517,13 +2520,20 @@ async function handle(action, el) {
         <label>模型${model}</label>
         ${profile ? `<label data-custom-claude hidden>模型 ID<input name="customId" disabled required maxlength="128" autocapitalize="off" spellcheck="false"
           value="${selection==='custom' ? esc(member.model) : ''}" placeholder="例如 MiniMax-M4"></label>
-          <p>${profile.profile?'工作台已指定 Claude Code 设置文件。':'工作台未指定 Claude Code 网关设置文件。'}选择 MiniMax 需要已配置的兼容网关。保存只影响这个成员，实际型号以回执为准。</p>
+          ${userProfile ? `<div class="handoff-check">
+            <label><input name="userSettings" type="checkbox" aria-describedby="profile-warning"
+              ${member.userSettings?'checked':''} ${pending?'disabled':''}>使用本机 Claude Code 用户设置</label>
+            <p id="profile-warning">仅在你信任服务端 ~/.claude/settings.json 时勾选。续接时，原会话上下文和后续消息可能发给其中配置的服务商。</p>
+            ${pending?'<p>请等此成员的任务和待发消息处理完，再切换设置来源。</p>':''}
+          </div>` : profile.profile ? '<p>工作台已指定 Claude Code 设置文件。</p>' : ''}
+          <p>MiniMax 需要已配置的兼容网关。实际型号以回执为准。</p>
           ${member.usage?.model ? `<p>上轮实际模型 · ${esc(member.usage.model)}</p>` : ''}` : ''}
         ${codex ? '<datalist id="codex-model-options"></datalist>' : ''}
         <label>推理等级<select name="effort">${options(efforts,member.effort ?? 'default',{default:'沿用 CLI 配置'})}</select></label>
         ${codex ? '<p class="codex-capabilities" role="status"></p>' : ''}
         ${customModel ? `<p>填写 default 以沿用 ${cliProviders[member.provider]} 的默认设置。</p>` : ''}`,
         '保存',data=>change('cliSettings',{threadId:member.id,
+          ...(userProfile && !pending && !!data.userSettings!==member.userSettings ? {userSettings:!!data.userSettings} : {}),
           model:data.model==='custom' && profile ? data.customId.trim() : data.model,effort:data.effort},project))
       if (profile) {
         const form=$('#dialog-form')

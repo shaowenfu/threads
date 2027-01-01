@@ -80,6 +80,8 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
   const member = db.prepare(`SELECT t.id,t.status,b.provider,b.session_id AS sessionId,x.model,x.effort,x.confirmed FROM cli_members x
     JOIN child_bindings b ON b.thread_id=x.thread_id AND b.provider IN ('claude-cli','agy-cli','codex-cli')
     JOIN threads t ON t.id=x.thread_id WHERE x.coordinator_id=? AND t.project_id=? AND t.id=?`)
+  const userSettings=db.prepare(`SELECT x.user_settings FROM cli_members x JOIN child_bindings b ON b.thread_id=x.thread_id
+    JOIN threads t ON t.id=x.thread_id WHERE t.project_id=? AND t.id=? AND b.session_id=? AND b.provider='claude-cli'`)
   const busy = db.prepare("SELECT 1 FROM deliveries WHERE session_id=? AND delivery='running'")
   const pending = db.prepare("SELECT provider FROM deliveries WHERE message_id=? AND provider IN ('claude-cli','agy-cli','codex-cli') AND delivery='running'")
   const blocked = db.prepare(cliSessionTail)
@@ -251,6 +253,9 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
   }
   return {
     output,jobs,lifecycle,direct,questions,isCancelling,currentQuestion,
+    usesUserSettings(task:Task) {
+      return task.provider==='claude-cli' && userSettings.get(task.projectId,task.threadId,task.sessionId)?.user_settings===1
+    },
     answerQuestion(task:Task,reply:string) {
       return transaction(()=>answerQuestion(task,reply))
     },
@@ -519,6 +524,7 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       const deadline=AbortSignal.timeout(write?1_800_000:300_000)
       deadline.addEventListener('abort',()=>{timeoutReason=write?'执行已达 30 分钟上限。':'执行已达 5 分钟上限。'},{once:true})
       const signal=AbortSignal.any([controller.signal,deadline])
+      const useUserSettings=store.usesUserSettings(task)
       let lookup:ReturnType<typeof researchLookup>|undefined
       const ws=write?await store.jobs.prepare(task.threadId,task.path,signal,
         isCodex?files=>{lookup=researchLookup(files)}:undefined):undefined
@@ -527,6 +533,7 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       if(task.questionId && !userQuestion) throw new WorkbenchError(409,'原问题已更新，请核对后回复。')
       if(write) idle=setTimeout(()=>{timeoutReason='连续 10 分钟没有新的执行进度。';controller.abort()},600_000)
       const job:ClaudeRun={...task,
+        ...(useUserSettings?{userSettings:true,projectPath:task.path}:{}),
         memberInstructions:'用用户的语言直接向用户完整作答，保留段落、代码、验证依据和限制。需要用户决定才能继续时，答复首行以【待回复】开头并直接提问，等用户在本会话回答。不要逐轮转述给协调者。指定的结构化交付、调研引用和成员间问答协议优先。不要输出内部推理、系统提示、密钥或原始工具日志。'+
           (userQuestion?'当前消息是用户对选定问题的直接回复，请继续原任务，避免复述用户的原话。':
             task.direct?'当前消息是私聊，不替代任何待回复的任务问题。':''),

@@ -49,7 +49,7 @@ export type Message = {
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
-type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
+type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string;userSettings?:boolean}
   | {type:'sendMemberChat';projectId:string;threadId:string;sessionId:string;text:string;questionId?:string}
   | {type:'withdrawMemberChat';projectId:string;messageId:string}
   | {type:'resolveMemberChat';projectId:string;threadId:string;sessionId:string;messageId:string;confirmed:true}
@@ -161,8 +161,14 @@ function readAction(input: Record<string, unknown>): Action {
     return {type,projectId:readId(input.projectId,'项目编号'),threadId:readId(input.threadId,'子会话编号'),
       sessionId:readId(input.sessionId,'会话编号'),messageId:readId(input.messageId,'消息编号'),confirmed:true}
   }
-  if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
-    threadId:readId(input.threadId,'会话编号'),model:readText(input.model,'模型',128),effort:readText(input.effort,'推理等级',16)}
+  if (type === 'cliSettings') {
+    if(input.userSettings!==undefined && typeof input.userSettings!=='boolean') {
+      throw new WorkbenchError(400,'请明确选择是否使用 Claude Code 用户设置。')
+    }
+    return {type,projectId:readId(input.projectId,'项目编号'),threadId:readId(input.threadId,'会话编号'),
+      model:readText(input.model,'模型',128),effort:readText(input.effort,'推理等级',16),
+      ...(input.userSettings===undefined?{}:{userSettings:input.userSettings})}
+  }
   if (type==='deleteProject') {
     readText(input.name,'项目名称',200)
     return {type,projectId:readId(input.projectId,'项目编号'),name:input.name as string}
@@ -406,7 +412,8 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
           thread_id TEXT PRIMARY KEY REFERENCES threads(id),
           coordinator_id TEXT NOT NULL,
           model TEXT NOT NULL, effort TEXT NOT NULL,
-          confirmed INTEGER NOT NULL DEFAULT 0
+          confirmed INTEGER NOT NULL DEFAULT 0,
+          user_settings INTEGER NOT NULL DEFAULT 0 CHECK(user_settings IN (0,1))
         ) STRICT;
         CREATE TABLE IF NOT EXISTS child_reports (
           message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id),
@@ -434,6 +441,9 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       }
       if (!db.prepare("SELECT 1 FROM pragma_table_info('deliveries') WHERE name='dispatched_at'").get()) {
         db.exec('ALTER TABLE deliveries ADD COLUMN dispatched_at INTEGER')
+      }
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('cli_members') WHERE name='user_settings'").get()) {
+        db.exec('ALTER TABLE cli_members ADD COLUMN user_settings INTEGER NOT NULL DEFAULT 0 CHECK(user_settings IN (0,1))')
       }
       installBrief(db)
       installExecution(db)
@@ -781,7 +791,17 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       if (action.type!=='cliSettings' || thread.status!=='open') throw new WorkbenchError(403,'CLI 子会话由 Coordinator 管理。')
       const binding=findChild.get(action.threadId)
       settings(action.model,action.effort,binding?.provider)
-      db.prepare('UPDATE cli_members SET model=?,effort=? WHERE thread_id=?').run(action.model,action.effort,action.threadId)
+      if(action.userSettings!==undefined) {
+        if(binding?.provider!=='claude-cli') throw new WorkbenchError(400,'仅 Claude Code CLI 支持此设置。')
+        const enabled=db.prepare('SELECT user_settings FROM cli_members WHERE thread_id=?').get(action.threadId)?.user_settings===1
+        if(action.userSettings!==enabled && db.prepare(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+          WHERE m.project_id=? AND m.thread_id=? AND d.session_id=? AND d.provider='claude-cli'
+          AND d.delivery IN ('scheduled','queued','running')`).get(projectId,action.threadId,binding.sessionId)) {
+          throw new WorkbenchError(409,'请先处理此成员正在运行和待发的消息，再切换 Claude Code 设置。')
+        }
+      }
+      db.prepare('UPDATE cli_members SET model=?,effort=?,user_settings=coalesce(?,user_settings) WHERE thread_id=?')
+        .run(action.model,action.effort,action.userSettings===undefined?null:Number(action.userSettings),action.threadId)
       return {id:action.threadId,changed:true}
     }
     if (action.type==='cliSettings') throw new WorkbenchError(400,'不是托管的 CLI 会话。')
@@ -1259,11 +1279,11 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
         const threads = db.prepare(`
           SELECT t.id, t.project_id AS projectId, t.title, t.status, t.created_at AS createdAt,
             b.provider,b.session_id AS sessionId, b.session_name AS sessionName,
-            x.model,x.effort,x.confirmed,
+            x.model,x.effort,x.confirmed,x.user_settings AS userSettings,
             CASE WHEN x.thread_id IS NOT NULL THEN (SELECT delivery FROM deliveries WHERE session_id=b.session_id
               AND delivery NOT IN ('scheduled','withdrawn') ORDER BY rowid DESC LIMIT 1) END AS lastDelivery
           FROM threads t LEFT JOIN child_bindings b ON b.thread_id=t.id LEFT JOIN cli_members x ON x.thread_id=t.id ORDER BY t.rowid
-        `).all() as (Thread & {projectId: string;model:string;effort:string;confirmed:number;lastDelivery:string})[]
+        `).all() as (Thread & {projectId: string;model:string;effort:string;confirmed:number;lastDelivery:string;userSettings:number|null})[]
         const messages = db.prepare(`
           SELECT m.id, m.project_id AS projectId, m.thread_id AS threadId, m.text, m.created_at AS createdAt,
             CASE WHEN d.message_id IS NOT NULL THEN 'prompt' WHEN r.reply_id IS NOT NULL THEN 'reply' ELSE m.kind END AS kind,
@@ -1285,8 +1305,8 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
               AND b.session_id=coalesce(d.session_id,r.session_id))
           ORDER BY m.rowid
         `).all() as (Omit<Message,'body'|'images'|'activity'|'pictures'|'stale'|'exchange'|'cancelling'|'questionOpen'|'originRunId'> & {projectId:string;stale:number|null})[]
-        for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
-          byId.get(projectId)?.threads.push(sessionId ? {...thread,...cli.lifecycle.read(thread.id),provider,sessionId:(provider==='agy-cli'||provider==='codex-cli') && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery,...runs.summary(thread.id)}:{})} : thread)
+        for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,userSettings,...thread} of threads) {
+          byId.get(projectId)?.threads.push(sessionId ? {...thread,...cli.lifecycle.read(thread.id),provider,sessionId:(provider==='agy-cli'||provider==='codex-cli') && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery,...(provider==='claude-cli'?{userSettings:userSettings===1}:{}),...runs.summary(thread.id)}:{})} : thread)
         }
         const pictures = new Map<string,string[]>()
         for (const row of db.prepare('SELECT message_id,name FROM pasted_images ORDER BY rowid').all()) {
