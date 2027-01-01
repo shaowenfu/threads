@@ -259,7 +259,9 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   })
   const unresolved=unchecked.handoffCheck.items[0]
   assert.equal(unchecked.messages.find(m=>m.id===unresolved.id).delivery,'unknown')
-  f.finish(originalTurn,'旧 Desktop 轮次已结束。')
+  // Finishing the mocked Desktop turn and importing its receipt happen on
+  // separate clocks. Keep it running until the workbench has seen it.
+  await center.getByText('Desktop 中正在处理的合成问题',{exact:true}).waitFor()
   await page.getByRole('button',{name:'自建 Coordinator',exact:true}).click()
   const save=await f.configure()
   const adopt=modelDialog.getByRole('checkbox',{name:'确认把原 Codex 主会话改为常驻成员'})
@@ -273,7 +275,15 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   await checks.getByRole('checkbox',{name:/我已在原会话核对这些记录/u}).check()
   f.original.status.type='active'
   await save.click()
-  await modelDialog.getByRole('alert').getByText(/无法确认原 Codex 已空闲/u).waitFor()
+  const alert=modelDialog.getByRole('alert')
+  await alert.getByText(/执行中、排队或结果待核对/u).waitFor()
+  assert.equal((await f.find(oldName)).lead,undefined)
+  // The local work is now complete, but Desktop itself is still active.
+  // These are two distinct reasons a change of coordinator must fail.
+  f.finish(originalTurn,'旧 Desktop 轮次已结束。')
+  await center.getByText('旧 Desktop 轮次已结束。',{exact:true}).waitFor()
+  await save.click()
+  await alert.getByText(/无法确认原 Codex 已空闲/u).waitFor()
   assert.equal((await f.find(oldName)).lead,undefined)
   f.original.status.type='idle'
   await save.click()
