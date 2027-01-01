@@ -4,7 +4,7 @@
 
 Threads brings the project-level Coordinator experience to local coding agents. Give the Coordinator a goal, keep talking while independent members work, and inspect the evidence in their own conversations.
 
-**[Desktop preview](desktop.md)** · Linux x64 includes Node 24 and the SQLite workbench. Windows x64 connects to an existing WSL workbench on port 4317. Use [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) to inspect builds. Preview archives are unsigned. Verify the matching SHA-256 checksum and keep the entire extracted directory together.
+**[Desktop](desktop.md)** · On Windows x64 with WSL Ubuntu, verify `ThreadsSetup.exe` from [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) against its SHA-256 checksum, then run it. The Threads shortcut starts the workbench on port 4317 and opens the window. Stable updates install after exit when no work is pending. Builds are unsigned. The Linux x64 archive includes Node 24 and SQLite.
 
 Before upgrading, see [backing up your database and pasted images](backup.md). Keep project files, active workspaces and the original data directory separately. Desktop subscription sign-in opens the system browser after a local confirmation.
 
@@ -149,7 +149,7 @@ Replace the IDs with the returned `threadId` and `messageId`. An ordinary dispat
 
 Public member text stays visible after completion. The workbench shows complete public progress blocks as they arrive. Tool summaries fold. Click **Answer this question** on a reply starting with `【待回复】` to answer in the same session. The assigned task stays at **Waiting for your reply** until the member finishes the follow-up. The Coordinator receives status updates for the assigned task. The question, your answer and the member's follow-up text stay in the member pane. Regular direct chat stays private and leaves the task waiting.
 
-The user can change the model alias and effort for the next turn, subject to account support. The agent stays fixed. Archive preserves the native session ID. Restore reopens the record. Follow-up resumes that exact session in the original working directory. Keep its local session file. A restart does not replay interrupted work. After checking the outcome, the Coordinator can run `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` to close an uncertain request without a retry. This does not approve a result. A workbench restart requires the service to be started again. Windows login startup is not installed.
+The user can change the model alias and effort for the next turn, subject to account support. The agent stays fixed. Archive preserves the native session ID. Restore reopens the record. Follow-up resumes that exact session in the original working directory. Keep its local session file. A restart does not replay interrupted work. After checking the outcome, the Coordinator can run `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` to close an uncertain request without a retry. This does not approve a result. After a reboot, open the Threads shortcut or start the service manually if you used the archive. Installation does not add a Windows sign-in task.
 
 ### Start an Antigravity CLI member
 

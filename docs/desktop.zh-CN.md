@@ -10,18 +10,18 @@
 | --- | --- | --- |
 | Linux / WSL Ubuntu x64，无图形环境 | 解压 `Threads-linux-x64.tar.gz`，运行 `./Threads-linux-x64/threads-workbench` | 终端独立运行工作台，浏览器或 Windows 客户端连接 |
 | Linux x64，或已启用 WSLg 的 Ubuntu x64 | 解压 `Threads-linux-x64.tar.gz`，运行 `./Threads-linux-x64/Threads` | 优先连接当前本机工作台。端口确认空闲后，使用包内 Node.js 24 和 SQLite 启动服务 |
-| Windows x64，项目在 WSL | 解压 `Threads-win32-x64.zip`，运行整个目录中的 `Threads.exe` | 仅连接已运行的工作台。项目文件、SQLite、CLI、桌面桥接和权限均由 WSL 侧管理 |
+| Windows x64，项目在 WSL Ubuntu | 运行 `ThreadsSetup.exe` 为当前用户安装，也可使用解压后的 `Threads-win32-x64` 客户端 | 工作台运行在 WSL。项目文件、SQLite、CLI、桌面桥接和权限均由 WSL 管理 |
 
-保留完整解压目录。请从可信来源取得压缩包，核对 SHA-256 后再启动。当前构建未签名，无安装程序和自动升级。Linux 图形版需要图形会话、Chromium 所需系统库和可用的进程沙箱。若系统策略阻止沙箱，请改用浏览器访问已运行的工作台。暂未提供 macOS、ARM 或原生 Windows 后端。
+预览构建未签名。使用压缩包时请保留完整解压目录。Linux 图形版需要图形会话、Chromium 所需系统库和可用的进程沙箱。若系统策略阻止沙箱，请改用浏览器访问已运行的工作台。暂未提供 macOS、ARM 或原生 Windows 后端。
 
 **已有工作台时，请先确认版本。** 使用兼容服务时直接连接。需要升级时，先看[数据和退出](#数据和退出)，再更新文件或启动新版本。
 
 ## 下载和校验
 
-Windows 配合 WSL 使用时，下载同一次构建的 Linux 和 Windows 压缩包。仅在 Linux 上使用时，下载 Linux 包即可。
+`ThreadsSetup.exe` 内含两个平台的压缩包。手动配置 Windows 客户端时，请下载同一次构建的两个压缩包。仅在 Linux 上使用时，下载 Linux 包即可。
 
-- **公开版本**。有正式发布时，从 [Releases](https://github.com/shaowenfu/threads/releases) 下载平台压缩包和 `SHA256SUMS`。
-- **预览构建**。用[有仓库读取权限的账号](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)登录 GitHub。在 [Desktop 工作流](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) 中选择主分支可信提交的成功记录，在 **Artifacts** 下下载 `desktop-linux-x64` 或 `desktop-win32-x64`。先解压外层下载包，取出平台压缩包和对应的 `.sha256` 文件。
+- **公开版本**。有正式发布时，下载 `ThreadsSetup.exe` 和 `ThreadsSetup.exe.sha256`，也可下载平台压缩包和 `SHA256SUMS`。[Releases](https://github.com/shaowenfu/threads/releases)
+- **预览构建**。使用有仓库读取权限的账号登录 GitHub。在 Desktop 工作流中打开主分支可信提交的成功记录，从 **Artifacts** 下载 `desktop-setup`、`desktop-linux-x64` 或 `desktop-win32-x64`。先解压外层下载包，取出安装程序或压缩包及对应的 `.sha256` 文件。[Desktop 构建记录](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) · [下载构建产物](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
 
 在 Linux 或 WSL 中，将校验文件与平台压缩包放在同一目录，按下载来源选择一条命令。
 
@@ -33,13 +33,32 @@ sha256sum --check Threads-linux-x64.tar.gz.sha256
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-逐一确认需要使用的压缩包都显示 `OK`。在 Windows PowerShell 中运行以下命令，将 **Hash** 一栏与对应校验文件中 `Threads-win32-x64.zip` 的值核对。
+逐一确认需要使用的压缩包都显示 `OK`。在 Windows PowerShell 中运行对应的命令，将 **Hash** 一栏与校验文件中的对应值核对。
 
 ```powershell
+Get-FileHash -Algorithm SHA256 .\ThreadsSetup.exe
 Get-FileHash -Algorithm SHA256 .\Threads-win32-x64.zip
 ```
 
-发现不一致时请勿解压运行。校验值能核对文件是否与清单一致，压缩包和清单都应来自可信来源。
+发现不一致时请勿运行或解压。校验值能核对文件是否与清单一致，安装程序、压缩包及其校验文件均应来自可信来源。
+
+## 在 Windows 安装
+
+未签名的 x64 安装程序只为当前 Windows 用户安装，无需管理员权限。运行前需要 .NET Framework 4.8，以及名称为 `Ubuntu` 的 WSL 发行版。Ubuntu 中需启用 systemd 用户服务并安装 `curl`。工作台使用本机端口 `4317`。
+
+切换前，请完成或处理正在运行和排队的工作，保存未发送的草稿，并停止单独启动且占用 4317 的工作台。安装程序沿用同一 Ubuntu 用户的默认 SQLite 数据库 `~/.threads-local/workbench/workbench.sqlite`。切换已有工作台之前，安装程序会把备份保存在 Ubuntu 的 `~/.local/share/threads-desktop/backups`，并在副本上离线预演迁移。服务重启后，可能需要重新登录 ChatGPT 订阅账号。
+
+运行已校验的 `ThreadsSetup.exe`。桌面和开始菜单中的 **Threads** 快捷方式会启动 WSL 和工作台服务，再打开 Windows 客户端。关闭客户端后，服务继续运行。
+
+如需只检查安装包内的数据，可在 Windows PowerShell 运行以下命令，确认退出码为 `0`。
+
+```powershell
+(Start-Process .\ThreadsSetup.exe -ArgumentList '--verify-only' -Wait -PassThru).ExitCode
+```
+
+### 自动更新
+
+安装后的应用在启动时后台查询 GitHub 最新公开稳定版，只考虑更新的 `vX.Y.Z` 版本。GitHub 必须为 `ThreadsSetup.exe` 提供 SHA-256 摘要，下载后会按该摘要校验。客户端退出后，工作台没有未完成的工作时，才会自动应用已校验的更新。服务重启后，内存中的登录授权可能需要重新取得。标签发布和实际自动更新尚待验证。
 
 ## 在运行旧版时单独试用
 
@@ -55,7 +74,7 @@ p=$(mktemp -d) &&
 
 ## Windows 连接 WSL
 
-已有兼容的工作台时，保留原服务，直接转到第 2 步。首次使用请下载同一版本的 Linux 和 Windows 压缩包。Windows 客户端不会替你运行 WSL 命令或更改系统配置。
+使用压缩包可手动配置工作台，也可用便携客户端连接已有服务。已有兼容的工作台时，保留原服务，直接转到第 2 步。
 
 1. 把 Linux 压缩包放在 WSL Ubuntu 的主目录，在 Ubuntu 终端执行以下命令。保持终端打开。无需 WSLg、仓库源码、系统 Node.js 或 npm。
 
@@ -129,6 +148,6 @@ npm run package --prefix apps/desktop/build
 
 ## GitHub Actions
 
-[Desktop 工作流](../.github/workflows/desktop.yml) 在推送到 main、提交拉取请求或手动运行时构建两个平台，分别在 Linux 和 Windows 运行桌面检查。压缩包和对应的 `.sha256` 文件作为构建产物保留七天。Linux 使用 tar.gz 保留执行权限。
+Desktop 工作流在推送到 main、提交拉取请求或手动运行时构建并检查两个平台。Linux 使用 tar.gz 保留执行权限。两边通过后，Windows 作业核对压缩包的 SHA-256、运行更新测试、生成 `ThreadsSetup.exe`，并用 `--verify-only` 验证包内数据。`desktop-setup` 包含安装程序和 `ThreadsSetup.exe.sha256`。安装程序和两个压缩包均保留七天。[Desktop 工作流](../.github/workflows/desktop.yml)
 
-推送三段数字版本标签（如 `v0.6.0`）会在项目验证和两个构建均通过、标签仍指向本次提交、文件校验一致时创建含两个压缩包和 `SHA256SUMS` 的 [GitHub Release 草稿](https://cli.github.com/manual/gh_release_create)。只有该步骤所在的独立任务获得仓库内容写权限。请维护者限制版本标签创建权限，并在公开发布之前人工复核代码、[项目许可](../LICENSE)、第三方许可、签名和实机验证结果。工作流不会自动公开发布。
+推送三段数字版本标签（如 `v0.6.0`）后，只有在项目验证、两平台打包和安装程序作业通过时，才会准备发布草稿。草稿作业核对标签对应的提交和文件校验值，附上两个压缩包、`ThreadsSetup.exe`、对应的 `.sha256` 和 `SHA256SUMS`。仅草稿作业取得仓库内容写权限。维护者复核许可、签名及实机验证结果后手动公开发布。[发布草稿](https://cli.github.com/manual/gh_release_create) · [项目许可](../LICENSE)

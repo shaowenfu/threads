@@ -27,7 +27,7 @@ npm start
 
 Open [127.0.0.1:4317](http://127.0.0.1:4317). Keep the service running while you work. Use `PORT` to choose another loopback port.
 
-The **Threads Desktop** preview is optional. Linux x64 includes a local workbench and can also reuse a compatible running service. The Windows x64 client connects to an existing WSL workbench. Desktop clients require a compatible service. Upgrade older services before connecting, and back up your data first. Preview archives are unsigned. Verify the matching SHA-256 checksum and keep the extracted directory together. [Desktop setup and limits](docs/desktop.md) · [Backup and recovery](docs/backup.md)
+The **Threads Desktop** preview is optional. Linux x64 includes a local workbench and can reuse a compatible service. On Windows x64, the unsigned per-user `ThreadsSetup.exe` sets up the client and the workbench in WSL Ubuntu. The archive builds remain available for manual setup. Verify the SHA-256 checksum and back up existing data before switching. [Windows installer](docs/desktop.md#install-on-windows) · [Desktop setup](docs/desktop.md) · [Backup and recovery](docs/backup.md)
 
 **Interface language** · Choose **中文 / English** on the welcome screen, in **设置 → 界面语言** (Settings → Interface language), or in the desktop menu. Threads remembers your choice on this device. Project names, messages, code and model replies stay in their original language.
 

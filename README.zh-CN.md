@@ -27,7 +27,7 @@ npm start
 
 打开 [127.0.0.1:4317](http://127.0.0.1:4317)。工作期间保持服务运行，可用 `PORT` 更换本机端口。
 
-也可以使用 **Threads 桌面预览版**。Linux x64 内置工作台，也能复用正在运行的兼容服务。Windows x64 客户端连接 WSL 中已运行的工作台。两端连接旧版服务前，先备份数据并升级服务。预览版压缩包尚未签名，启动前请核对对应的 SHA-256，并保留完整解压目录。[桌面安装与限制](docs/desktop.zh-CN.md) · [备份和恢复](docs/backup.zh-CN.md)
+也可以使用 **Threads 桌面预览版**。Linux x64 内置工作台，也能复用兼容服务。Windows x64 的未签名安装程序 `ThreadsSetup.exe` 为当前用户配置客户端和 WSL Ubuntu 工作台。仍可下载压缩包手动安装。切换前请核对 SHA-256 并备份已有数据。[Windows 安装程序](docs/desktop.zh-CN.md#在-windows-安装) · [桌面安装说明](docs/desktop.zh-CN.md) · [备份和恢复](docs/backup.zh-CN.md)
 
 **界面语言**　首次使用可点「中文 / English」。之后在「设置 → 界面语言」或桌面菜单切换，选择保存在本机。项目名、消息、代码和模型回复保留原文。
 

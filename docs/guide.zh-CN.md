@@ -6,7 +6,7 @@ Threads 希望把 Claude Code Projects 的 Project Coordinator 体验带给不�
 
 首次使用可点「中文 / English」，也能从「设置 → 界面语言」或桌面菜单切换。界面会重新加载，选择只保存在本机浏览器或桌面客户端。切换前请先处理待发图片并结束听写。项目名、聊天正文、代码及模型设置保持原样，听写仍使用本机中文语音包。部分上游报错按原文显示。
 
-**[桌面预览](desktop.zh-CN.md)** · Linux x64 内置 Node 24 和 SQLite 工作台。Windows x64 连接已运行的 WSL 工作台，默认端口 4317。可在 [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) 查看构建。预览包尚未签名，请核对 SHA-256 并保留完整解压目录。
+**[桌面版](desktop.zh-CN.md)** · Windows x64 配合 WSL Ubuntu 时，从 [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) 下载 `ThreadsSetup.exe` 并核对 SHA-256 后安装。点击 Threads 图标即可启动 4317 工作台并打开桌面窗口。退出且没有任务在运行或排队时会自动安装已验证的正式更新。安装包尚未签名。Linux x64 压缩包内置 Node 24 和 SQLite。
 
 升级前请[备份工作台数据库和粘贴图片](backup.zh-CN.md)，另行保留原数据目录、工作副本和项目文件。桌面端登录订阅时，在本机确认后由系统浏览器继续。
 
@@ -145,7 +145,7 @@ printf '%s' 'Which item needs clarification?' | node apps/client/src/team.ts fol
 
 用返回的 `threadId` 和 `messageId` 替换命令中的编号。收据丢失时，复用命令报出的 `THREADS_REQUEST_ID` 和完全相同的参数，避免重复执行。结果和失败通知显示在工作台中栏，原 Coordinator 可用 `result` 查询，不会自动消耗另一轮模型调用。
 
-右栏持续显示公开文字，结束时只折叠工具摘要。Agent 固定，用户可修改下一轮的模型和推理等级，实际可用选项取决于账号。归档保留原编号。恢复仅重新打开记录，下一次追问才按原编号继续。请保留原工作目录和 Claude 的本地会话文件。重启不重发执行结果不明的任务。核实后，Coordinator 可用 `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` 结束待核对的派单，不会将其标为成功。电脑重启后需启动工作台服务，本版不设置 Windows 登录启动。
+右栏持续显示公开文字，结束时只折叠工具摘要。Agent 固定，用户可修改下一轮的模型和推理等级，实际可用选项取决于账号。归档保留原编号。恢复仅重新打开记录，下一次追问才按原编号继续。请保留原工作目录和 Claude 的本地会话文件。重启不重发执行结果不明的任务。核实后，Coordinator 可用 `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` 结束待核对的派单，不会将其标为成功。电脑重启后点击 Threads 图标即可。使用压缩包时需手动启动服务。本版不设置 Windows 登录自启。
 
 ### 由 Coordinator 新建 Antigravity CLI 会话
 

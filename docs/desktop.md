@@ -6,22 +6,22 @@ The default language is Simplified Chinese. Open **界面语言 → English** in
 
 ## Choose where to run the workbench
 
-| Environment | Start after extraction | Where your work runs |
+| Environment | How to start | Where your work runs |
 | --- | --- | --- |
 | Linux x64 or WSL Ubuntu x64 without a graphical session | `./Threads-linux-x64/threads-workbench` | A foreground service for a browser or Windows client |
 | Linux x64 with a graphical session, including Ubuntu with WSLg | `./Threads-linux-x64/Threads` | Reuses a compatible local service or starts the bundled Node.js 24 and SQLite service on a free port |
-| Windows x64 with projects in WSL | Open `Threads.exe` inside the extracted `Threads-win32-x64` directory | Connects to a running service. WSL manages project files, SQLite, command-line tools, session bridges and permissions |
+| Windows x64 with projects in WSL Ubuntu | Run `ThreadsSetup.exe` for per-user setup or use the extracted `Threads-win32-x64` client | The workbench runs in WSL, which manages project files, SQLite, command-line tools, session bridges and permissions |
 
-Keep the extracted directory intact. These preview builds are unsigned. There is no installer or automatic updater. The Linux graphical app needs Chromium's system libraries and a working process sandbox. If your system blocks the sandbox, use the terminal service and a browser. There are no macOS, ARM or native Windows service builds.
+Preview builds are unsigned. Keep extracted archives intact. The Linux graphical app needs Chromium's system libraries and a working process sandbox. If your system blocks the sandbox, use the terminal service and a browser. There are no macOS, ARM or native Windows service builds.
 
 **Already running Threads?** Keep a compatible service running and connect to it. If you need to upgrade, read [Data, shutdown and upgrades](#data-shutdown-and-upgrades) before changing files or starting a new version.
 
 ## Download and verify
 
-Download both platforms from the same build if you plan to use Windows with WSL. For a Linux-only setup, download just the Linux archive.
+`ThreadsSetup.exe` bundles both archives. For manual Windows setup, download both archives from the same build. For Linux alone, download the Linux archive.
 
-- **Published releases.** When available, download the platform archive and `SHA256SUMS` from [Releases](https://github.com/shaowenfu/threads/releases).
-- **Preview builds.** Sign in to GitHub with [read access](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts). Open a successful [Desktop run](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) for a trusted commit on `main`. Download `desktop-linux-x64` or `desktop-win32-x64` from **Artifacts**. Unzip the outer download to get the platform archive and its matching `.sha256` file.
+- **Published releases.** When available, download `ThreadsSetup.exe` and `ThreadsSetup.exe.sha256`, or the platform archives and `SHA256SUMS`. [Releases](https://github.com/shaowenfu/threads/releases)
+- **Preview builds.** Sign in to GitHub with read access. Open a successful Desktop run for a trusted commit on `main`. Download `desktop-setup`, `desktop-linux-x64` or `desktop-win32-x64` from **Artifacts**. Unzip the outer download to get the installer or archive and its matching `.sha256` file. [Desktop runs](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) · [Download artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
 
 Verify the platform archive before extracting it. On Linux or WSL, run the command that matches your download from the directory containing the archive and checksum file.
 
@@ -33,13 +33,32 @@ sha256sum --check Threads-linux-x64.tar.gz.sha256
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-Check that each expected archive reports `OK`. In Windows PowerShell, compare the **Hash** value below with the line for `Threads-win32-x64.zip` in the matching checksum file.
+Check that each expected archive reports `OK`. In Windows PowerShell, run the command for the file you downloaded and compare its **Hash** with the matching checksum entry.
 
 ```powershell
+Get-FileHash -Algorithm SHA256 .\ThreadsSetup.exe
 Get-FileHash -Algorithm SHA256 .\Threads-win32-x64.zip
 ```
 
 Stop if the values differ. A matching checksum verifies file integrity against the supplied list. Choose a trusted source for both files.
+
+## Install on Windows
+
+The unsigned x64 installer runs for the current Windows user without administrator rights. It requires .NET Framework 4.8 and an installed WSL distribution named `Ubuntu`, with systemd user services and `curl` available. The workbench uses localhost port `4317`.
+
+Finish or resolve active and queued work and save any unsent drafts before switching. Stop a separately launched workbench on port 4317. The installer keeps the same Ubuntu user's default SQLite database at `~/.threads-local/workbench/workbench.sqlite`. Before switching an existing workbench, it backs up the data under `~/.local/share/threads-desktop/backups` in Ubuntu and rehearses the migration offline on a copy. Sign in to ChatGPT again if the service needs to renew the subscription session after restarting.
+
+Run the verified `ThreadsSetup.exe`. The **Threads** shortcuts on the desktop and Start menu start WSL and the workbench service, then open the Windows client. Closing the client leaves the service running.
+
+To check the embedded files without installing, run this in Windows PowerShell and confirm the exit code is `0`.
+
+```powershell
+(Start-Process .\ThreadsSetup.exe -ArgumentList '--verify-only' -Wait -PassThru).ExitCode
+```
+
+### Automatic updates
+
+At launch, the installed app checks GitHub in the background for a newer public stable `vX.Y.Z` release. It downloads `ThreadsSetup.exe` only when GitHub supplies a SHA-256 digest for the asset and verifies the file against that digest. A verified update applies automatically after the client exits, once the workbench has no pending work. Restarting the service may require renewing an in-memory sign-in. The tagged release and a live automatic update have yet to be verified.
 
 ## Preview alongside a running workbench
 
@@ -55,7 +74,7 @@ Press Ctrl+C to stop this preview. Treat the temporary directory as disposable. 
 
 ## Connect Windows to WSL
 
-The Windows client leaves WSL commands and system settings under your control. If a compatible workbench is already running, skip to step 2.
+Use the archives for manual setup or to connect the portable Windows client to an existing workbench. If a compatible workbench is already running, skip to step 2.
 
 1. Put `Threads-linux-x64.tar.gz` in your Ubuntu home directory. Run these commands in Ubuntu and leave the terminal open. This setup works without WSLg, a source checkout, system Node.js or npm.
 
@@ -132,6 +151,6 @@ These checks use synthetic data. Live accounts, native session bridges and Windo
 
 ## GitHub Actions
 
-The [Desktop workflow](../.github/workflows/desktop.yml) tests and builds both platforms on pushes to `main`, pull requests and manual runs. It requests seven days of retention for each platform archive and checksum. Linux uses tar.gz to preserve executable permissions.
+The Desktop workflow tests and builds both platforms on pushes to `main`, pull requests and manual runs. Linux uses tar.gz to preserve executable permissions. After both platform jobs succeed, a Windows job checks their SHA-256 values, runs the update tests, builds `ThreadsSetup.exe` and checks it with `--verify-only`. The `desktop-setup` artifact contains the installer and `ThreadsSetup.exe.sha256`. The installer and both archive artifacts are retained for seven days. [Desktop workflow](../.github/workflows/desktop.yml)
 
-Pushing a version tag such as `v0.6.0` can create a [draft release](https://cli.github.com/manual/gh_release_create) after verification and both platform jobs succeed. The draft job checks the tag against the triggering commit and compares both checksums before attaching the two archives and `SHA256SUMS`. Only that job receives repository contents write access. The workflow leaves publication to a maintainer. Restrict who can create release tags and review the code, [project license](../LICENSE), third-party licenses, signatures and real-device test results before publishing.
+Pushing a version tag such as `v0.6.0` can create a draft after verification, both platform jobs and the installer job succeed. The draft job checks the tag against the triggering commit and verifies the checksums before attaching both archives, `ThreadsSetup.exe`, its `.sha256` file and `SHA256SUMS`. Only the draft job receives repository contents write access. A maintainer reviews and publishes the release manually. Review the licenses, signatures and real-device test results before publishing. [Draft releases](https://cli.github.com/manual/gh_release_create) · [Project license](../LICENSE)
