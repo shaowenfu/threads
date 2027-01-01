@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {assignmentText} from '../packages/coordinator/src/commands.ts'
 import {readFile} from 'node:fs/promises'
 import test from 'node:test'
 import {desktopMenus, desktopText, isLanguage} from '../apps/desktop/src/language.mjs'
@@ -37,6 +38,25 @@ test('workbench language defaults to Chinese and honors a valid saved preference
   assert.equal(english.translateSelectionReason('参考本项目通过核验的交付记录。沿用 CLI 本机默认配置。'),
     'Based on verified deliveries in this project. Uses the local CLI defaults.')
   assert.equal(english.translateSelectionReason(raw),raw)
+
+  // Only the fixed wrapper in a known dispatch can change. The same words
+  // can also occur inside the user's project, answer, or model identifier.
+  const job={goal:raw,scope:'Keep \n交付  原文',deliverable:'<text>{0}',acceptance:'目标  X'}
+  const sent=assignmentText(job)
+  const label=english.assignmentLabel(sent,job)
+  assert.ok(label.startsWith('Goal  '+raw+'\nBoundaries  '+job.scope+'\nDeliverable  <text>{0}\nReview  目标  X\nStay within scope.'))
+  assert.equal(chinese.assignmentLabel(sent,job),sent)
+  assert.equal(english.assignmentLabel(sent),sent)
+  assert.equal(english.assignmentLabel(sent+' extra',job),sent+' extra')
+  assert.equal(english.assignmentLabel(sent,{...job,scope:'different'}),sent)
+  assert.equal(english.stepLabel({kind:'agent',text:'正在启动 Claude Code CLI'}),'Starting Claude Code CLI')
+  assert.equal(english.stepLabel({kind:'agent',text:'正在恢复原会话'}),'Resuming the original session')
+  assert.equal(english.stepLabel({kind:'commentary',text:'正在恢复原会话'}),'正在恢复原会话')
+  assert.equal(english.stepLabel({kind:'agent',text:'复制'}),'复制')
+  assert.equal(english.cliSessionLabel('MiniMax-M4 · 默认等级'),'MiniMax-M4 · Default effort')
+  assert.equal(english.cliSessionLabel('默认模型 · 默认等级'),'Default model · Default effort')
+  assert.equal(english.cliSessionLabel('复制 · high'),'复制 · high')
+  assert.equal(chinese.cliSessionLabel('默认模型 · 默认等级'),'默认模型 · 默认等级')
 
   value='invalid'
   globalThis.threadsDesktop={language:'en'}

@@ -19,7 +19,12 @@ const now=Date.now()
 const project={id:'example',name:projectName,path:'/sample/合成项目',environment:'Fixture',mode:'create',
   threads:[{id:'worker',title:memberName,status:'open',provider:'claude-cli',sessionId:'fixture-session',
     confirmed:true,userSettings:false,model:'default',effort:'default',execution:'review',lifecycle:'working',lastDelivery:'running',createdAt:now}],
-  messages:[],
+  messages:[
+    {id:'direct',threadId:'worker',kind:'prompt',text:'正在恢复原会话',source:'member-chat',provider:'claude-cli',
+      sessionName:'MiniMax-M4 · 默认等级',createdAt:now,delivery:'running'},
+    {id:'activity-direct',threadId:'worker',kind:'activity',createdAt:now+1,
+      activity:{status:'running',startedAt:now,steps:[{kind:'agent',text:'正在恢复原会话'}]}},
+  ],
   coordinationVersion:5,lead:{active:true,connected:true,version:1,shareResources:true,probeCodex:true,
     conversation:'lead-fixture',provider:'openrouter',profileId:'fixture-profile',model:'fixture/model',effort:'default',policy:'cli',maxParallel:2},
   coordination:{turns:[{id:'note',conversation:'lead-fixture',model:'fixture/model',status:'completed',input:body,created:now,updated:now}],orders:[],proposals:[],noticeIds:[],
@@ -93,6 +98,7 @@ try {
   await button('English').click()
   await assertLanguage('en')
   await page.getByRole('heading',{name:'Start a project'}).waitFor()
+  await page.getByText('English / Chinese',{exact:true}).waitFor()
   await page.reload()
   await assertLanguage('en')
   await page.getByRole('button',{name:'New project',exact:true}).first().click()
@@ -126,6 +132,10 @@ try {
   await button('Close').click()
 
   await page.locator('.thread-row[data-id=worker]').click()
+  const direct=page.locator('[data-entry="direct"]')
+  await direct.getByText('正在恢复原会话',{exact:true}).waitFor()
+  await direct.getByText('Claude Code CLI · MiniMax-M4 · Default effort',{exact:true}).waitFor()
+  await page.locator('[data-entry="activity-direct"] .activity-step').getByText('Resuming the original session',{exact:true}).waitFor({state:'attached'})
   await page.getByRole('button',{name:'Set member model'}).click()
   await modal.getByRole('checkbox',{name:'Use local Claude Code user settings'}).waitFor()
   assert.ok((await modal.locator('#profile-warning').textContent()).includes('~/.claude/settings.json'))

@@ -1,4 +1,4 @@
-import {language,translate,translateSelectionReason} from './localization.js'
+import {assignmentLabel,language,translate,translateSelectionReason} from './localization.js'
 import {openLeadSetup} from './lead-setup.js'
 export * as draft from './lead-draft.js'
 
@@ -46,12 +46,17 @@ function sentRequirements(project,r) {
 
 const briefTask=(project,r)=>r.taskId && project.brief?.tasks?.find(task=>task.id===r.taskId)
 
+function requirementText(text,job) {
+  const label=assignmentLabel(text,job)
+  return `<div class="lead-original">${html(label)}</div>`+(label===text?'':`<details><summary>${translate("查看原文")}</summary><div class="lead-original">${html(text)}</div></details>`)
+}
+
 function reviewRequirements(project,r) {
   const version=r.version??r.currentVersion
   const task=briefTask(project,r)
   const text=sentRequirements(project,r) || (task?.version===version && task?.requirement) || noRequirements
   return `<details open><summary>${translate("本次派单要求{0}", versionLabel(version))}</summary>
-    <div class="lead-original">${html(text)}</div></details>`
+    ${requirementText(text,r.job)}</details>`
 }
 
 function retryLabel(r) {
@@ -165,7 +170,7 @@ function details(project,r,historicalVerdict) {
   const title=revised?translate("当前任务要求"):desktop && sent?dispatchTitle:translate("本次派单要求")
   const currentText=initial?detailPairs([[translate("目标"),j.goal],[translate("边界"),j.scope],[translate("交付"),j.deliverable],[translate("验收"),j.acceptance]]):
     desktop && sent && !revised?dispatchPreview(sent):
-    `<div class="lead-original">${html(body || (revised?translate("暂无当前版本的任务要求，请在项目简报核对。"):noRequirements))}</div>`
+    requirementText(body || (revised?translate("暂无当前版本的任务要求，请在项目简报核对。"):noRequirements),j)
   const originalText=revised && sent?`<details class="lead-task-reference" data-record="sent-${html(r.id)}">
     <summary>${translate("原派单正文{0}", versionLabel(r.version))}</summary>
     ${desktop?dispatchPreview(sent):`<div class="lead-original">${html(sent)}</div>`}</details>`:''

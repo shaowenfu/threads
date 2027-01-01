@@ -31,6 +31,30 @@ export function translateSelectionReason(reason) {
   return parts.map(part=>selectionReasons[part]).join(' ')
 }
 
+// Only the server's exact assignment template may be localized. A user prompt,
+// edited requirement, quoted example or unknown wrapper stays byte-for-byte intact.
+export function assignmentLabel(text, job) {
+  if(language!=='en' || !job || typeof text!=='string' || !text.startsWith('目标  ')) return text
+  const fields=[['目标',job.goal],['边界',job.scope],['交付',job.deliverable],['验收',job.acceptance]]
+  const notice='按以上范围工作，注明验证依据、未验证部分及阻塞。未经授权不要提交、合并或对外发布。'
+  if(!fields.every(([,value])=>typeof value==='string')) return text
+  const render=t=>[...fields.map(([label,value])=>t(label)+'  '+value),t(notice)].join('\n')
+  return text===render(label=>label)?render(translate):text
+}
+
+export function cliSessionLabel(name) {
+  if(language!=='en' || typeof name!=='string') return name
+  const pair=name.split(' · ')
+  if(pair.length!==2) return name
+  return [pair[0]==='默认模型'?translate("默认模型"):pair[0],pair[1]==='默认等级'?translate("默认等级"):pair[1]].join(' · ')
+}
+
+const agentSteps=new Set(['正在启动 Claude Code CLI','正在启动 Codex CLI','正在启动 Antigravity CLI',
+  '正在恢复原会话','收到成员答复，正在继续原任务','正在投递成员提问','等待目标成员答复'])
+export function stepLabel(step) {
+  return step?.kind==='agent' && agentSteps.has(step.text)?translate(step.text):step?.text
+}
+
 export function applyPageLanguage(doc) {
   doc.documentElement.lang=language
   for(const element of doc.querySelectorAll('[data-i18n]')) {

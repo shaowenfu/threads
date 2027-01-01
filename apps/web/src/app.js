@@ -1,7 +1,7 @@
 import {memberEntries,loadMemberBody,memberTexts} from '/member-timeline.js'
 import {projectDialog,inviteDialog,memberOperation,memberButton,submitMemberOperation} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
-import {applyPageLanguage, language, saveLanguage, translate, translateApiError} from './localization.js'
+import {applyPageLanguage, assignmentLabel, cliSessionLabel, language, saveLanguage, stepLabel, translate, translateApiError} from './localization.js'
 
 import {allowedPictures, clipboardImages, createPictureDrafts, encodePicture, pictureLimitMessage} from '/compose-images.js'
 
@@ -539,7 +539,7 @@ function activityStep(step) {
     row.append(renderMessage(step))
   } else {
     row.innerHTML = icon(activityIcons[step.kind] || 'layers')
-    row.append(document.createTextNode(step.text))
+    row.append(document.createTextNode(stepLabel(step)))
     if (url) {
       const preview = document.createElement('div')
       preview.className = 'activity-image'
@@ -664,6 +664,11 @@ const messageSizes = new ResizeObserver(entries => {
   }
 })
 const exchangeKinds = {assignment:translate("派单"),report:translate("回报"),peer:translate("成员往来"),response:translate("回信"),notice:translate("来信")}
+function displayPrompt(m) {
+  if (language!=='en' || m.kind!=='prompt' || !m.threadId || !m.text?.startsWith('目标  ')) return m
+  const order=project.coordination?.orders.find(o=>o.messageId===m.id && o.threadId===m.threadId)
+  return order ? {...m,text:assignmentLabel(m.text,order.job)} : m
+}
 function exchangeEntry(m, childId) {
   const x = m.exchange
   const template = document.createElement('template')
@@ -718,7 +723,7 @@ function exchangeEntry(m, childId) {
     summary.textContent = translate("查看原文")
     original.append(summary,renderMessage(m))
     content.append(original)
-  } else content.append(renderMessage(m))
+  } else content.append(renderMessage(displayPrompt(m)))
   entry.querySelector('.exchange-toggle').onclick = event => {
     body.hidden = !body.hidden
     event.currentTarget.setAttribute('aria-expanded', String(!body.hidden))
@@ -747,7 +752,7 @@ function feedEntry(m, childId) {
     const provider = cliProviders[providerId] || childProviders[providerId] ||
       (m.reportStatus ? cliProviders['claude-cli'] : project.coordinator?.managed && !desktop ? 'Codex Coordinator' : 'Codex Desktop')
     const inbound = prompt && Object.hasOwn(childProviders, m.sender)
-    const session = m.sessionName && m.sessionName!==provider ? provider + ' · ' + m.sessionName : provider
+    const session = m.sessionName && m.sessionName!==provider ? provider + ' · ' + (isCli(m)?cliSessionLabel(m.sessionName):m.sessionName) : provider
     const author = m.progress ? (m.legacy?translate("成员 · 旧进度摘要"):translate("成员 · 进度")) : m.source==='lead' ? (prompt?translate("我"):'Coordinator') : m.reportStatus ? session +
       (m.reportStatus === 'answered' ? translate(" · 任务回报") : translate(" · 状态通知")) : reply ? (providerId ? provider : 'Codex')
       : inbound ? [childProviders[m.sender] + translate(" 主动来信"), m.senderTitle].filter(Boolean).join(' · ')
@@ -787,7 +792,7 @@ function feedEntry(m, childId) {
     else {
       if(isCli(m) && m.kind==='reply' && (/^【回复过长/u.test(m.text) || m.text.length===100000))
         bubble.append(document.createTextNode(translate("旧记录可能仅有节选，无法恢复缺失正文。")))
-      bubble.append(renderMessage(m))
+      bubble.append(renderMessage(displayPrompt(m)))
       memberTexts.set(bubble,m.text)
     }
     if (collapsible) bubble.querySelector('.message-plain').toggleAttribute('data-collapsed', !expanded)
@@ -1447,10 +1452,10 @@ function rows(threads, group, latestTasks, dispatches) {
     const latest = project.messages.findLast(m => m.threadId === t.id && m.kind !== 'activity')
     const progress = runningChildren.get(t.id)
     const candidate = batchReplies.get(latest?.id)
-    const preview = progress ? (progress.steps.at(-1)?.text || translate("执行中…"))
+    const preview = progress ? (stepLabel(progress.steps.at(-1)) || translate("执行中…"))
       : latest?.exchange ? (latest.exchange.kind==='report'?translate("成员已回报，进入查看原文"):translate("成员往来 · 展开查看"))
       : candidate ? batchResultLabel(candidate) : latest?.kind==='reply' ? replyPreview(latest) : latest && isConversationEntry(latest)
-        ? (latest.text || (latest.attachments?.length ? translate("[图片]") : '')) : ''
+        ? (displayPrompt(latest).text || (latest.attachments?.length ? translate("[图片]") : '')) : ''
     const summary = t.lifecycleReason || preview
     const binding = childConnection(t)
     const dispatch = dispatches.get(t.id)
@@ -1871,7 +1876,8 @@ function updateBriefItem(row, entry, task, threads) {
   if (task) {
     const outdated = (entry.summary || entry.evidence) && (entry.status === 'stale' || (entry.runVersion && entry.runVersion !== entry.version))
     const run = entry.runVersion > 0 ? translate(" · 派发时要求 v{0}", entry.runVersion) : ''
-    briefText(row, '.brief-requirement dd', entry.requirement || translate("未记录要求。"))
+    const order=language==='en' && project.coordination?.orders.find(o=>o.taskId===entry.id && o.version===entry.version)
+    briefText(row, '.brief-requirement dd', assignmentLabel(entry.requirement,order?.job) || translate("未记录要求。"))
     const reference = row.querySelector('.brief-context-reference')
     reference.hidden = !entry.context
     if (entry.context) {
