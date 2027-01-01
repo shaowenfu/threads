@@ -638,3 +638,14 @@ dialog .error { color: #df5955 }
 .resident-members [aria-pressed=true] { background: var(--chosen); color: var(--accent) }
 .resident-members [role=alert] { color: #cd4146 }
 .resident-members .repo-list { max-height: 190px; overflow: auto }
+
+#workers .invite-member { color: var(--accent); background: var(--chosen); border-radius: 8px; padding: 5px 11px; font-size: 13px; flex: none }
+#workers .invite-member:hover { box-shadow: inset 0 0 0 1px currentColor }
+.invite-picker .resident-members { padding: 0; border: 0 }
+.invite-picker .repo-list { max-height: min(42dvh, 360px) }
+.resident-members input[type=search] { width: 100%; margin-top: 4px }
+.resident-members .scope { color: var(--low); font-size: 12px; margin: 9px 0 }
+.resident-members .repo-list button span { min-width: 0; flex: 1; text-align: left }
+.resident-members .repo-list b { display: block; font-weight: 550; color: var(--ink) }
+.resident-members .repo-list small { display: block; font-size: 11px; color: var(--low); white-space: normal; overflow-wrap: anywhere }
+.resident-members [hidden] { display: none }

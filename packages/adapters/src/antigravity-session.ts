@@ -86,23 +86,29 @@ export async function listAntigravitySessions(
   const filterProjectId = config.projectId
   if (filterProjectId) requestBody.projectId = filterProjectId
 
-  let data = await callConversationService<{conversations?: AntigravityConversation[]}>(
-    config,
-    'ListConversations',
-    requestBody,
-  )
-  // Some host versions return no results for a project filter. Apply the
-  // same native project boundary locally before exposing any session.
-  if (filterProjectId && !data.conversations?.length) {
+  type Page={conversations?: AntigravityConversation[];nextPageToken?:string}
+  const sessions=new Map<string,ExternalSession>()
+  async function collect() {
+    const tokens=new Set<string>()
+    let pageToken:string|undefined
+    do {
+      const page:Page=await callConversationService<Page>(config,'ListConversations',{...requestBody,pageToken})
+      for (const conv of page.conversations ?? []) {
+        const session=toSession(conv,filterProjectId)
+        if (session) sessions.set(session.id,session)
+      }
+      pageToken=page.nextPageToken
+      if (!pageToken || tokens.has(pageToken)) break
+      tokens.add(pageToken)
+    } while (pageToken)
+  }
+  await collect()
+  // Older hosts may ignore the native filter. Keep the project check on every page.
+  if (filterProjectId && !sessions.size) {
     delete requestBody.projectId
-    data = await callConversationService(config,'ListConversations',requestBody)
+    await collect()
   }
-  const sessions: ExternalSession[] = []
-  for (const conv of data.conversations ?? []) {
-    const session = toSession(conv, filterProjectId)
-    if (session) sessions.push(session)
-  }
-  return sessions
+  return [...sessions.values()]
 }
 
 export async function getAntigravitySession(

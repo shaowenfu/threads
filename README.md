@@ -207,6 +207,8 @@ The right pane expands the current turn with elapsed time, public progress notes
 
 ### Invite a resident desktop member
 
+Click **Invite** beside the right pane heading and select a desktop app. Search by name or part of a UUID, including conversations that have never joined Threads. Results depend on the app’s session list and project scope. Archived and unlisted conversations do not appear. Only the Coordinator creates new child sessions.
+
 In **Project settings → Invite existing session**, select Codex Desktop or Antigravity and verify the ID. Codex lists Desktop sessions in the saved local directory. Antigravity uses the connected sidecar’s scope and also accepts an exact ID. Invitations take effect immediately. The original app keeps the conversation context. Threads does not copy the previous transcript or send a greeting.
 
 Use the right pane to chat. After restart, pending local messages wait for the original session to become available and idle. Reopen the original app if necessary. Threads never launches a replacement. Removing the binding withdraws unsent local messages and keeps the conversation records.

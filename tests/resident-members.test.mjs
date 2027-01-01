@@ -194,3 +194,20 @@ test('resident Desktop invitation reconnects only to the original ID and never i
   assert.equal((await state()).messages.find(m=>m.id===second).delivery,'withdrawn')
   assert.equal((await state()).threads.find(t=>t.id===threadId).sessionId,undefined)
 })
+
+test('native search follows later pages, deduplicates IDs and keeps the workspace scope',async()=>{
+  const {sessions}=await import('../apps/web/src/codex-desktop.ts')
+  const {listAntigravitySessions}=await import('../packages/adapters/src/antigravity-session.ts')
+  const first=Array.from({length:200},()=>({id:randomUUID(),cwd:'/project',source:'vscode'}))
+  const last={...first[0],id:randomUUID()}
+  const found=await sessions(async(_,{cursor})=>cursor
+    ?{data:[first[0],last,{...last,id:randomUUID(),cwd:'/elsewhere'}],nextCursor:cursor}
+    :{data:first,nextCursor:'more'},'/project')
+  assert.equal(found.length,201)
+  assert.equal(found.at(-1).id,last.id)
+  const a={id:randomUUID(),metadata:{projectId:'selected'}},b={...a,id:randomUUID()}
+  const list=await listAntigravitySessions({lsAddress:'localhost',csrfToken:'test',projectId:'selected',
+    fetchImpl:async(_,init)=>Response.json({nextPageToken:'more',conversations:JSON.parse(init.body).pageToken
+      ?[a,b,{id:randomUUID(),metadata:{projectId:'other'}}]:[a]})})
+  assert.deepEqual(list.map(s=>s.id),[a.id,b.id])
+})

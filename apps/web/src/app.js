@@ -1,4 +1,4 @@
-import {projectDialog} from '/projects.js'
+import {projectDialog,inviteDialog} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
 
 let leadUI
@@ -1237,10 +1237,12 @@ function renderWorkers(preserveScroll = false) {
   const pane = $('#workers')
   const threads = [...project.threads].reverse()
   const close = button('dismiss','x','关闭子会话面板')
+  const invite = project.residentDispatch
+    ? '<button type="button" class="invite-member" data-action="invite-member" aria-haspopup="dialog" title="邀请已有会话">邀请</button>' : ''
   if (!active) {
     const key = 'list:' + projectId + ':' + filter
     const markup = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
-      <div class="spacer"></div><span class="mobile">${close}</span></header>
+      <div class="spacer"></div>${invite}<span class="mobile">${close}</span></header>
       ${threads.length ? memberList(threads)
       : `<div class="worker-empty">
         <div class="sketch"><i></i><b><em></em></b></div>
@@ -1271,7 +1273,7 @@ function renderWorkers(preserveScroll = false) {
     saveMemberList(pane)
     pane.dataset.view = key
     pane.innerHTML = `<header class="topbar">
-      ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
+      ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>${invite}
       <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
       </header><div class="detail-head"><h2></h2>
       <div class="line"><span class="member-state"></span><span class="member-controls"></span></div>
@@ -1994,6 +1996,7 @@ async function handle(action, el) {
       }
       break
     case 'project-new': projectForm(); break
+    case 'invite-member': inviteDialog(project,{dialog,modal,change,select,esc,notify}); break
     case 'edit': projectForm(id ? state.projects.find(p => p.id === id) : project); break
     case 'project': select(id); break
     case 'project-mode': {

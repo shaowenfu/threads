@@ -182,8 +182,15 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
   }
 }
 
+export function inviteDialog(project,options) {
+  const {dialog,modal,esc}=options
+  dialog('邀请已有会话',`<div class="invite-picker"><p>加入「${esc(project.name)}」后沿用原对话。邀请不会发送消息。</p></div>`)
+  modal.className='project-dialog'
+  residentMembers(modal.querySelector('.invite-picker'),project,options,true)
+}
+
 // Invitations commit independently of edits to the project directory.
-function residentMembers(form,project,{change,select,modal,esc,notify}) {
+function residentMembers(form,project,{change,select,modal,esc,notify},standalone=false) {
   const names={'codex-desktop':'Codex Desktop',antigravity:'Antigravity'}
   const members=project.threads.filter(t=>t.sessionId && Object.hasOwn(names,t.provider))
   const panel=document.createElement('section')
@@ -194,24 +201,33 @@ function residentMembers(form,project,{change,select,modal,esc,notify}) {
       <button type="button" class="secondary" data-release>解除</button></div>`).join('')}
     <details><summary>邀请已有会话</summary>
       <div class="line">${Object.entries(names).map(([key,name])=>`<button type="button" class="secondary" data-service="${key}">${name}</button>`).join('')}</div>
+      <input type="search" placeholder="搜索会话名称或 UUID" aria-label="搜索会话名称或 UUID" autocomplete="off" spellcheck="false">
+      <p class="scope"></p>
       <div class="repo-list" role="status"></div>
-      <div class="line" hidden><input placeholder="Antigravity 会话 UUID" aria-label="Antigravity 会话 UUID" autocomplete="off">
-        <button type="button" class="secondary">按 ID 邀请</button></div>
+      <button type="button" class="secondary" data-manual hidden>按完整 UUID 邀请</button>
     </details><p role="alert"></p>`
-  form.querySelector('footer').before(panel)
-  const list=panel.querySelector('.repo-list'), manual=list.nextElementSibling
+  const details=panel.querySelector('details')
+  if (standalone) {
+    panel.replaceChildren(details,panel.querySelector('[role=alert]'))
+    details.open=true
+    details.querySelector('summary').hidden=true
+    form.append(panel)
+  } else form.querySelector('footer').before(panel)
+  const list=panel.querySelector('.repo-list'), manual=panel.querySelector('[data-manual]')
+  const search=panel.querySelector('input')
   const error=panel.querySelector('[role=alert]')
-  const submit=form.querySelector('[type=submit]')
-  let serial=0
+  const submit=standalone?null:form.querySelector('[type=submit]')
+  let serial=0,busy=false,provider='',data
   async function commit(provider,sessionId,member) {
-    if (submit.disabled) return
-    if (['path','name','environment'].some(k=>form.elements[k].value!==form.elements[k].defaultValue)) {
+    if (busy || submit?.disabled) return
+    if (!standalone && ['path','name','environment'].some(k=>form.elements[k].value!==form.elements[k].defaultValue)) {
       error.textContent='请先保存项目设置，再管理成员。'
       return
     }
     if (!sessionId) {error.textContent='请输入原会话编号。';return}
     if (member && !confirm('解除与「'+member.sessionName+'」的绑定并撤回未发消息？原会话和已保存记录会保留。')) return
-    submit.disabled=true
+    busy=true
+    if (submit) submit.disabled=true
     try {
       const id=member ? await change('bindThread',{threadId:member.id,sessionId:null,expectedSessionId:sessionId,expectedProvider:provider},project.id)
         : await change('inviteMember',{provider,sessionId},project.id)
@@ -221,27 +237,56 @@ function residentMembers(form,project,{change,select,modal,esc,notify}) {
       }
       notify(member?'已解除绑定，记录已保留。':'已加入常驻成员')
     } catch (e) {error.textContent=e.message}
-    finally {submit.disabled=false}
+    finally {busy=false;if (submit) submit.disabled=false}
   }
   panel.querySelectorAll('[data-release]').forEach((button,i)=>{
     const m=members[i]
     button.onclick=()=>commit(m.provider,m.sessionId,m)
   })
-  manual.querySelector('button').onclick=()=>commit('antigravity',manual.querySelector('input').value.trim())
-  manual.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();manual.querySelector('button').click()}}
+  function render() {
+    const q=search.value.trim().toLowerCase()
+    const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(q)
+    manual.hidden=provider!=='antigravity' || !uuid || !!data?.sessions.some(s=>s.id===q)
+    if (!data) return
+    if (uuid && provider==='codex-desktop' && q===project.coordinator?.id) {
+      list.textContent='该会话已经是本项目的 Coordinator，不能同时担任子会话。'
+      return
+    }
+    if (uuid && members.some(m=>m.sessionId===q)) {
+      list.textContent='该会话已经加入本项目。'
+      return
+    }
+    if (uuid && provider==='codex-desktop' && !data.sessions.some(s=>s.id===q)) {
+      list.textContent='Codex Desktop 未在当前目录列出该编号。请核对目录，并确认是未归档的独立对话。'
+      return
+    }
+    const matches=data.sessions.filter(s=>s.id!==project.coordinator?.id && !members.some(m=>m.sessionId===s.id)
+      && (!q || s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)))
+    list.innerHTML=matches.map(s=>`<button type="button" title="${esc(s.id)}"><span><b class="truncate">${esc(s.name)}</b><small>${esc(s.id)}</small></span>邀请</button>`).join('') ||
+      (data.connected===false?'请先打开 Antigravity 并连接工作台。':q?'没找到可邀请的会话，请核对来源和编号。':'当前范围内没有可邀请的会话。')
+    list.querySelectorAll('button').forEach((b,i)=>{b.onclick=()=>commit(provider,matches[i].id)})
+  }
+  manual.onclick=()=>commit(provider,search.value.trim())
+  search.oninput=()=>{error.textContent='';render()}
+  search.onkeydown=e=>{if (e.key==='Enter') e.preventDefault()}
   for (const button of panel.querySelectorAll('[data-service]')) button.onclick=async()=>{
-    const current=++serial, provider=button.dataset.service
+    const current=++serial
+    provider=button.dataset.service
+    data=undefined
     for (const b of panel.querySelectorAll('[data-service]')) b.setAttribute('aria-pressed',String(b===button))
-    manual.hidden=provider!=='antigravity'
+    const codex=provider==='codex-desktop'
+    panel.querySelector('.scope').textContent=codex?'当前项目目录中的 Codex Desktop 对话，含未加入 Threads 的会话。':'当前 Antigravity 连接可见的对话。列表未显示时可粘贴完整 UUID。'
     error.textContent=''
     list.textContent='正在查找已有会话…'
+    search.focus()
+    render()
     try {
-      const data=await loadList(manual.hidden?'coordinators':'antigravity/sessions',{projectId:project.id})
+      const result=await loadList(codex?'coordinators':'antigravity/sessions',{projectId:project.id})
       if (current!==serial) return
-      const options=data.sessions.filter(s=>s.id!==project.coordinator?.id && !members.some(m=>m.sessionId===s.id))
-      list.innerHTML=options.map(s=>`<button type="button" title="${esc(s.id)}"><span class="truncate">${esc(s.name)}</span> · ${esc(s.id.slice(-8))} · 邀请</button>`).join('') ||
-        (data.connected===false?'请先打开 Antigravity 并连接工作台。':'没有可邀请的会话。')
-      list.querySelectorAll('button').forEach((b,i)=>{b.onclick=()=>commit(provider,options[i].id)})
+      data=result
+      render()
     } catch(e) {if(current===serial) list.textContent=e.message}
   }
+  if (standalone) panel.querySelector('[data-service]').click()
+  else details.ontoggle=()=>{if(details.open && !provider) panel.querySelector('[data-service]').click()}
 }

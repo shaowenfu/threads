@@ -94,12 +94,14 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
 export async function sessions(rpc:Call, cwd:string) {
   if (!cwd) throw new WorkbenchError(400, '请先在项目设置中填写本机目录。')
   const result = []
+  const seen=new Set<string>(), cursors=new Set<string>()
   let cursor:string | null | undefined
   do {
     const page:Page<Session> = await rpc('thread/list', {cwd, archived:false, limit:50, cursor})
     for (const t of page.data) {
       // No previews, transcript, file names or client configuration in the browser.
-      if (t.source !== 'vscode' || !t.cwd || resolve(t.cwd) !== cwd) continue
+      if (t.source !== 'vscode' || !t.cwd || resolve(t.cwd) !== cwd || seen.has(t.id)) continue
+      seen.add(t.id)
       const status = t.status?.type
       result.push({
         id:t.id, name:t.name?.trim().slice(0,200) || 'Codex · ' + t.id.slice(-8),
@@ -107,7 +109,9 @@ export async function sessions(rpc:Call, cwd:string) {
       })
     }
     cursor = page.nextCursor
-  } while (cursor && result.length < 200)
+    if (cursor && cursors.has(cursor)) break
+    if (cursor) cursors.add(cursor)
+  } while (cursor)
   return result
 }
 
