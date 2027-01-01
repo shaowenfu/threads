@@ -19,11 +19,12 @@ THREADS_UI_CHROMIUM=/absolute/path/to/chromium npm --prefix scripts/ui-smoke tes
 
 已有 Playwright 或 Playwright Core 时，也可通过 `THREADS_UI_PLAYWRIGHT_MODULE` 指向它的模块入口文件（例如 `/absolute/path/to/playwright-core/index.mjs`），跳过冒烟目录的 npm 安装。建议使用锁定版本及其配套的 Chromium。Linux 系统缺少 Chromium 运行库时，可在可安装系统软件的测试机上改用 `npm --prefix scripts/ui-smoke run install-browser:ci`。
 
-测试覆盖六组界面流程。
+测试覆盖以下界面流程。
 
 | 检查 | 覆盖 |
 | --- | --- |
 | [CLI 权限](../scripts/check-cli-permissions-ui.mjs) | 限定授权、单独审批、聊天继续、停止、验收、归档和恢复 |
+| [自动核验](../scripts/check-lead-automation.mjs) | 逐项目授权、按证据验收文本、保留待核对结果、继续依赖任务与撤回授权 |
 | [聊天与模型](../scripts/check-handoff-ui.mjs) | 切换模型与会话角色时保留草稿和上下文 |
 | [贴图](../scripts/check-lead-images.mjs) | 粘贴、预览、移除、发送和找回草稿 |
 | [成员对话](../scripts/check-member-conversation.mjs) | 进入原会话、显示完整进度、回复任务提问和刷新续接 |

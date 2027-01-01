@@ -646,7 +646,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath) {
   brief.delivery.develop = (params,send)=>whileReviewing(readId(params.coordinatorId,'Coordinator'),()=>develop(params,send))
   const cli = cliTasks(db,transaction,createThread,record,brief,home)
   const lead=leadStore(db,transaction,home,createThread,projectId=>activeReviews.has(projectId) ||
-    !!projectBusy.get({$project:projectId}))
+    !!projectBusy.get({$project:projectId}),brief.acceptInTransaction)
   function requireBridgeOwner(id:string) {
     requireUniqueCoordinator(id)
     const owner=ownersOf(id)[0]

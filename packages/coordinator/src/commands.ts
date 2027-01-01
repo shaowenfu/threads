@@ -32,6 +32,14 @@ const inspect:ToolSpec={
   inputSchema:schema({key,scope:{type:'string',enum:['tasks','members']},before:key,
     field:{type:'string',enum:inspectFields},offset:{type:'integer',minimum:0,description:'从 0 开始的 Unicode 码点偏移'}},[])
 }
+// An assessment is staged for the current report turn. It is not a general
+// command and can never be used in a user turn or to start another task.
+export type Assessment={messageId:string;verdict:'accept'|'hold';evidence:string}
+export function assessmentTool(ids:readonly string[]):ToolSpec {
+  return {name:'assess',description:'按该次派单的全部要求和完整回报逐项复核。要求满足时提交 accept 和具体依据，否则提交 hold 和缺失的证据。结论只在本轮正常完成且系统复查通过时生效。',
+    inputSchema:schema({messageId:{type:'string',enum:[...ids]},verdict:{type:'string',enum:['accept','hold']},evidence:string(600)})}
+}
+
 const tools:ToolSpec[]=[
   inspect,
   {name:'dispatch',description:'生成一张可启动的任务卡，同一轮可并列调用多次。使用全新且稳定的 key，重复同一项沿用原 key。新 key 可续接原 member。合并同目标小改动，追问和连续开发优先指定原 member，忙时排队。仅独立并行、需隔离、明确指定或原成员不适用才新建。授权内自动排队。等待确认或排队都不代表正在执行。',
@@ -39,7 +47,7 @@ const tools:ToolSpec[]=[
       key,title:string(100),agent:{type:'string',enum:agentIds},mode:{type:'string',enum:['review','research','workspace']},
       goal:string(4000),scope:string(2000,'工作边界、允许触及的文件和禁止项'),deliverable:string(1200),acceptance:string(1600),
       priority:{type:'integer',minimum:0,maximum:3,description:'默认 1，较大者优先'},
-      oneShot:{type:'boolean',description:'仅新建、独立、无需续接的 CLI 任务设 true。人工验收后可自动归档。'},
+      oneShot:{type:'boolean',description:'仅新建、独立、无需续接的 CLI 任务设 true。验收通过后可自动归档。'},
       requireApproval:{type:'boolean',description:'用户想先看任务建议、暂不启动时设为 true。只能额外要求确认，不能取消项目的确认要求。'},
       after:{type:'array',maxItems:12,uniqueItems:true,items:key,description:'依赖的任务 key，验收通过后才派发'},
       member:string(36,'从 tasks.member 或 inspect 获取，即使 busy 也可续接，保持 Agent、工作范围和成员设置不变'),
@@ -139,6 +147,19 @@ function uniqueKeys(raw:string) {
     }
   }
 }
+export function parseAssessment(call:ToolCall,ids:readonly string[]):Assessment {
+  if(call.name!=='assess' || !ids.length || call.arguments.length>6000) reject()
+  let input:unknown
+  try { input=JSON.parse(call.arguments) } catch { reject() }
+  uniqueKeys(call.arguments)
+  const record=object(input,['messageId','verdict','evidence'])
+  const messageId=id(record.messageId)
+  if(!ids.includes(messageId) || (record.verdict!=='accept' && record.verdict!=='hold')) reject()
+  const evidence=text(record.evidence,600)
+  if(evidence.length<8 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(evidence)) reject()
+  return {messageId,verdict:record.verdict,evidence}
+}
+
 export function parseCommand(call:ToolCall,readOnly:boolean):Command {
   if(call.arguments.length>20000) reject()
   let value:unknown

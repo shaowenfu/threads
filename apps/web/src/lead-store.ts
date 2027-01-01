@@ -16,12 +16,15 @@ import {workProgress} from './lead-progress.ts'
 import {projectWork} from './lead-work.ts'
 import {projectBackgrounds,hasBackground,type Background,type Prepared,type ProjectInfo} from './lead-background.ts'
 import {projectGuides} from './lead-guides.ts'
+import {automaticReview} from './automatic-review.ts'
+import type {Assessment} from '../../../packages/coordinator/src/commands.ts'
 import {leadControl,type IdleProof,type Handoff} from './lead-control.ts'
 
 export type LeadConfig={
   provider:ProviderId;profileId:string;model:string;effort:string
   policy:'confirm'|'auto'|'cli';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean;shareDetails:boolean
   residents?:ResidentGrant[];shareSources?:boolean
+  autoTest?:'node'|'npm';autoReview?:boolean
 }
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
@@ -38,18 +41,20 @@ export const conflict=(message:string):never=>{throw new WorkbenchError(409,mess
 
 export function readConfig(input:unknown):LeadConfig {
   if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查主模型设置。')
-  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false,shareSources=false}=input as Input
+  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false,shareSources=false,autoTest,autoReview=false}=input as Input
   if ((provider!=='codex-subscription' && provider!=='openrouter') ||
     (policy!=='confirm' && policy!=='auto' && policy!=='cli') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
     !Array.isArray(agents) || agents.some(a=>!cliAgentIds.includes(a)) || new Set(agents).size!==agents.length ||
     typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' || typeof shareDetails!=='boolean' ||
     typeof shareSources!=='boolean' || shareSources && (!shareMembers || !shareDetails) ||
+    (autoTest!==undefined && (policy!=='cli' || (autoTest!=='node' && autoTest!=='npm'))) ||
+    typeof autoReview!=='boolean' || (autoReview && (policy!=='cli'||!shareDetails)) ||
     !validModelId(model) ||
     typeof effort!=='string' || !/^[a-z]{1,20}$/u.test(effort)) {
     throw new WorkbenchError(400,'请核对模型、成员授权与并行上限。')
   }
   const residents=readResidents((input as Input).residents)
-  return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,...(residents.length?{residents}:{}),
+  return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,...(autoTest?{autoTest}:{}),...(autoReview?{autoReview:true}:{}),...(residents.length?{residents}:{}),
     maxParallel:Number(maxParallel),agents,shareReports,shareMembers,shareDetails,...(shareSources?{shareSources:true}:{})}
 }
 
@@ -82,7 +87,7 @@ function requestExcerpt(row:Record<string,unknown>|undefined,budget:number) {
 }
 
 export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(project:string,title:string)=>string,
-    nativeBusy:(project:string)=>boolean) {
+    nativeBusy:(project:string)=>boolean,accept:(p:Input)=>unknown) {
   const query=db.prepare(`SELECT s.*,k.role FROM lead_settings s
     JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
     JOIN lead_control k ON k.project_id=s.project_id WHERE s.project_id=?
@@ -99,6 +104,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   const backgrounds=projectBackgrounds(db)
   const logBackground=db.prepare('INSERT INTO lead_background_checks VALUES(?,?)')
   const orders=leadOrders(db,tx,guides)
+  const review=automaticReview(db,orders,guides,accept)
   const grants=residentPermissions(db)
   const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
   const completed=` FROM lead_turns WHERE project_id=? AND conversation=? AND seq<?
@@ -159,6 +165,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     if(old && p.background!==undefined) return conflict('已有主会话，请在当前主对话单独确认项目背景。')
     const background=p.background!==undefined?backgrounds.verified(prepared,project):fresh?undefined:old?.background
     if(background?.allowAuto && config.policy==='confirm') delete background.allowAuto
+    if(background?.allowCli && config.policy!=='cli') delete background.allowCli
     if(fresh && old && clarifications.open(old)) return conflict('请先结束需求讨论，再更换账号。')
     grants.check(project,config)
     const removed=(old?.residents??[]).filter(g=>!config.residents?.some(r=>sameGrant(g,r)))
@@ -167,7 +174,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     }
     const pending=!fresh && !!(backlog(project) || unclaimed.get(project))
     if(pending && (removed.length || (old.residents?.length??0)!==(config.residents?.length??0) ||
-       old.shareReports!==config.shareReports ||
+       old.autoTest!==config.autoTest || !!old.autoReview!==!!config.autoReview || old.shareReports!==config.shareReports ||
        old.shareMembers!==config.shareMembers || old.shareDetails!==config.shareDetails || !!old.shareSources!==!!config.shareSources || old.policy!==config.policy ||
        old.agents.length!==config.agents.length || old.agents.some(agent=>!config.agents.includes(agent)))) {
       return conflict('主会话有未结消息，请先处理队列再更换授权。')
@@ -193,7 +200,8 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     const local=!row.session_id || old?.local
     control.configure(project,!!local,p,proof)
     const conversation=fresh?randomUUID():old.conversation
-    if(!fresh && old.policy!==config.policy && (config.policy==='confirm' || old.policy==='cli')) orders.confirmQueued(old)
+    if(!fresh && ((old.policy!==config.policy && (config.policy==='confirm' || old.policy==='cli')) ||
+        (old.autoTest && old.autoTest!==config.autoTest))) orders.confirmQueued(old)
     if(old) for(const grant of removed) grants.revoke(old,grant)
     if(fresh) {
       db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
@@ -343,8 +351,9 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       LEFT JOIN task_attempts a ON a.message_id=i.message_id LEFT JOIN lead_orders o ON o.id=i.order_id
       WHERE i.turn_id=coalesce((SELECT source_id FROM lead_report_retries WHERE turn_id=?),?) ORDER BY i.seq`)
   const events=(turnId:string)=>receiptEvents.all(turnId,turnId)
-  function reports(lead:Lead,turnId:string) {
-    return events(turnId).map(event=>{
+  function reports(lead:Lead,turnId:string,stale=false) {
+    const reviewable:string[]=[]
+    const receipts=events(turnId).map(event=>{
       if(event.kind==='recovery') return {...event,effects:orders.effects(lead,String(event.messageId))}
       if(event.kind==='check') {
         const evidence=orders.inspect(lead,String(event.taskKey),String(event.orderId),'tasks',undefined,'evidence')
@@ -370,8 +379,14 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
         const reason='reason' in info && info.status===event.kind ? info.reason : undefined
         return {...event,status:event.kind,...(reason?{reason}:{})}
       }
-      return {...event,...orders.inspect(lead,String(event.taskKey),String(event.orderId))}
+      const details=orders.inspect(lead,String(event.taskKey),String(event.orderId))
+      const packet=!stale && review.candidate(lead,turnId,String(event.messageId))
+      if(!packet) return {...event,...details}
+      reviewable.push(String(event.messageId))
+      const {excerpt,truncatedFields,...fields}=details as Input
+      return {...event,...fields,assessment:packet.assessment,report:packet.report}
     })
+    return {origin:'reports' as const,reports:receipts,...(reviewable.length?{reviewable}:{})}
   }
   const current=(id:string)=>turnById.get(id) as LeadTurn|undefined
   function timeline(project:string) {
@@ -388,20 +403,29 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       traces:traces.all(row.id).map(t=>JSON.parse(String(t.trace)) as ExchangeTrace),
       events:row.origin==='reports'?events(row.id):[]}))
   }
-  function finish(id:string,result:{text:string;model:string;clarification?:Clarification}|{error:ModelFailure},pause=false) {
-    return tx(()=>{
+  function finish(id:string,result:{text:string;model:string;clarification?:Clarification;assessments?:Assessment[]}|{error:ModelFailure},pause=false) {
+    const accepted:string[]=[]
+    let lead:Lead|undefined
+    const finished=tx(()=>{
       const e='error' in result?result.error:null
       const state=!e?'completed':e.code==='cancelled'?'cancelled':e.code==='delivery_unknown'?'unknown':'failed'
       const {changes}=db.prepare(`UPDATE lead_turns SET status=?,output=?,model=coalesce(?,model),error=?,updated=?
         WHERE id=? AND status='running'`).run(state,'text' in result?result.text:null,'model' in result?result.model:null,
           e?JSON.stringify(e):null,Date.now(),id)
       if(changes && 'clarification' in result && result.clarification) clarifications.save(id,result.clarification)
+      if(changes && 'assessments' in result && result.assessments?.length) {
+        const turn=turnById.get(id)
+        if(turn?.origin==='reports') lead=get(String(turn.projectId))
+        if(lead) accepted.push(...review.finish(lead,id,result.assessments))
+      }
       if(changes && pause && e) {
         db.prepare('INSERT OR REPLACE INTO lead_pauses SELECT project_id,conversation,? FROM lead_turns WHERE id=?').run(e.message,id)
       }
       if(changes) bump(db)
       return !!changes
     })
+    if(lead) for(const order of accepted) orders.cleanup(lead,order)
+    return finished
   }
   return {
     get,list,busy,orders,guides,current,receive,clarifications,retryUser,retryReports,configure,queueChange,finish,detachResident:grants.detach,
@@ -426,7 +450,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     saveBackground(lead:Lead,p:Input,prepared?:Prepared) {
       if(p.confirm!==true) return conflict('请确认本次要交给主模型的背景。')
       const grant=backgrounds.verified(prepared,lead.projectId)
-      if(grant.allowAuto && lead.policy==='confirm') return conflict('请先核对当前派单策略。')
+      if((grant.allowAuto && lead.policy==='confirm') || (grant.allowCli && lead.policy!=='cli')) return conflict('请先核对当前派单策略。')
       const background=hasBackground(grant)?grant:undefined
       if(JSON.stringify(background)===JSON.stringify(lead.background)) return {id:lead.conversation,version:lead.version}
       const old=lead.background
@@ -545,7 +569,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
         ...(!project?.stale && Number(item.revision)>=Number(lead.assistantSince??0)?[{role:'assistant' as const,text:orders.modelText(lead,String(item.output))}]:[])])
       const input=row.origin==='user'
         ?{origin:'user' as const,text:row.input,...(pictures(row.id).length?{images:turnImages(row.id)}:{})}
-        :{origin:'reports' as const,reports:reports(lead,row.id)}
+        :reports(lead,row.id,!!project?.stale)
       const prior=users.at(-1)
       const first=users.length===8 && prior?earliest.get(lead.projectId,lead.conversation,prior.seq,'user'):undefined
       return {history,input,snapshot:{...orders.snapshot(lead,project),

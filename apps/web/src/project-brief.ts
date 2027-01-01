@@ -164,6 +164,44 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
       ...(plan?{plan}:{}),...(docs.length?{contexts:docs}:{}),
       inbox:inbox.all(projectId,coordinator)}
   }
+  function recordDecision(op:'revise'|'review',p:Params) {
+    const {projectId,coordinator}=scope(p.coordinatorId)
+    const id=readId(p.taskId,'任务编号')
+    const request=readId(p.requestId,'请求编号')
+    const version=positive(p.version,'要求版本')
+    const revision=op==='revise'
+    const text=readText(p.text,revision?'新要求':'核对依据',revision?30000:4000)
+    const message=revision?null:readId(p.messageId,'派发编号')
+    const verdict=revision?null:p.verdict==='accept'?'accepted':p.verdict==='return'?'returned':null
+    if (!revision && !verdict) throw new WorkbenchError(400,'验收操作无效。')
+    const row=task.get(id,projectId,coordinator)
+    if (!row) throw new WorkbenchError(403,'任务不属于当前 Coordinator。')
+    const fingerprint=createHash('sha256').update(JSON.stringify([op,coordinator,projectId,id,version,message,verdict,text])).digest('hex')
+    const prior=db.prepare('SELECT fingerprint FROM receipts WHERE request_id=?').get(request)
+    const receipt={taskId:id,version:revision?version+1:version}
+    if (prior) {
+      if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
+      return receipt
+    }
+    if (row.version!==version) throw new WorkbenchError(409,'要求版本已更新，请重新读取简报。')
+    if (revision) {
+      db.prepare('INSERT INTO task_requirements VALUES (?,?,?)').run(id,version+1,text)
+      db.prepare('UPDATE project_tasks SET version=version+1 WHERE id=?').run(id)
+    } else {
+      if (message!==row.message_id || row.status!=='review') throw new WorkbenchError(409,'只能核对当前版本待验收的交付。')
+      if (verdict==='accepted') {
+        delivery.canAccept(String(message))
+        const run=db.prepare(`SELECT json_extract(e.verification,'$.status') AS status FROM member_work w
+          LEFT JOIN run_evidence e ON e.message_id=? WHERE w.thread_id=?`).get(message,row.thread_id)
+        if(run && (!run.status || run.status==='failed')) throw new WorkbenchError(409,'请先取得变更记录并修正未通过的验收。')
+      }
+      db.prepare('UPDATE task_attempts SET verdict=?,evidence=? WHERE message_id=?').run(verdict,text,message)
+    }
+    event.run(projectId,coordinator,id,receipt.version,row.message_id,verdict ?? 'revised',Date.now())
+    db.prepare('INSERT INTO receipts VALUES (?,?,?)').run(request,fingerprint,id)
+    db.exec('UPDATE state SET version=version+1')
+    return receipt
+  }
   return {
     snapshot,plans,delivery,
     plan(p:Params) { return transaction(()=>plans.save(scope(p.coordinatorId),p)) },
@@ -243,45 +281,10 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
       event.run(projectId,coordinator,id,version,messageId,'assigned',Date.now())
       return ref ? contexts.attach({projectId,coordinator},messageId,ref,text) : text
     },
-    decide(op:'revise'|'review',p:Params) {
-      return transaction(()=>{
-        const {projectId,coordinator}=scope(p.coordinatorId)
-        const id=readId(p.taskId,'任务编号')
-        const request=readId(p.requestId,'请求编号')
-        const version=positive(p.version,'要求版本')
-        const revision=op==='revise'
-        const text=readText(p.text,revision?'新要求':'核对依据',revision?30000:4000)
-        const message=revision?null:readId(p.messageId,'派发编号')
-        const verdict=revision?null:p.verdict==='accept'?'accepted':p.verdict==='return'?'returned':null
-        if (!revision && !verdict) throw new WorkbenchError(400,'验收操作无效。')
-        const row=task.get(id,projectId,coordinator)
-        if (!row) throw new WorkbenchError(403,'任务不属于当前 Coordinator。')
-        const fingerprint=createHash('sha256').update(JSON.stringify([op,coordinator,projectId,id,version,message,verdict,text])).digest('hex')
-        const prior=db.prepare('SELECT fingerprint FROM receipts WHERE request_id=?').get(request)
-        const receipt={taskId:id,version:revision?version+1:version}
-        if (prior) {
-          if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
-          return receipt
-        }
-        if (row.version!==version) throw new WorkbenchError(409,'要求版本已更新，请重新读取简报。')
-        if (revision) {
-          db.prepare('INSERT INTO task_requirements VALUES (?,?,?)').run(id,version+1,text)
-          db.prepare('UPDATE project_tasks SET version=version+1 WHERE id=?').run(id)
-        } else {
-          if (message!==row.message_id || row.status!=='review') throw new WorkbenchError(409,'只能核对当前版本待验收的交付。')
-          if (verdict==='accepted') {
-            delivery.canAccept(String(message))
-            const run=db.prepare(`SELECT json_extract(e.verification,'$.status') AS status FROM member_work w
-              LEFT JOIN run_evidence e ON e.message_id=? WHERE w.thread_id=?`).get(message,row.thread_id)
-            if(run && (!run.status || run.status==='failed')) throw new WorkbenchError(409,'请先取得变更记录并修正未通过的验收。')
-          }
-          db.prepare('UPDATE task_attempts SET verdict=?,evidence=? WHERE message_id=?').run(verdict,text,message)
-        }
-        event.run(projectId,coordinator,id,receipt.version,row.message_id,verdict ?? 'revised',Date.now())
-        db.prepare('INSERT INTO receipts VALUES (?,?,?)').run(request,fingerprint,id)
-        db.exec('UPDATE state SET version=version+1')
-        return receipt
-      })
+    decide(op:'revise'|'review',p:Params) {return transaction(()=>recordDecision(op,p))},
+    acceptInTransaction(p:Params) {
+      if(!db.isTransaction || p.verdict!=='accept') throw Error('Expected a scoped review transaction')
+      return recordDecision('review',p)
     },
   }
 }

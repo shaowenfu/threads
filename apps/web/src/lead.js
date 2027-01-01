@@ -255,6 +255,7 @@ function orderBlock(r,project) {
     ${changed?'<p class="lead-reason">项目要求已更新到 v'+currentGuide+'。'+(state==='accepted'?'重新核对后，这次交付才能用于后续任务。':'请对照原任务检查是否仍然适用。')+'</p>':''}
     ${r.reason||r.error?`<p class="lead-reason">${html(r.error||r.reason)}</p>`:''}
     <div class="lead-task-actions">
+      ${r.assessment?`<details data-record="assessment-${html(r.id)}"><summary>Coordinator 自动核验 · ${r.assessment.verdict==='accept'?'已通过':'留待人工核对'}</summary><div class="lead-original">${html(r.assessment.evidence)}</div></details>`:''}
       <details data-record="${html(r.id)}"><summary>派单详情</summary>${details(project,r,historicalVerdict)}</details>
       ${ops.join('')}
     </div>

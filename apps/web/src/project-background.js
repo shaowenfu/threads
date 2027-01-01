@@ -27,7 +27,9 @@ export function backgroundFields(panel,project,onChange) {
     </label>
     <p>只使用你填写的摘录，不会打开链接或访问 Notion。请先删去敏感信息。</p>
     <label class="background-choice" data-background-auto hidden><input type="checkbox" name="backgroundAuto">
-      <span>我确认这些资料可以用于自动文本派单。成员可能收到背景信息。留空则每次派单先由我确认。</span></label>`
+      <span>我确认这些资料可以用于自动文本派单。成员可能收到背景信息。留空则每次派单先由我确认。</span></label>
+    <label class="background-choice" data-background-cli hidden><input type="checkbox" name="backgroundCli">
+      <span>也允许所选 CLI 成员使用这些背景信息自动调研和在独立副本开发。共享附件和未授权的项目测试仍单独确认。</span></label>`
   const find=selector=>panel.querySelector(selector)
   const preview=find('[data-preview-background]')
   const status=find('[data-background-status]')
@@ -35,16 +37,21 @@ export function backgroundFields(panel,project,onChange) {
   const name=find('[name=backgroundName]'), note=find('[name=backgroundNote]'), reference=find('[name=backgroundReference]')
   const auto=find('[data-background-auto]')
   const allowAuto=find('[name=backgroundAuto]')
+  const cli=find('[data-background-cli]')
+  const allowCli=find('[name=backgroundCli]')
   name.nextElementSibling.textContent='使用项目名称「'+project.name+'」'
   const selected=()=>({
     name:name.checked?project.name:'',note:note.value.trim(),reference:reference.value.trim(),sources:[...checked],
     ...(!auto.hidden && allowAuto.checked?{allowAuto:true}:{}),
+    ...(!cli.hidden && allowCli.checked?{allowCli:true}:{}),
   })
   function update() {
     const policy=panel.closest('form')?.elements.policy?.value??project.lead?.policy
     auto.hidden=!['auto','cli'].includes(policy) || (!checked.size && !note.value.trim())
     reference.setCustomValidity(reference.value.trim() && !note.value.trim()?'请先补充说明或摘录。':'')
     if(auto.hidden) allowAuto.checked=false
+    cli.hidden=auto.hidden || policy!=='cli' || !allowAuto.checked
+    if(cli.hidden) allowCli.checked=false
     if(loading) return
     status.textContent=previewed?'已选 '+checked.size+' 份 · 只发送勾选的摘录，变更后需重新确认。'
       :checked.size?'已选 '+checked.size+' 份资料。可预览核对或全部撤回。'
@@ -53,6 +60,7 @@ export function backgroundFields(panel,project,onChange) {
   function reset() {
     name.checked=initial || Boolean(saved?.name && saved.name===project.name)
     allowAuto.checked=saved?.allowAuto===true
+    allowCli.checked=saved?.allowCli===true
     note.value=saved?.note??''
     reference.value=saved?.reference??''
     checked.clear()
@@ -135,7 +143,7 @@ export function backgroundFields(panel,project,onChange) {
     }
   }
   panel.oninput=event=>{
-    if(event.target!==allowAuto) allowAuto.checked=false
+    if(event.target!==allowAuto && event.target!==allowCli) allowAuto.checked=allowCli.checked=false
     update()
     onChange()
   }

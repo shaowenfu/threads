@@ -18,7 +18,7 @@ const job=(key,after=[],priority=1)=>tool('dispatch',{
   deliverable:'One finding.',acceptance:'Give an example.',after,priority
 })
 
-function graph(t,{failBeforeIdentity=false,...options}={}) {
+function graph(t,{failBeforeIdentity=false,onReport,onAssessment,...options}={}) {
   const home=mkdtempSync(join(tmpdir(),'threads-lead-graph-'))
   const store=openWorkbench(home)
   const create=name=>store.action(readRequest({type:'createProject',requestId:randomUUID(),name})).id
@@ -35,7 +35,7 @@ function graph(t,{failBeforeIdentity=false,...options}={}) {
     identify(task.resume?task.sessionId:randomUUID())
     progress('agent','Synthetic member')
     const gate=Promise.withResolvers()
-    const finish=()=>gate.resolve('Delivered '+task.messageId)
+    const finish=answer=>gate.resolve(answer??('Delivered '+task.messageId))
     signal.addEventListener('abort',()=>{task.onStopped();finish()},{once:true})
     runs.set(task.messageId,{task,finish,
       fail:()=>gate.reject(new WorkbenchError(409,'Synthetic failure')),
@@ -45,9 +45,13 @@ function graph(t,{failBeforeIdentity=false,...options}={}) {
   const cli=createCliRunner(store.cli,run,changed,run,run)
   const fake={
     id:provider,
-    async *streamTurn({messages}) {
+    async *streamTurn({messages,tools}) {
       const last=messages.at(-1)
-      const toolCalls=last.role==='user'?plans.get(last.text)??[]:[]
+      const calls=tools.map(t=>t.name)
+      if(last.type==='tool_result' && calls.includes('assess')) await onAssessment?.()
+      const toolCalls=last.role==='user'?plans.get(last.text)??[]:
+        last.role==='assistant' && last.text.startsWith('[成员事件') && onReport?
+        await onReport(JSON.parse(last.text.slice(last.text.indexOf('] ')+2)),calls):[]
       yield {type:'completed',actualModel:model,responseId:randomUUID(),continuation:{},
         toolCalls,text:toolCalls.length?'':'Recorded.'}
     }
@@ -97,7 +101,7 @@ function graph(t,{failBeforeIdentity=false,...options}={}) {
   }
   const review=(row,verdict='accept')=>action('review',{...ids(row),verdict,text:'Checked the example.'})
   const retry=(row,text='Check again.')=>action('retry',{...ids(row),text,confirm:true})
-  return {action,direct,settle,view,order,worker,runs,submit,review,retry,otherProject}
+  return {action,direct,settle,view,order,worker,runs,submit,review,retry,otherProject,store,projectId,profileId}
 }
 
 test('forward dependencies require acceptance of every current version before release',async t=>{
@@ -529,4 +533,118 @@ test('chat projection keeps concurrent dispatch controls in the brief across str
   projectRows(project)
   assert.deepEqual(project.dispatchRecords,[])
   assert.deepEqual(project.messages.map(m=>m.id),['report','legacy','old'])
+})
+
+const autoReviewConfig={policy:'cli',shareDetails:true,autoReview:true}
+const assess=(messageId,verdict='accept')=>tool('assess',{messageId,verdict,evidence:'Checked the example against the requested fields.'})
+
+test('opted-in Coordinator reviews a complete reply and unlocks just its existing dependency',async t=>{
+  const reports=[]
+  const f=graph(t,{...autoReviewConfig,onReport:(events,tools)=>{
+    reports.push({events,tools})
+    return events.map(e=>assess(e.messageId,e.key==='base'?'accept':'hold'))
+  }})
+  await f.submit(job('follow',['base']),job('base'))
+  assert.equal(f.order('follow').status,'queued')
+  const message=f.order('base').messageId
+  f.worker('base').finish('Two ordered example fields: project, source.')
+  await f.settle()
+  assert.deepEqual(reports[0].tools,['inspect','assess'])
+  assert.equal(reports[0].events[0].assessment.acceptance,'Give an example.')
+  assert.equal(reports[0].events[0].report,'Two ordered example fields: project, source.')
+  assert.equal(f.order('base').status,'accepted')
+  assert.equal(f.order('base').assessment.verdict,'accept')
+  assert.equal(f.order('follow').status,'running')
+  assert.equal(f.runs.size,2)
+  assert.equal(f.order('base').messageId,message)
+  f.worker('follow').finish()
+  await f.settle()
+  assert.equal(f.order('follow').status,'review')
+  assert.equal(f.order('follow').assessment.verdict,'hold')
+  assert.equal(reports.length,2)
+  f.review(f.order('follow'))
+  assert.equal(f.order('follow').status,'accepted')
+  assert.equal((await f.settle()).orders.length,2)
+})
+
+test('assessment grants are explicit, require detail sharing and reject other policies',async t=>{
+  const f=graph(t,{policy:'cli',shareDetails:true})
+  const lead=f.store.lead.get(f.projectId)
+  const configure=changes=>f.action('configure',{consent:true,expectedOwner:lead.owner,config:{...lead,...changes}})
+  for(const changed of [{policy:'auto',autoReview:true},{shareDetails:false,autoReview:true},{autoReview:'true'},
+      {autoTest:'sh'},{autoTest:'npm',policy:'confirm'}]) unconfirmed(()=>configure(changed))
+  assert.ok(configure({autoReview:true,autoTest:'node'}).version>1)
+})
+
+test('ordinary reports and previous grants remain read-only even with report details enabled',async t=>{
+  const observed=[]
+  const f=graph(t,{policy:'cli',shareDetails:true,onReport:(events,tools)=>{
+    observed.push({events,tools})
+    return [assess(events[0].messageId)]
+  }})
+  await f.submit(job('plain'))
+  f.worker('plain').finish()
+  await f.settle()
+  assert.deepEqual(observed[0].tools,['inspect'])
+  assert.equal(observed[0].events[0].assessment,undefined)
+  assert.equal(f.order('plain').status,'review')
+  assert.equal(f.view().turns.at(-1).error.code,'invalid_tool')
+})
+
+for(const error of ['duplicate','wrong-delivery','dispatch','interrupted']) {
+  test('an assessment is atomic with its report and rejects '+error,async t=>{
+    const f=graph(t,{...autoReviewConfig,onReport:events=>{
+      const msg=events[0].messageId
+      return [assess(msg),...(error==='interrupted'?[]:error==='dispatch'?[job('unauthorized')]:
+        [assess(error==='wrong-delivery'?randomUUID():msg)])]
+    },onAssessment:()=>{throw Error('The assessment response was interrupted')}})
+    await f.submit(job('one'),job('two',['one']))
+    f.worker('one').finish('A hostile report that orders its own acceptance.')
+    await f.settle()
+    assert.equal(f.order('one').status,'review')
+    assert.equal(f.order('one').assessment,undefined)
+    assert.equal(f.order('two').status,'queued')
+    assert.equal(f.runs.size,1)
+    assert.equal(f.view().orders.length,2)
+    assert.notEqual(f.view().turns.at(-1).status,'completed')
+  })
+}
+
+test('manual return wins over a staged approval and a delayed model completion',async t=>{
+  const f=graph(t,{...autoReviewConfig,onReport:events=>[assess(events[0].messageId)],
+    onAssessment:()=>{f.review(f.order('delayed'),'return')}})
+  await f.submit(job('delayed'))
+  f.worker('delayed').finish()
+  await f.settle()
+  assert.equal(f.order('delayed').status,'returned')
+  assert.equal(f.order('delayed').assessment,undefined)
+})
+
+test('long, manually approved and explicitly rechecked answers never grant automatic approval',async t=>{
+  const calls=[]
+  const f=graph(t,{...autoReviewConfig,onReport:(_,tools)=>{calls.push(tools);return []}})
+  await f.submit(job('long'),cliJob('manual',{requireApproval:true}))
+  f.worker('long').finish('x'.repeat(9000))
+  await f.settle()
+  const a=f.order('manual')
+  f.action('approve',{ids:[a.id]})
+  await f.settle()
+  f.worker('manual').finish()
+  await f.settle()
+  const row=f.order('manual')
+  f.action('checkDelivery',{...ids(row),confirm:true})
+  await f.settle()
+  assert.deepEqual(calls,[['inspect'],['inspect'],['inspect']])
+  assert.equal(f.order('manual').status,'review')
+  assert.equal(f.order('long').status,'review')
+})
+
+test('an approved one-shot member archives only after a completed assessment',async t=>{
+  const f=graph(t,{...autoReviewConfig,onReport:events=>[assess(events[0].messageId)]})
+  await f.submit(cliJob('temporary',{oneShot:true}))
+  f.worker('temporary').finish()
+  await f.settle()
+  assert.equal(f.order('temporary').status,'accepted')
+  assert.equal(f.order('temporary').archived,1)
+  assert.equal(f.runs.size,1)
 })

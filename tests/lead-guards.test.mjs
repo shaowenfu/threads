@@ -1434,3 +1434,41 @@ test('member list guarded local archive and restore preserve the target and its 
     assert.ok(f.store.state().projects[0].messages.some(m=>m.threadId===id && m.text==='Original note'))
   }
 })
+
+test('CLI project test grants are exact, independent of background consent, and do not certify a patch',async t=>{
+  const f=fixture(t,{temporaryRepo:true,policy:'cli',shareDetails:true,autoReview:true,autoTest:'node'})
+  const cwd=f.store.location(f.projectId)
+  const git=async(...args)=>promisify(execFile)('/usr/bin/git',args,{cwd,
+    env:{PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}})
+  await git('init','-q','--template=')
+  writeFileSync(join(cwd,'sample.mjs'),'export const sample = 1\n')
+  writeFileSync(join(cwd,'sample.test.mjs'),"import {sample} from './sample.mjs'\nimport assert from 'node:assert'\nassert.ok(sample>0)\n")
+  await git('add','sample.mjs','sample.test.mjs')
+  await git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Fixture')
+  const background={name:'',note:'Synthetic task guide.',reference:'',sources:[],allowAuto:true}
+  await f.action('saveBackground',{confirm:true,background})
+  f.send('text-only',[{...job('old'),mode:'workspace',projectTest:'node'}])
+  for(let i=0;i<80 && !f.view().orders.length;i++) await delay(10)
+  assert.equal((await f.settle()).orders[0].status,'suggested')
+  assert.equal(f.workers.length,0)
+  await f.action('saveBackground',{confirm:true,background:{...background,allowCli:true}})
+  f.send('release',[{...job('not-granted'),mode:'workspace',projectTest:'npm'},
+    {...job('permitted'),mode:'workspace',projectTest:'node'}])
+  for(let i=0;i<300 && !f.workers.length;i++) await delay(10)
+  const orders=(await f.settle()).orders
+  assert.deepEqual(orders.map(r=>r.status),['suggested','suggested','running'])
+  const worker=f.workers[0]
+  assert.equal(worker.task.execution,'workspace')
+  writeFileSync(join(worker.task.path,'sample.mjs'),'export const sample = 2\n')
+  worker.finish()
+  for(let i=0;i<500 && f.view().orders.at(-1).status==='running';i++) await delay(10)
+  const row=(await f.settle()).orders.at(-1)
+  assert.equal(row.status,'review',row.error || row.reason)
+  const proof=f.store.lead.orders.inspect(f.store.lead.get(f.projectId),row.key,row.id,'tasks',undefined,'evidence')
+  if(proof.projectTest.baseline==='unavailable' && !process.env.THREADS_REQUIRE_ISOLATION) {
+    assert.equal(proof.verification,'unverified')
+  } else assert.deepEqual(proof.projectTest,{baseline:'pass',candidate:'pass'})
+  assert.equal(proof.verification,'unverified')
+  assert.equal(row.assessment,undefined)
+  assert.equal(f.workers.length,1)
+})

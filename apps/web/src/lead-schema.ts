@@ -74,6 +74,12 @@ export function installLead(db:DatabaseSync) {
       reason TEXT, retry TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL,
       UNIQUE(conversation,task_key,revision)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS lead_assessments (
+      message_id TEXT PRIMARY KEY REFERENCES task_attempts(message_id) ON DELETE CASCADE,
+      order_id TEXT UNIQUE NOT NULL REFERENCES lead_orders(id) ON DELETE CASCADE,
+      turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
+      verdict TEXT NOT NULL CHECK(verdict IN ('accept','hold')),evidence TEXT NOT NULL
+    ) STRICT;
     CREATE INDEX IF NOT EXISTS lead_orders_by_turn ON lead_orders(turn_id);
     CREATE INDEX IF NOT EXISTS lead_order_queue ON lead_orders(state,created);
     CREATE TABLE IF NOT EXISTS lead_proposals (

@@ -10,7 +10,7 @@ import {readText,WorkbenchError} from './workbench-store.ts'
 import {workProgress} from './lead-progress.ts'
 import {readRunEvidence,readSharedSource,referenceSummary} from './lead-evidence.ts'
 import {memberLifecycle} from './member-lifecycle.ts'
-import {autoText,hasMaterial,type ProjectInfo} from './lead-background.ts'
+import {autoCli,autoText,type ProjectInfo} from './lead-background.ts'
 import type {projectGuides} from './lead-guides.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
 import {residentAlias,residentBinding} from './lead-residents.ts'
@@ -321,7 +321,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
   const paused=db.prepare('SELECT 1 FROM lead_pauses WHERE conversation=?')
   function canArchive(lead:Lead,row:Order,manual=false) {
     if(!row.threadId || row.archived || row.job.mode==='desktop' || !row.confirmed || row.stale ||
-        row.delivery!=='answered' || row.verdict!=='accepted' || row.basisChanged || row.cancelling ||
+        row.delivery!=='answered' || row.verdict!=='accepted' || !basisCurrent(row) || row.cancelling ||
         row.checkedGuide!==guides.current(lead).version || lifecycle.read(row.threadId).lifecycle!=='idle') return false
     // Include work started outside lead_orders, including a revised task
     // whose previous attempt was accepted under an older version.
@@ -391,8 +391,9 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
           const job=c.job
           const inheritedTest=job.mode==='workspace' && job.member &&
             members(lead).find(m=>m.id===job.member)?.projectTest
-          const auto=!inheritedTest && autoText(lead) && !job.context && !job.requireApproval && !job.projectTest &&
-            (job.mode==='review' || (lead.policy==='cli' && !hasMaterial(lead.background) && job.mode!=='desktop'))
+          const test=job.projectTest || inheritedTest
+          const auto=!job.context && !job.requireApproval && (!test || lead.autoTest===test) &&
+            (job.mode==='review'?autoText(lead):autoCli(lead) && job.mode!=='desktop')
           const row=byKey(lead,job.key)??create(lead,turn,job,auto)
           effect.run(turn,row.id,c.type)
           return summary(row,redact)
@@ -446,8 +447,10 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       ...(pinned.version?{pinned:{...pinned,source:'user'}}:{}),
       work:{total:progress.total,accepted:progress.accepted,attention:progress.attention,active:progress.active,
         waiting:progress.waiting,closed:progress.closed,next:progress.next},
-      dispatch:lead.policy==='cli' && !hasMaterial(lead.background)
-        ?'CLI 自动排队，可直接归档。附件、项目测试和桌面须确认'
+      ...(lead.autoTest?{authorizedProjectTest:lead.autoTest}:{}),
+      ...(lead.autoReview?{deliveryReview:'按证据自动核对，只有本次事件中可用的 assessment 能提交结论'}:{}),
+      dispatch:autoCli(lead)
+        ?'CLI 自动排队，可直接归档。附件、未授权的测试和桌面须确认'
         :autoText(lead)?'文本自动，调研、资料及工作区须确认':'等待逐项或一键确认',
       archive:lead.policy==='cli'?'已验收且空闲可归档':'仅提议',
       agents:agents(lead),limits:{maxParallel:lead.maxParallel,capacity:96},
@@ -557,6 +560,17 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     }
     const stamp=createHash('sha256').update(JSON.stringify(records)).digest('hex')
     return {records,stamp}
+  }
+  const previousInputs=db.prepare('SELECT parent FROM lead_inputs WHERE order_id=?')
+  function basisCurrent(row:Order) {
+    if(row.basisChanged) return false
+    if(!row.job.after.length) return true
+    // A requirements edit can supersede a prerequisite without issuing a
+    // new key. Re-evaluate the entire graph, matching the runs used at launch.
+    const graph=inputs(row,row.job,row.checkedGuide)
+    if(graph.blocked) return false
+    const exact=new Set(previousInputs.all(row.id).map(r=>String(r.parent)))
+    return exact.size===graph.records.length && graph.records.every(r=>exact.has(r.id))
   }
   function recordInputs(id:string,graph:ReturnType<typeof inputs>) {
     clearInputs.run(id)
@@ -690,7 +704,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     unreviewed(lead:Lead) {
       return latestOrders.all(lead.conversation).map(unpack).some(row=>status(row)==='review')
     },
-    canArchive,
+    canArchive,basisCurrent,
     cleanup(lead:Lead,id:string) {
       if(lead.policy!=='cli') return
       tx(()=>{
@@ -736,12 +750,15 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       const guideVersion=lead?guides.current(lead).version:0
       const checked=new Set(lead?db.prepare("SELECT event_id FROM lead_inbox WHERE conversation=? AND kind='check'")
         .all(lead.conversation).map(row=>String(row.event_id)):[])
+      const assessments=new Map(db.prepare(`SELECT a.order_id,a.verdict,a.evidence FROM lead_assessments a
+        JOIN lead_turns t ON t.id=a.turn_id WHERE t.project_id=?`).all(project).map(a=>[String(a.order_id),a]))
       return all.all(project).map(unpack).map(row=>{
         const {owner,retry,...fields}=row
         const basisReview=(row.basisChanged || row.checkedGuide<guideVersion) && row.job.after.length && row.conversation===lead?.conversation && status(row)==='accepted'?
           inputs(row,row.job,guideVersion):undefined
         const reviewRequested=checked.has(row.messageId+':check:'+guideVersion)
-        return {...fields,status:status(row),supplement:retry?.text,...(reviewRequested?{reviewRequested}:{}),...(basisReview?{basisReview}:{}),
+        const decision=assessments.get(row.id)
+        return {...fields,status:status(row),supplement:retry?.text,...(decision?{assessment:{verdict:decision.verdict,evidence:decision.evidence}}:{}),...(reviewRequested?{reviewRequested}:{}),...(basisReview?{basisReview}:{}),
           ...(row.job.mode==='desktop' || (row.privateBasis || row.job.mode==='research') && row.state==='suggested'?{dispatchText:preview(row)}:{})}
       })
     },

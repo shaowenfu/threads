@@ -55,6 +55,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
   async function run(lead:Lead,row:LeadTurn,provider:ModelProvider) {
     const key=lead.projectId
     const task={id:row.id,stop:new AbortController(),partial:'',last:0}
+    const signal=provider.sessionSignal?AbortSignal.any([task.stop.signal,provider.sessionSignal]):task.stop.signal
     active.set(key,task)
     notify()
     const valid=()=>!closed && active.get(key)===task
@@ -65,7 +66,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const background=lead.background && !data.clarifications.context(row.id)?await data.backgrounds.resolve(lead):undefined
       if(!valid()) return
       if(background) {
-        if(data.get(key)?.version!==lead.version || data.work.paused(lead) || task.stop.signal.aborted) {
+        if(data.get(key)?.version!==lead.version || data.work.paused(lead) || signal.aborted) {
           data.finish(row.id,{error:failure({},'cancelled')})
           return
         }
@@ -80,10 +81,10 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const context=data.context(lead,row,background)
       const result=await coordinate({
         ...context,mode:store.brief.plans.mode(key),profileId:lead.profileId,model:lead.model,effort:lead.effort,
-        conversationId:lead.conversation,provider,signal:task.stop.signal,agents:orders.agents(lead),
+        conversationId:lead.conversation,provider,signal,agents:orders.agents(lead),
         trace:t=>{startedRequest=true;if(valid()) data.trace(row.id,t)},
         execute:commands=>{
-          if(!valid() || task.stop.signal.aborted || provider.sessionSignal?.aborted) return []
+          if(!valid() || signal.aborted) return []
           if(data.work.paused(lead)) throw new ProviderError('cancelled')
           const results=orders.execute(lead,row.id,commands)
           notify()
@@ -97,6 +98,10 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         }
       })
       if(!valid()) return
+      if(signal.aborted && !('error' in result)) {
+        data.finish(row.id,{error:failure({},'cancelled')})
+        return
+      }
       data.finish(row.id,result,'error' in result && pauseOn.has(result.error.code))
     } catch (issue) {
       if(valid()) {

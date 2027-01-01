@@ -146,7 +146,15 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
             <div><label for="lead-policy">执行策略</label><select id="lead-policy" name="policy"><option value="cli">授权范围内自动执行 CLI 任务</option><option value="confirm">逐项确认</option><option value="auto">自动执行文本任务</option></select></div>
             <label>并行任务上限<input name="maxParallel" type="number" min="1" max="24" step="1" required></label>
           </div>
-          <p>CLI 自动策略允许所选成员评审文本、只读调研当前提交、在隔离副本开发和归档已验收的空闲成员。共享附件、项目测试和常驻派单仍需确认。</p>
+          <p>CLI 自动策略允许所选成员评审文本、只读调研当前提交、在隔离副本开发和归档已验收的空闲成员。共享附件、未授权的项目测试和常驻成员派单仍需确认。</p>
+          <div data-cli-policy hidden>
+            <label for="lead-auto-test">允许在隔离副本自动运行的项目测试</label>
+            <select id="lead-auto-test" name="autoTest">
+              <option value="">运行前确认</option><option value="node">node --test</option><option value="npm">npm test</option>
+            </select>
+            <label class="lead-checkbox"><input type="checkbox" name="autoReview">由 Coordinator 验收新派发的 CLI 任务，符合条件时继续已安排的后续工作</label>
+            <p>需允许查阅完整要求和回报。仅核验文本和有可核对引用的只读调研。改代码或证据不足时由你验收，系统不会自动合并。</p>
+          </div>
           <fieldset>
             <legend>可派发的成员</legend>
             <div class="lead-agents">${agents.map(([value,label])=>`<label><input type="checkbox" name="agent" value="${value}">${label}</label>`).join('')}</div>
@@ -159,7 +167,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
         </section>
         ${project.projectBackground && backgroundUI && !project.lead?'<section class="project-background"></section>':''}
         <section aria-labelledby="lead-sharing-title">
-          ${project.projectBackground && project.lead?'<p>可在中栏「项目背景」查看并调整已授权的资料和自动文本派单权限。切换账号后需重新选择。</p>':''}
+          ${project.projectBackground && project.lead?'<p>可在中栏「项目背景」查看并调整已授权的资料和自动派单权限。切换账号后需重新选择。</p>':''}
           <h3 id="lead-sharing-title">发送范围</h3>
           <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。已验收且引用匹配的调研会保留近期摘要和原提交位置。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
           <label class="lead-checkbox"><input type="checkbox" name="shareDetails">允许按需查阅本次协调中已派任务的完整要求和回报</label>
@@ -228,7 +236,8 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     render()
   }):undefined
   if(background) dialog.addEventListener('close',background.close,{once:true})
-  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,shareSources,
+  const {autoTest,autoReview}=form.elements
+  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,shareSources,autoTest,autoReview,
     ...form.querySelectorAll('[name=agent]'),...residents.map(({input})=>input)]
   if (queueChange) {
     queueSummary.textContent = '原模型 '+lead.model+' · '+effortName(oldEffort)+'。未发送的用户消息 '+queueChange.users+
@@ -240,6 +249,8 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
   }
   provider.value = Object.hasOwn(providers,lead?.provider) ? lead.provider : 'codex-subscription'
   policy.value = lead?.policy ?? 'cli'
+  autoTest.value=lead?.autoTest || ''
+  autoReview.checked=Boolean(lead?.autoReview)
   maxParallel.value = lead?.maxParallel ?? 2
   shareMembers.checked = Boolean(lead?.shareMembers)
   shareReports.checked = Boolean(lead?.shareReports)
@@ -264,6 +275,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     const activeAgents = selectedAgents()
     const activeResidents = selectedResidents()
     return policy.value!==lead.policy || maxParallel.valueAsNumber!==lead.maxParallel ||
+      autoTest.value!==(lead.autoTest||'') || autoReview.checked!==Boolean(lead.autoReview) ||
       shareReports.checked!==Boolean(lead.shareReports) || shareMembers.checked!==Boolean(lead.shareMembers) ||
       shareDetails.checked!==Boolean(lead.shareDetails) || shareSources.checked!==Boolean(lead.shareSources) ||
       activeAgents.length!==oldAgents.length || activeAgents.some(agent=>!oldAgents.includes(agent)) ||
@@ -341,6 +353,10 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     provider.disabled = busy
     permissions.forEach(input=>{input.disabled=saving || (input.name==='resident' && (busy || !selected?.canInfer))})
     shareSources.disabled=saving || !currentFlow || !shareDetails.checked || !shareMembers.checked
+    form.querySelector('[data-cli-policy]').hidden=policy.value!=='cli'
+    autoReview.disabled=saving || !shareDetails.checked || policy.value!=='cli'
+    if(policy.value!=='cli') autoTest.value=''
+    if(!shareDetails.checked || policy.value!=='cli') autoReview.checked=false
     if(background) {
       panel.inert=saving
       background.update()
@@ -441,7 +457,8 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
 
   const resetSharing = () => {
     background?.reset()
-    shareSources.checked = shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
+    autoTest.value=''
+    autoReview.checked = shareSources.checked = shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
     if (acceptAdoption) acceptAdoption.checked = false
     if (review) review.input.checked = false
     residents.forEach(({input})=>{input.checked=false})
@@ -511,6 +528,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     const residentGrants = queueStamp.queueStamp ? oldResidents : selectedResidents()
     const config = {provider:provider.value,profileId:selectedProfile,model:selectedModel,effort:effort.value,
       policy:policy.value,maxParallel:maxParallel.valueAsNumber,
+      ...(autoTest.value?{autoTest:autoTest.value}:{}),...(autoReview.checked?{autoReview:true}:{}),
       agents:queueStamp.queueStamp ? oldAgents : selectedAgents(),
       shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked,
       ...(shareSources.checked ? {shareSources:true} : {}),

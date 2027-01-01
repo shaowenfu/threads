@@ -7,7 +7,7 @@ import type {Lead,Input} from './lead-store.ts'
 // A grant stores the user's own words and the fingerprints of exactly the
 // excerpts they saw. Neither a path nor a document body can be supplied by a
 // model. A changed excerpt requires another explicit selection.
-export type Background={name:string;note:string;reference:string;sources:string[];origins?:string[];allowAuto?:boolean}
+export type Background={name:string;note:string;reference:string;sources:string[];origins?:string[];allowAuto?:boolean;allowCli?:boolean}
 type Source={key:string;label:string;text:string}
 type Scope={id:string;path:string;name:string;owner:string|null;version:number}
 export type ProjectInfo={name?:string;note?:string;reference?:string;sources:{label:string;text:string}[];stale:number}
@@ -21,18 +21,23 @@ const badText=/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e
 
 export function readBackground(value:unknown):Background {
   if(!value || typeof value!=='object' || Array.isArray(value)) return invalid()
-  const {name,note,reference,sources,allowAuto}=value as Input
+  const {name,note,reference,sources,allowAuto,allowCli}=value as Input
   if(typeof name!=='string' || typeof note!=='string' || typeof reference!=='string' ||
+      (allowCli!==undefined && (typeof allowCli!=='boolean' || allowCli && !allowAuto)) ||
       (allowAuto!==undefined && typeof allowAuto!=='boolean') || badText.test(name+note+reference) || !Array.isArray(sources) || sources.length>16 ||
       sources.some(key=>typeof key!=='string'||!/^[a-f0-9]{64}$/u.test(key)) || new Set(sources).size!==sources.length) return invalid()
   const result={name:readText(name,'项目名',200,true),note:readText(note,'项目说明',1200,true),
-    reference:readText(reference,'说明出处',240,true),sources,...(allowAuto===true?{allowAuto:true}:{})}
+    reference:readText(reference,'说明出处',240,true),sources,...(allowAuto===true?{allowAuto:true}:{}),...(allowCli===true?{allowCli:true}:{})}
   if(result.reference && !result.note) throw new WorkbenchError(400,'请提供出处对应的项目说明或摘录。')
   return result
 }
 
 export const hasMaterial=(b?:Background)=>!!(b?.note || b?.sources.length)
 export const autoText=(lead:Lead)=>(lead.policy==='auto'||lead.policy==='cli') && (!hasMaterial(lead.background) || lead.background?.allowAuto===true)
+// Legacy allowAuto grants cover text only. Workspace and read-only research
+// need the additional, revocable opt-in on the selected project excerpts.
+export const autoCli=(lead:Lead)=>lead.policy==='cli' && (!hasMaterial(lead.background) ||
+  (lead.background?.allowAuto===true && lead.background.allowCli===true))
 export const hasBackground=(b?:Background)=>!!(b?.name || hasMaterial(b))
 
 function select(scope:Scope,grant:Background,sources:Source[]):ProjectInfo {
