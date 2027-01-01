@@ -18,7 +18,7 @@ import {validPictures, withPictures} from './child-images.ts'
 import type {Activity} from './desktop-activity.ts'
 import type {ChildTurn, ChildStep} from '../../../packages/adapters/src/child-activity.ts'
 
-export type ChildProvider = 'antigravity'|'claude'
+export type ChildProvider = 'antigravity'|'claude'|'codex-desktop'
 export const coordinatorUnbindHint = '请在冲突项目的 Coordinator 会话选择器中选「本地记录」解除绑定，或为该项目选择其他会话。'
 type ThreadStatus = 'open' | 'done'
 type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity' | 'report'
@@ -57,7 +57,8 @@ type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;
   | {type: 'bindCoordinator'; projectId:string; sessionId:string|null; expectedSessionId?:string|null}
   | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'|'auto'; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
-  | {type:'bindThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
+  | {type:'inviteMember'; projectId:string; sessionId:string; provider:'codex-desktop'|'antigravity'}
+  | {type:'bindThread'; expectedSessionId?:string|null; expectedProvider?:ChildProvider; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
   | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; pictures?:string[];retry?:Retry;context?:ContextRef}
   | {type: 'editProject'; projectId: string; project: ProjectDetails}
   | {type: 'createThread'; projectId: string; title: string; text: string}
@@ -125,6 +126,10 @@ function childProvider(value:unknown):ChildProvider {
   throw new WorkbenchError(400,'请选择子会话来源。')
 }
 
+function desktopProvider(value:unknown):ChildProvider {
+  return value==='codex-desktop' ? value : childProvider(value)
+}
+
 function readAction(input: Record<string, unknown>): Action {
   const type = input.type
   const pictures = input.pictures
@@ -165,16 +170,28 @@ function readAction(input: Record<string, unknown>): Action {
     sessionId:readId(input.sessionId,'Codex 会话编号'), text:readText(input.text,'消息',32_000), mode}
   if (type === 'cancelCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     messageId:readId(input.messageId,'消息编号')}
+  if (type === 'inviteMember') {
+    const provider=input.provider
+    if (provider!=='antigravity' && provider!=='codex-desktop') throw new WorkbenchError(400,'请选择桌面会话。')
+    return {type,provider,projectId:readId(input.projectId,'项目编号'),sessionId:readId(input.sessionId,'会话编号')}
+  }
   if (type === 'bindThread' || type === 'sendThread') {
     const projectId = readId(input.projectId,'项目编号')
     const threadId = readId(input.threadId,'子会话编号')
-    if (type === 'bindThread' && input.sessionId === null) return {type,projectId,threadId,sessionId:null}
+    // Missing preconditions keep legacy RPCs and their receipts compatible.
+    // An explicit null means the picker was opened on an unbound thread.
+    const previous=type==='bindThread'?{
+      expectedSessionId:input.expectedSessionId===undefined || input.expectedSessionId===null
+        ? input.expectedSessionId : readId(input.expectedSessionId,'原会话编号'),
+      expectedProvider:input.expectedProvider===undefined ? undefined : desktopProvider(input.expectedProvider)
+    }:{}
+    if (type === 'bindThread' && input.sessionId === null) return {type,projectId,threadId,sessionId:null,...previous}
     const sessionId = readId(input.sessionId,'会话编号')
     // Keep the original receipt fingerprint for existing Antigravity requests.
-    const provider = childProvider(type === 'sendThread' && input.provider === undefined ? 'antigravity' : input.provider)
-    const target = {projectId,threadId,sessionId,provider:provider === 'claude' ? provider : undefined}
+    const provider = desktopProvider(type === 'sendThread' && input.provider === undefined ? 'antigravity' : input.provider)
+    const target = {projectId,threadId,sessionId,provider:provider === 'antigravity' ? undefined : provider}
     if (type === 'sendThread') return {type,...target,text:readText(input.text,'消息',32_000,!!pictures),pictures,mode:mode === 'queue' ? mode : undefined}
-    return {type,...target}
+    return {type,...target,...previous}
   }
   if (type === 'createProject' || type === 'editProject') {
     const name = readText(input.name, '项目名称', 200)
@@ -507,7 +524,7 @@ export function openWorkbench(home: string) {
       AND b.session_id=d.session_id AND b.provider=d.provider`
   const activeChildren = db.prepare(`SELECT d.provider,d.session_id AS sessionId,d.message_id AS messageId,d.turn_id AS turnId,
     p.path,a.started_at AS startedAt,d.delivery ${boundActivity}
-    JOIN projects p ON p.id=m.project_id WHERE a.status='running' AND d.provider NOT IN ('claude-cli','agy-cli','codex-cli')`)
+    JOIN projects p ON p.id=m.project_id WHERE a.status='running' AND d.provider NOT IN ('claude-cli','agy-cli','codex-cli','codex-desktop')`)
   const saveSteps = db.prepare(`UPDATE child_activity SET steps=? WHERE message_id=? AND status='running' AND steps<>?
     AND EXISTS (SELECT 1 ${boundActivity} WHERE a.message_id=? AND d.session_id=? AND d.turn_id IS ?)`)
   const claudeTurn = db.prepare(deliveryQuery + `
@@ -548,7 +565,7 @@ export function openWorkbench(home: string) {
     if (owner) {
       throw new WorkbenchError(409,`该 Codex 会话已绑定项目「${owner.name}」。请选择其他会话，或先到「${owner.name}」的 Coordinator 会话选择器中选「本地记录」解除绑定。`)
     }
-    if (childOwner.get(sessionId)?.provider==='codex-cli') {
+    if (['codex-cli','codex-desktop'].includes(String(childOwner.get(sessionId)?.provider))) {
       throw new WorkbenchError(409,'该 Codex 会话已由子会话使用，请选择其他会话。')
     }
     return false
@@ -779,12 +796,26 @@ export function openWorkbench(home: string) {
       if (!changes) throw new WorkbenchError(409,'此消息已离开队列')
       return {id:action.messageId,changed:true}
     }
+    if (action.type==='inviteMember') {
+      const {provider,sessionId}=action
+      if (!checked || checked.path!==pathNow || checked.session.id!==sessionId) throw new WorkbenchError(409,'项目或会话已变化，请重新选择。')
+      if (childOwner.get(sessionId) || ownersOf(sessionId).length) throw new WorkbenchError(409,'该会话已担任 Coordinator 或已加入项目。')
+      const id=createThread(projectId,checked.session.name)
+      db.prepare('INSERT INTO child_bindings(thread_id,session_id,session_name,provider) VALUES (?,?,?,?)')
+        .run(id,sessionId,checked.session.name,provider)
+      return {id,changed:true}
+    }
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       const {threadId,sessionId} = action
       const thread = requireThread(projectId,threadId)
       if (action.type==='sendThread' && checked?.coordinatorId) requireUniqueCoordinator(checked.coordinatorId)
       const bound = findChild.get(threadId)
       const provider = action.provider ?? 'antigravity'
+      if (action.type==='bindThread' &&
+          ((action.expectedSessionId!==undefined && action.expectedSessionId!==(bound?.sessionId??null)) ||
+           (action.expectedProvider!==undefined && action.expectedProvider!==bound?.provider))) {
+        throw new WorkbenchError(409,'成员已变化，请重新打开会话选择器或项目设置。')
+      }
       const same = bound?.sessionId === sessionId && bound.provider === provider
       const existing = pending.all().filter(d=>d.threadId === threadId)
       if (action.type === 'sendThread' && action.mode === 'queue') {
@@ -805,7 +836,7 @@ export function openWorkbench(home: string) {
       }
       if (action.type === 'bindThread') {
         if (same) return {id:threadId,changed:false}
-        if (db.prepare('SELECT 1 FROM child_bindings WHERE session_id=?').get(sessionId)) {
+        if (childOwner.get(sessionId) || ownersOf(sessionId).length) {
           throw new WorkbenchError(409,'该会话已经绑定到其他子会话。')
         }
         db.prepare(`INSERT INTO child_bindings(thread_id,session_id,session_name,provider) VALUES (?,?,?,?) ON CONFLICT(thread_id)
@@ -1012,6 +1043,10 @@ export function openWorkbench(home: string) {
         return !!changes
       })
     },
+    desktopMembers: () => db.prepare(`SELECT DISTINCT p.path,b.session_id AS id,b.provider FROM child_bindings b
+      JOIN threads t ON t.id=b.thread_id JOIN projects p ON p.id=t.project_id
+      WHERE b.provider IN ('codex-desktop','antigravity') AND t.status='open'`).all() as
+        {path:string;id:string;provider:'codex-desktop'|'antigravity'}[],
     claudeBindings: () => claudeBindings.all() as {threadId:string; sessionId:string; name:string; projectId:string; path:string}[],
     claudeTurn: (sessionId:string,promptId:string) => claudeTurn.get(sessionId,promptId) as Delivery|undefined,
     claudePrompt(sessionId:string,promptId:string,text:string,messageId?:string) {

@@ -630,3 +630,11 @@ dialog .error { color: #df5955 }
 .exchange-body .delivery-error { margin: 0 0 5px }
 .exchange-links { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-block-start: 7px; color: var(--low); font-size: 11px }
 .exchange-link { padding: 3px 5px; color: var(--accent); font-size: 12px }
+
+.resident-members { border-top: 1px solid var(--line); padding-top: 14px; font-size: 13px }
+.resident-members .line { margin: 8px 0; gap: 6px }
+.resident-members .line > span { flex: 1 }
+.resident-members summary { color: var(--accent) }
+.resident-members [aria-pressed=true] { background: var(--chosen); color: var(--accent) }
+.resident-members [role=alert] { color: #cd4146 }
+.resident-members .repo-list { max-height: 190px; overflow: auto }

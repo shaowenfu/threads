@@ -203,6 +203,12 @@ Pipe this structure to `node apps/client/src/team.ts develop "$(git rev-parse HE
 
 The right pane expands the current turn with elapsed time, public progress notes and tool summaries. When the reply arrives, click the elapsed time to review the collapsed steps. For managed members, the pane also shows the reported model and token counts when available, plus the check and patch for workspace deliveries. For bound desktop conversations, Threads checks the local log every second during a tracked turn. Claude requires a matching prompt ID from the project hooks. Antigravity requires the message ID of a request sent through Threads. The workbench stores up to 100 summary steps per turn and discards them on unbind. It omits private reasoning, tool inputs, command text and tool output.
 
+### Invite a resident desktop member
+
+In **Project settings → Invite existing session**, select Codex Desktop or Antigravity and verify the ID. Codex lists Desktop sessions in the saved local directory. Antigravity uses the connected sidecar’s scope and also accepts an exact ID. Invitations take effect immediately. The original app keeps the conversation context. Threads does not copy the previous transcript or send a greeting.
+
+Use the right pane to chat. After restart, pending local messages wait for the original session to become available and idle. Reopen the original app if necessary. Threads never launches a replacement. Removing the binding withdraws unsent local messages and keeps the conversation records. The custom Coordinator’s automatic CLI task pool is separate.
+
 ### Connect an existing Antigravity conversation
 
 Keep the same workbench running on port 4317. In the right panel, open a child thread, click **本地记录** below the input and pick an Antigravity conversation. If discovery returns an empty list, paste its conversation ID. Binding alone sends nothing. The right input sends to the selected idle conversation using its account and quota. While busy or disconnected, messages wait in the workbench queue for the same conversation. Click the mode button to unbind.

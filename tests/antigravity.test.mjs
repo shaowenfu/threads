@@ -258,6 +258,8 @@ test('Antigravity right-pane binding delivers messages, wakes session, recovers 
   assert.equal(await rpc('antigravity/pendingForSession',{sessionId}),null)
   await post({type:'bindThread',threadId,sessionId:null})
   assert.deepEqual(await rpc('threads/list',{coordinatorId}),{threads:[]})
+  const invited=await post({type:'inviteMember',provider:'antigravity',sessionId})
+  assert.equal((await project()).threads.find(t=>t.id===invited).sessionId,sessionId)
   await assert.rejects(rpc('threads/sendToThread',{...opts,requestId:randomUUID()}))
 })
 

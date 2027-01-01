@@ -160,6 +160,7 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
   form.querySelectorAll('button[data-source]').forEach(button=>{button.onclick=()=>source(button.dataset.source)})
   source(edit?'local':'empty')
   if (edit) {
+    residentMembers(form,project,{change,select,modal,esc,notify})
     const remove=document.createElement('button')
     remove.type='button'
     remove.className='delete-link'
@@ -176,5 +177,69 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
         })
       modal.className='project-dialog confirm-delete'
     }
+  }
+}
+
+// Invitations commit independently of edits to the project directory.
+function residentMembers(form,project,{change,select,modal,esc,notify}) {
+  const names={'codex-desktop':'Codex Desktop',antigravity:'Antigravity'}
+  const members=project.threads.filter(t=>t.sessionId && Object.hasOwn(names,t.provider))
+  const panel=document.createElement('section')
+  panel.className='project-extra resident-members'
+  panel.innerHTML=`<strong>常驻成员</strong>
+    <p>保留原会话上下文，重启后自动重连。邀请和解除立即生效。</p>
+    ${members.map(t=>`<div class="line"><span class="truncate" title="${esc(t.sessionId)}">${names[t.provider]} · ${esc(t.sessionName)} · ${esc(t.sessionId.slice(-8))}</span>
+      <button type="button" class="secondary" data-release>解除</button></div>`).join('')}
+    <details><summary>邀请已有会话</summary>
+      <div class="line">${Object.entries(names).map(([key,name])=>`<button type="button" class="secondary" data-service="${key}">${name}</button>`).join('')}</div>
+      <div class="repo-list" role="status"></div>
+      <div class="line" hidden><input placeholder="Antigravity 会话 UUID" aria-label="Antigravity 会话 UUID" autocomplete="off">
+        <button type="button" class="secondary">按 ID 邀请</button></div>
+    </details><p role="alert"></p>`
+  form.querySelector('footer').before(panel)
+  const list=panel.querySelector('.repo-list'), manual=list.nextElementSibling
+  const error=panel.querySelector('[role=alert]')
+  const submit=form.querySelector('[type=submit]')
+  let serial=0
+  async function commit(provider,sessionId,member) {
+    if (submit.disabled) return
+    if (['path','name','environment'].some(k=>form.elements[k].value!==form.elements[k].defaultValue)) {
+      error.textContent='请先保存项目设置，再管理成员。'
+      return
+    }
+    if (!sessionId) {error.textContent='请输入原会话编号。';return}
+    if (member && !confirm('解除与「'+member.sessionName+'」的绑定并撤回未发消息？原会话和已保存记录会保留。')) return
+    submit.disabled=true
+    try {
+      const id=member ? await change('bindThread',{threadId:member.id,sessionId:null,expectedSessionId:sessionId,expectedProvider:provider},project.id)
+        : await change('inviteMember',{provider,sessionId},project.id)
+      if (form.isConnected && modal.open) {
+        modal.close()
+        if (!member) select(project.id,id,true)
+      }
+      notify(member?'已解除绑定，记录已保留。':'已加入常驻成员')
+    } catch (e) {error.textContent=e.message}
+    finally {submit.disabled=false}
+  }
+  panel.querySelectorAll('[data-release]').forEach((button,i)=>{
+    const m=members[i]
+    button.onclick=()=>commit(m.provider,m.sessionId,m)
+  })
+  manual.querySelector('button').onclick=()=>commit('antigravity',manual.querySelector('input').value.trim())
+  manual.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();manual.querySelector('button').click()}}
+  for (const button of panel.querySelectorAll('[data-service]')) button.onclick=async()=>{
+    const current=++serial, provider=button.dataset.service
+    for (const b of panel.querySelectorAll('[data-service]')) b.setAttribute('aria-pressed',String(b===button))
+    manual.hidden=provider!=='antigravity'
+    error.textContent=''
+    list.textContent='正在查找已有会话…'
+    try {
+      const data=await loadList(manual.hidden?'coordinators':'antigravity/sessions',{projectId:project.id})
+      if (current!==serial) return
+      const options=data.sessions.filter(s=>s.id!==project.coordinator?.id && !members.some(m=>m.sessionId===s.id))
+      list.innerHTML=options.map(s=>`<button type="button" title="${esc(s.id)}"><span class="truncate">${esc(s.name)}</span> · ${esc(s.id.slice(-8))} · 邀请</button>`).join('') ||
+        (data.connected===false?'请先打开 Antigravity 并连接工作台。':'没有可邀请的会话。')
+      list.querySelectorAll('button').forEach((b,i)=>{b.onclick=()=>commit(provider,options[i].id)})
+    } catch(e) {if(current===serial) list.textContent=e.message}
   }
 }

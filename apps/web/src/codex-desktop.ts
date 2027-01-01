@@ -123,8 +123,8 @@ export async function coordinatorIdle(rpc:Call, cwd:string, sessionId:string) {
   const {data:[last]} = await rpc<Page<Turn>>('thread/turns/list',{
     threadId:sessionId,itemsView:'notLoaded',limit:1,sortDirection:'desc'
   })
-  if (!last) return session.status === 'idle'
-  if (isRunning(last) || !['completed','interrupted','failed'].includes(last.status)) return false
+  if (!last && session.status !== 'idle') return false
+  if (last && (isRunning(last) || !['completed','interrupted','failed'].includes(last.status))) return false
   const queue = await rpc<Page<Submission>>('thread/queue/list',{threadId:sessionId,limit:1})
   return queue.data.length === 0
 }
@@ -163,22 +163,39 @@ async function items(rpc:Call, threadId:string, turnId:string, direction:'asc'|'
   return page.data.filter(entry => entry.turnId === turnId).map(entry => entry.item)
 }
 
-// Match Codex's user item, never infer a reply from wall clock, a title or prompt text.
+// Desktop can advance several pages while the workbench is offline. Search
+// at most 100 recent turns, matching only a confirmed turn or client ID.
+async function deliveryTurn(rpc:Call, d:Delivery) {
+  let cursor:string|undefined
+  const seen = new Set<string>()
+  for (let page=0;page<5;page++) {
+    const {data,nextCursor}:Page<Turn> = await rpc('thread/turns/list', {
+      threadId:d.sessionId, itemsView:'notLoaded', limit:20, sortDirection:'desc', cursor
+    })
+    for (const turn of data) {
+      if (d.turnId) {
+        if (turn.id===d.turnId) return turn
+        continue
+      }
+      if (turn.startedAt && turn.startedAt * 1000 < d.createdAt - 3000) return
+      const first = await items(rpc, d.sessionId, turn.id, 'asc')
+      if (first.some(item => item.type === 'userMessage' && item.clientId === d.messageId)) return turn
+    }
+    if (!nextCursor || seen.has(nextCursor)) return
+    seen.add(nextCursor)
+    cursor=nextCursor
+  }
+}
+
 export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpdate | undefined> {
   if (!d.turnId) {
     const queuedId = await queued(rpc, d)
     if (queuedId) return {delivery:'queued', queueId:queuedId}
   }
-  const {data} = await rpc<Page<Turn>>('thread/turns/list', {
-    threadId:d.sessionId, itemsView:'notLoaded', limit:20, sortDirection:'desc'
-  })
-  for (const turn of data) {
-    if (d.turnId && turn.id !== d.turnId) continue
-    if (!d.turnId) {
-      if (turn.startedAt && turn.startedAt * 1000 < d.createdAt - 3000) break
-      const first = await items(rpc, d.sessionId, turn.id, 'asc')
-      if (!first.some(item => item.type === 'userMessage' && item.clientId === d.messageId)) continue
-    }
+  const turn = await deliveryTurn(rpc,d)
+  const resident = d.provider==='codex-desktop'
+  const expired = Date.now() - d.createdAt > 120_000
+  if (turn) {
     const turnId = turn.id
     // A different Desktop process can own a live turn. This read-only server
     // reports it as interrupted with no completion time until the owner finishes.
@@ -188,13 +205,17 @@ export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpd
     if (turn.status === 'failed' || turn.status === 'interrupted') {
       return {delivery:'failed', turnId, error:'Codex 已停止处理，请在原会话查看详情。'}
     }
-    if (turn.status !== 'completed') continue
-    const last = await items(rpc, d.sessionId, turnId, 'desc')
-    const answer = last.find(item => item.type === 'agentMessage' && (!item.phase || item.phase === 'final_answer'))
-    if (answer?.text?.trim()) return {delivery:'answered', turnId, reply:answer.text}
-    return {delivery:'unknown', turnId, error:'原会话已结束，但未能确认最终回复。请在 Desktop 查看。'}
+    if (turn.status === 'completed') {
+      const last = await items(rpc, d.sessionId, turnId, 'desc')
+      const answer = last.find(item => item.type === 'agentMessage' && (!item.phase || item.phase === 'final_answer'))
+      if (answer?.text?.trim()) return {delivery:'answered', turnId, reply:answer.text}
+      // A completed turn may be visible just before its final item.
+      if (resident && !expired) return
+      return {delivery:'unknown', turnId, error:'原会话已结束，但未能确认最终回复。请在 Desktop 查看。'}
+    }
   }
-  if (Date.now() - d.createdAt > 120_000 && !d.turnId) {
+  if (expired && (!d.turnId || resident)) {
+    if (d.turnId) return {delivery:'unknown', error:'未找到已确认的 Codex 轮次，请在原会话核对结果。'}
     return {delivery:'unknown', error:'未能确认 Codex 是否已接收。请检查原会话，避免重复发送。'}
   }
 }

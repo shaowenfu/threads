@@ -43,7 +43,7 @@ const coordinatorScope = '同步绑定会话最近 10 轮的用户消息和最�
 const coordinatorWake = '请保持原会话打开。发送会使用该会话的模型和额度。如果消息一直在排队，请在 Desktop 中打开对应会话。'
 const coordinatorInstructions = coordinator => coordinator?.managed ? '发送消息时使用本机 Codex 的模型和额度。' : coordinatorWake
 const coordinatorName = coordinator => (coordinator.managed ? 'Codex Coordinator · ' : 'Codex Desktop · ') + coordinator.name
-const childProviders = {antigravity: 'Antigravity Desktop', claude: 'Claude Desktop'}
+const childProviders = {'codex-desktop':'Codex Desktop', antigravity: 'Antigravity Desktop', claude: 'Claude Desktop'}
 const cliProviders = {'claude-cli': 'Claude Code CLI', 'agy-cli': 'Antigravity CLI', 'codex-cli': 'Codex CLI'}
 const cliExecutionLabels = {workspace: '工作区交付', review: '只读评审'}
 const workspaceLabels = {passed: '检查通过', failed: '检查失败', unverified: '待核对', pending: '检查待完成'}
@@ -70,17 +70,17 @@ function childConnection(thread) {
     return {online:busy || state==='已回报', busy, label:cliProviders[thread.provider] + ' · ' + state}
   }
   const waiting = waitingThreads.has(thread.id)
-  if (thread.provider === 'antigravity') {
-    const online = Boolean(state.antigravityConnected)
-    return {online, waiting, label: antigravityStatus(online, waiting)}
+  const agy = thread.provider === 'antigravity'
+  if (agy && !state.antigravityConnected) {
+    return {online:false,waiting,label:antigravityStatus(false)+' · 可排队'}
   }
-  const online = thread.sessionStatus !== 'offline'
+  const online = thread.sessionStatus === 'idle' || thread.sessionStatus === 'active'
   const executing = runningChildren.has(thread.id)
   const busy = executing || thread.sessionStatus === 'active'
   const label = executing ? (online ? '执行中' : '执行中 · 发送通道暂不可用')
-    : !online ? '等待打开原会话 · 可排队' : waiting ? '等待回复'
-    : busy ? '处理中 · 可排队' : thread.sessionStatus === 'idle' ? '空闲' : '状态未知'
-  return {online, waiting, busy, label: 'Claude Desktop ' + label}
+    : thread.sessionStatus==='offline' ? '等待打开原会话 · 可排队' : waiting ? '等待回复'
+    : busy ? '处理中 · 可排队' : online ? (agy ? '已连接 · 空闲' : '空闲') : '状态待核对 · 可排队'
+  return {online, waiting, busy, label: childProviders[thread.provider] + ' ' + label}
 }
 const isConversationEntry = m => ['message','prompt','reply','report'].includes(m.kind)
 const dateTime = new Intl.DateTimeFormat('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})
@@ -297,7 +297,7 @@ function render() {
   for (const m of project.messages) {
     if (m.threadId && m.activity?.status === 'running') runningChildren.set(m.threadId,m.activity)
     if (m.threadId && m.kind === 'prompt' && m.source !== 'desktop' &&
-      ((m.provider === 'antigravity' && pendingDeliveries.has(m.delivery)) ||
+      (((m.provider === 'antigravity' || m.provider === 'codex-desktop') && pendingDeliveries.has(m.delivery)) ||
         (m.provider === 'claude' && claudePendingDeliveries.has(m.delivery)))) {
       waitingThreads.add(m.threadId)
     }
@@ -1281,8 +1281,8 @@ function renderWorkers(preserveScroll = false) {
     binding.dataset.connected = connection.online
     binding.dataset.waiting = Boolean(connection.online && (connection.waiting || connection.busy))
     const name = [active.sessionName,sessionId].filter(Boolean).join(' · ')
-    binding.title = !connection.online && active.provider === 'claude'
-      ? '未找到正在运行的原会话。请在 Claude Desktop 中打开它，空闲后将自动按顺序发送。\n' + name : name
+    binding.title = !connection.online && Object.hasOwn(childProviders,active.provider)
+      ? '请在 ' + childProviders[active.provider] + ' 中打开原会话，连接并空闲后将自动按顺序发送。\n' + name : name
     if (binding.textContent !== connection.label) binding.textContent = connection.label
   }
   const task = latestMemberTasks().get(active.id)
@@ -1631,7 +1631,7 @@ function mention() {
   const threads = project.threads.filter(t => t.status === 'open' && !isCli(t))
   dialog('指定子会话', `<p>${project.coordinator
     ? '选中后打开该子会话的本地草稿，Codex Desktop 草稿会保留。'
-    : '输入框里的内容将保存到选中的子会话。'} 要发送到 Antigravity Desktop 或 Claude Desktop，请使用右侧子会话的输入框。</p>
+    : '输入框里的内容将保存到选中的子会话。'} 要发送到桌面会话，请使用右侧子会话的输入框。</p>
     <div class="results">${threads.map(t => `<button data-action="target" data-id="${t.id}">${memberDot(memberState(t))}${text(t.title)}</button>`).join('')}
     </div>`)
 }
@@ -1731,7 +1731,9 @@ async function bindThread(options, threadId, provider, sessionId) {
       threadId,
       provider,
       sessionId: sessionId || null,
-    })
+      expectedSessionId: options.dataset.session || null,
+      expectedProvider: options.dataset.originalProvider || undefined,
+    }, options.dataset.project)
     if (options.isConnected && modal.open) {
       modal.close()
       $('#workers .child-write textarea')?.focus()
@@ -1768,6 +1770,9 @@ async function threadSessions(id) {
     </div>
     <p class="error" role="alert"></p>`)
   const options = modal.querySelector('.thread-session-options')
+  options.dataset.project = selectedProjectId
+  options.dataset.session = bound
+  options.dataset.originalProvider = externalProvider(thread)
   const manual = options.querySelector('.manual-thread-binding')
   manual.onsubmit = e => {
     e.preventDefault()
@@ -1778,7 +1783,7 @@ async function threadSessions(id) {
     const list = group.querySelector('.coordinator-sessions')
     try {
       const query = new URLSearchParams({projectId: selectedProjectId})
-      const response = await fetch(`/api/${provider}/sessions?${query}`, {cache:'no-store'})
+      const response = await fetch(`/api/${provider==='codex-desktop'?'coordinators':provider+'/sessions'}?${query}`, {cache:'no-store'})
       const result = await response.json()
       if (!response.ok) throw Error(result.error || '无法加载 ' + name + ' 会话')
       if (!options.isConnected || !modal.open) return
@@ -1797,7 +1802,7 @@ async function threadSessions(id) {
           ${selected ? '<small>已绑定</small>' : ''}</button>`
       }).join('') || (provider === 'antigravity'
         ? '<p>会话列表为空。可以输入会话 UUID 绑定。</p>'
-        : '<p>当前项目没有可选的 Claude Desktop 会话。</p>')
+        : `<p>当前项目没有可选的 ${name} 会话。</p>`)
     } catch (error) {
       if (!options.isConnected || !modal.open) return
       list.textContent = error.message
