@@ -165,9 +165,13 @@ try {
   await centerReport.getByRole('button',{name:'在子会话中定位'}).click()
   await row(child,'child-answer').filter({visible:true}).waitFor()
   await child.locator(':scope > [data-entry="child-answer"].highlight').waitFor()
-  assert.equal(await row(child,'child-answer').locator('.exchange-body').isVisible(),false)
-  const summary = row(child,'child-answer').locator('.exchange-toggle')
-  assert.equal(await summary.locator('.exchange-status').textContent(),'已回复')
+  // The worker's answer is public in its own conversation. Only the
+  // Coordinator assignment stays collapsed there.
+  assert.equal(await row(child,'child-answer').locator('.exchange-toggle').count(),0)
+  assert.equal(await row(child,'child-answer').getByText('已核对',{exact:true}).isVisible(),true)
+  const summary = row(child,'child-assignment').locator('.exchange-toggle')
+  assert.equal(await summary.getAttribute('aria-expanded'),'false')
+  assert.ok(await summary.locator('.exchange-status').textContent())
   assert.deepEqual(await summary.evaluate(toggle => {
     const direction = toggle.querySelector('.truncate')
     const status = toggle.querySelector('.exchange-status')

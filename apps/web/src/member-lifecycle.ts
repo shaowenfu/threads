@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite'
 import {WorkbenchError,coordinatorUnbindHint,readText} from './workbench-store.ts'
+import {memberQuestions} from './member-questions.ts'
 
 export type LifecycleState='idle'|'working'|'waiting_user'|'waiting_peer'|'blocked'|'archived'
 export type MemberLifecycle={lifecycle:LifecycleState;lifecycleReason?:string}
@@ -25,7 +26,7 @@ export function installLifecycle(db:DatabaseSync):void {
   ) STRICT`)
 }
 
-export function memberLifecycle(db:DatabaseSync) {
+export function memberLifecycle(db:DatabaseSync,questions=memberQuestions(db)) {
   const thread=db.prepare(`SELECT t.status,t.project_id AS projectId,m.coordinator_id AS owner,c.session_id AS coordinator,
       m.confirmed,b.session_id AS session,b.provider,NOT EXISTS(SELECT 1 FROM coordinators other
         WHERE other.session_id=c.session_id AND other.project_id<>t.project_id) AS uniqueOwner
@@ -103,6 +104,7 @@ export function memberLifecycle(db:DatabaseSync) {
       if (question) return {lifecycle:'waiting_peer',lifecycleReason:'有成员提问待答复。'}
       if (current?.delivery==='unknown') return {lifecycle:'blocked',lifecycleReason:'上次执行结果待核对。'}
       if (scheduled && row.confirmed) return {lifecycle:'working'}
+      if (questions.byThread(threadId)) return {lifecycle:'waiting_user',lifecycleReason:'成员正在等你回复。'}
       if (opinion) return {lifecycle:opinion.lifecycle,...(opinion.reason?{lifecycleReason:opinion.reason}:{})}
       if (current?.verification==='failed') return {lifecycle:'blocked',lifecycleReason:'工作副本未通过检查，请查看文件变更。'}
       if (current?.delivery==='failed') return {lifecycle:'blocked',lifecycleReason:'上次执行失败，请查看派发结果。'}
@@ -126,7 +128,7 @@ export function memberLifecycle(db:DatabaseSync) {
       if (row.status==='done') return
       const {current,question,opinion,working,scheduled}=observations(threadId,row)
       if (current?.delivery==='unknown') throw new WorkbenchError(409,'请先核对中断任务。')
-      if (working || scheduled || question || current?.delivery==='held' || opinion?.lifecycle==='waiting_user' || opinion?.lifecycle==='waiting_peer') {
+      if (working || scheduled || question || questions.byThread(threadId) || current?.delivery==='held' || opinion?.lifecycle==='waiting_user' || opinion?.lifecycle==='waiting_peer') {
         throw new WorkbenchError(409,'成员仍有执行中或等待处理的任务。')
       }
     }

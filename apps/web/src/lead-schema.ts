@@ -123,7 +123,7 @@ export function installLead(db:DatabaseSync) {
     -- cancellation report from the remote app. Preserve the CLI stop flow.
     DROP TRIGGER IF EXISTS lead_terminal;
     CREATE TRIGGER lead_terminal AFTER UPDATE OF delivery ON deliveries
-    WHEN OLD.delivery<>NEW.delivery AND NEW.delivery IN ('answered','failed','cancelled','unknown')
+    WHEN OLD.delivery<>NEW.delivery AND NEW.delivery IN ('answered','failed','cancelled','unknown','waiting_user')
       AND NOT (NEW.provider IN ('codex-desktop','antigravity') AND OLD.delivery='unknown' AND NEW.delivery='cancelled')
     BEGIN
       INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,order_id,created)

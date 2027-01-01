@@ -1,3 +1,4 @@
+import {memberEntries,loadMemberBody,memberTexts} from '/member-timeline.js'
 import {projectDialog,inviteDialog} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
 import {allowedPictures, clipboardImages, createPictureDrafts, encodePicture, pictureLimitMessage} from '/compose-images.js'
@@ -19,9 +20,9 @@ const verbs = {created: '创建了子会话', done: '标记为已完成', reopen
 const deliveryLabels = {
   received:'已收到', scheduled: '排队中', withdrawn: '已撤回', steering: '插话待确认', steered: '已插话', sending: '发送中', waiting: '等待 Codex 当前轮结束', queued: '已进 Codex 队列，等待原会话', running: 'Codex 处理中',
   held: '等待在 Claude Desktop 中批准', sent: '已发送，等待 Claude Desktop 接收',
-  answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
+  answered: '已回复', waiting_user:'等你回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
-const taskLabels = {running: '执行中', review: '待验收', stale: '已过期', blocked: '已阻塞', accepted: '已验收', returned: '已退回'}
+const taskLabels = {running: '执行中', waiting_user:'等你回复', review: '待验收', stale: '已过期', blocked: '已阻塞', accepted: '已验收', returned: '已退回'}
 // The brief groups retryable work under "blocked". Show the actual terminal
 // receipt next to the task without changing how the scheduler handles it.
 const stoppedTasks = {cancelled:'已取消',withdrawn:'已撤回',failed:'执行失败',unknown:'待核对'}
@@ -66,10 +67,10 @@ function childConnection(thread) {
   if (!isCli(thread) && !externalSession(thread)) return null
   if (isCli(thread)) {
     const busy = thread.lastDelivery === 'running'
-    const state = thread.status === 'done' ? '已归档' : busy ? '执行中'
+    const state = thread.status === 'done' ? '已归档' : busy ? '执行中' : thread.lifecycle==='waiting_user' ? '等你回复'
       : thread.lastDelivery === 'unknown' ? '中断 · 待核对' : thread.lastDelivery === 'failed' ? '执行失败'
       : thread.lastDelivery === 'cancelled' ? '已取消' : thread.lastDelivery==='answered' ? '已回报' : '等待确认'
-    return {online:busy || state==='已回报', busy, label:cliProviders[thread.provider] + ' · ' + state}
+    return {online:busy || state==='已回报' || state==='等你回复', busy, label:cliProviders[thread.provider] + ' · ' + state}
   }
   const waiting = waitingThreads.has(thread.id)
   const agy = thread.provider === 'antigravity'
@@ -744,7 +745,7 @@ function feedEntry(m, childId) {
       (m.reportStatus ? cliProviders['claude-cli'] : project.coordinator?.managed && !desktop ? 'Codex Coordinator' : 'Codex Desktop')
     const inbound = prompt && Object.hasOwn(childProviders, m.sender)
     const session = m.sessionName && m.sessionName!==provider ? provider + ' · ' + m.sessionName : provider
-    const author = m.source==='lead' ? (prompt?'我':'Coordinator') : m.reportStatus ? session +
+    const author = m.progress ? (m.legacy?'成员 · 旧进度摘要':'成员 · 进度') : m.source==='lead' ? (prompt?'我':'Coordinator') : m.reportStatus ? session +
       (m.reportStatus === 'answered' ? ' · 任务回报' : ' · 状态通知') : reply ? (providerId ? provider : 'Codex')
       : inbound ? [childProviders[m.sender] + ' 主动来信', m.senderTitle].filter(Boolean).join(' · ')
       : prompt && m.sender === 'coordinator' ? 'Coordinator'
@@ -764,6 +765,8 @@ function feedEntry(m, childId) {
       </div>
       ${reportTag ? `<span class="report-tag${m.stale ? ' stale' : ''}">${esc(reportTag)}</span>` : ''}
       <div class="bubble rich-message"></div>
+      ${childId && m.questionOpen ? `<button class="exchange-link" type="button" data-action="reply-member-question"
+        data-id="${esc(m.id)}">回复此问题</button>` : ''}
       ${sent ? `<div class="delivery" data-delivery="${delivery}">
         <span class="truncate" title="${esc(session)}">${esc(session)}</span>
         <span>${deliveryLabel}</span>
@@ -777,7 +780,13 @@ function feedEntry(m, childId) {
     else if (m.batchReply) renderBatchReply(bubble, m.batchReply)
     else if (m.batchReport) {
       bubble.innerHTML = `<button type="button" class="batch-report" data-action="brief-task" data-id="${esc(m.taskId)}">${icon('board')}查看交付与验收</button>`
-    } else bubble.append(renderMessage(m))
+    } else if(m.body) void loadMemberBody(bubble,m,projectId)
+    else {
+      if(isCli(m) && m.kind==='reply' && (/^【回复过长/u.test(m.text) || m.text.length===100000))
+        bubble.append(document.createTextNode('旧记录可能仅有节选，无法恢复缺失正文。'))
+      bubble.append(renderMessage(m))
+      memberTexts.set(bubble,m.text)
+    }
     if (collapsible) bubble.querySelector('.message-plain').toggleAttribute('data-collapsed', !expanded)
   } else {
     const t = project.threads.find(t => t.id === m.threadId)
@@ -867,7 +876,7 @@ function restoreTimelinePosition(el, view, position, preserveScroll = false) {
   view.jump.hidden = timelineAtEnd(el)
 }
 function needsUpdate(message, before) {
-  return JSON.stringify(message.detail)!==JSON.stringify(before.detail) || message.kind !== before.kind || message.reportStatus !== before.reportStatus || message.source !== before.source || message.sender !== before.sender ||
+  return message.body?.version!==before.body?.version || message.questionOpen!==before.questionOpen || JSON.stringify(message.detail)!==JSON.stringify(before.detail) || message.kind !== before.kind || message.reportStatus !== before.reportStatus || message.source !== before.source || message.sender !== before.sender ||
     message.senderTitle !== before.senderTitle || message.taskId !== before.taskId || message.taskVersion !== before.taskVersion || message.stale !== before.stale ||
     message.provider !== before.provider || message.createdAt !== before.createdAt ||
     message.cancelling !== before.cancelling || message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
@@ -989,6 +998,8 @@ function composer(el, id = '') {
     ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
     : '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
+    : managed && project.messages.some(m=>m.threadId===id && m.questionOpen)
+      ? '直接和成员交谈。要回答待回复的问题，请点击「回复此问题」。'
     : managed ? (thread.lastDelivery === 'running' ? '直接留言，当前轮结束后发送…' : thread.execution === 'workspace' ? '与成员对话，继续使用原工作副本…' : thread.execution === 'research' ? '继续调研原提交，只读，不运行测试…' : '直接发给这个成员，仅在此会话显示…')
     : sessionId ? `发给 ${providerName}，可粘贴图片…` : '写给这个子会话，可粘贴图片…'
   const form = area.form
@@ -1410,7 +1421,7 @@ function rows(threads, group, latestTasks, dispatches) {
     const progress = runningChildren.get(t.id)
     const candidate = batchReplies.get(latest?.id)
     const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
-      : latest?.exchange ? (latest.exchange.kind==='report'?'成员已回报，展开查看原文':'成员往来 · 展开查看')
+      : latest?.exchange ? (latest.exchange.kind==='report'?'成员已回报，进入查看原文':'成员往来 · 展开查看')
       : candidate ? batchResultLabel(candidate) : latest?.kind==='reply' ? replyPreview(latest) : latest && isConversationEntry(latest)
         ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : ''
     const summary = t.lifecycleReason || preview
@@ -1570,14 +1581,15 @@ function renderWorkers(preserveScroll = false) {
   reason.hidden = !reasonText
   if (reason.textContent !== reasonText) reason.textContent = reasonText
   const write = pane.querySelector('.child-write')
-  if (!done && !actingAsLead) composer(write, active.id)
+  const unavailable = managed && (!project.path || (!active.confirmed && active.lastDelivery!=='running'))
+  if (!done && !actingAsLead && !unavailable) composer(write, active.id)
   else {
     if (write.dataset.key) {
       write.replaceChildren()
       delete write.dataset.key
     }
     if (managed && !actingAsLead && !write.firstElementChild) write.innerHTML = '<p class="cli-note"></p>'
-    if (managed && !actingAsLead) briefText(write,'.cli-note','归档记录，由 Coordinator 恢复')
+    if (managed && !actingAsLead) briefText(write,'.cli-note',done?'归档记录，由 Coordinator 恢复':'原会话未确认或项目目录不可用，当前只读。')
   }
   const details = pane.querySelector('.managed-details')
   if (managed) renderManagedDetails(details, active)
@@ -1611,11 +1623,17 @@ function renderWorkers(preserveScroll = false) {
     briefText(taskPanel, '.truncate', task.title)
     briefText(taskPanel, '.brief-status', display.label || '状态未知')
     briefText(taskPanel, '.thread-task-result', batchTask(task) ? batchResultLabel(currentBatchReplies.get(task.id))
-      : task.status !== 'stale' && task.summary ? '展开往来查看原文' : '')
+      : task.status !== 'stale' && task.summary
+        ? project.messages.some(m=>m.threadId===active.id && m.kind==='reply' &&
+            (m.exchange?.runId===task.messageId || m.originRunId===task.messageId))
+          ? '交付正文见下方' : '仅有摘要或状态记录 · '+task.summary
+        : '')
   }
   const notes = project.messages.filter(m => (m.threadId === active.id && (isConversationEntry(m) || m.kind === 'activity')) ||
     (!m.threadId && m.exchange?.threadId===active.id && ['notice','response'].includes(m.exchange.kind) && m.kind!=='activity'))
     .map(m => batchReplies.has(m.id) ? {...m, batchReply:batchReplies.get(m.id)} : m)
+    .flatMap(m=>managed ? memberEntries(m) : [m])
+  if(managed) notes.sort((a,b)=>a.createdAt-b.createdAt)
   const log = pane.querySelector('.timeline')
   feed(log, notes, preserveScroll, active.id)
   log.classList.toggle('no-messages', !notes.length)
@@ -2411,9 +2429,24 @@ async function handle(action, el) {
       await change('setStatus', {threadId, status: active.status === 'open' ? 'done' : 'open'})
       break
     case 'copy':
-      await navigator.clipboard.writeText(project.messages.find(m => m.id === id).text)
+      {
+        const bubble=el.closest('[data-entry]')?.querySelector('.rich-message')
+        const message=project.messages.find(m=>m.id===id)
+        const original=memberTexts.get(bubble) ?? (!message?.body && message?.text)
+        if(typeof original!=='string') return notify('请等待正文加载完成')
+        await navigator.clipboard.writeText(original)
+      }
       notify('已复制')
       break
+    case 'reply-member-question': {
+      const question=project.messages.find(m=>m.id===id && m.questionOpen)
+      const thread=project.threads.find(t=>t.id===question?.threadId)
+      if(!thread?.sessionId) return notify('原问题已更新，请刷新后核对。')
+      const p=projectId
+      dialog('回复成员问题','<label>回复<textarea name="text" rows="5" maxlength="32000" required></textarea></label>',
+        '发送回复',({text})=>change('sendMemberChat',{threadId:thread.id,sessionId:thread.sessionId,questionId:id,text},p))
+      break
+    }
     case 'toggle-message': {
       const key = messageKey(id)
       const expanded = !expandedMessages.has(key)
@@ -2598,7 +2631,12 @@ function load() {
     setTimeout(load, 3000)
   })
 }
-events.onopen = () => { connection(true); load() }
+events.onopen = () => {
+  connection(true)
+  load()
+  // Resume interrupted reads only. Message submission has its own receipts.
+  for(const button of document.querySelectorAll('#workers button.member-body-load:enabled')) button.click()
+}
 events.onmessage = load
 events.onerror = () => connection(false)
 load()

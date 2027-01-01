@@ -13,6 +13,7 @@ import {autoText,type ProjectInfo} from './lead-background.ts'
 import type {projectGuides} from './lead-guides.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
 import {residentAlias,residentBinding} from './lead-residents.ts'
+import {hasMemberQuestion} from './member-questions.ts'
 
 type Order={
   id:string;key:string;turnId:string;conversation:string;projectId:string;owner:string;revision:number
@@ -108,7 +109,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       (SELECT d.delivery FROM deliveries d WHERE d.session_id=b.session_id AND d.delivery NOT IN ('scheduled','withdrawn')
          ORDER BY d.rowid DESC LIMIT 1) AS last,
       EXISTS(SELECT 1 FROM deliveries q WHERE q.session_id=b.session_id AND q.delivery IN ('running','scheduled')) AS busy,
-      coalesce(l.lifecycle,'idle') AS lifecycle
+      CASE WHEN ${hasMemberQuestion} THEN 'waiting_user' ELSE coalesce(l.lifecycle,'idle') END AS lifecycle
     FROM threads t JOIN child_bindings b ON b.thread_id=t.id JOIN cli_members x ON x.thread_id=t.id
     LEFT JOIN member_work w ON w.thread_id=t.id LEFT JOIN member_lifecycle l ON l.thread_id=t.id
     WHERE t.project_id=? AND x.coordinator_id=? AND (? OR EXISTS(
@@ -436,7 +437,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       return conflict('要求或派发已经更新，请先核对。')
     }
     const revised=row.stale && row.currentVersion!==row.version &&
-      ['answered','failed','cancelled','withdrawn'].includes(String(row.delivery))
+      ['answered','failed','cancelled','withdrawn','waiting_user'].includes(String(row.delivery))
     if(!revised && !['returned','failed','cancelled','withdrawn'].includes(status(row))) return conflict('需先退回或核对本次结果。')
     if(replace && (!row.threadId || row.confirmed || row.job.member || row.stale || !['failed','cancelled'].includes(status(row)))) {
       return conflict('只能为尚未确认身份且已结束的首次派发显式新建成员。')

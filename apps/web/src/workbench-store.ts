@@ -37,6 +37,9 @@ export type DeliveryUpdate = {
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number;
   provider?:ChildProvider|CliProvider; sessionId?:string; sessionName?:string; sessionStatus?:string}
 export type Message = {
+  body?:import('./member-output.ts').BodyRef
+  questionOpen?:boolean
+  originRunId?:string
   exchange?:Exchange; cancelling?:boolean; delivery?:string
   id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
   taskId?:string; taskVersion?:number; assignmentMessageId?:string|null; stale?:boolean
@@ -46,7 +49,7 @@ type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
 type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
-  | {type:'sendMemberChat';projectId:string;threadId:string;sessionId:string;text:string}
+  | {type:'sendMemberChat';projectId:string;threadId:string;sessionId:string;text:string;questionId?:string}
   | {type:'withdrawMemberChat';projectId:string;messageId:string}
   | {type:'resolveMemberChat';projectId:string;threadId:string;sessionId:string;messageId:string;confirmed:true}
   | {type:'cancelMember';projectId:string;messageId:string}
@@ -147,7 +150,8 @@ function readAction(input: Record<string, unknown>): Action {
   if (type==='sendMemberChat') {
     const threadId=readId(input.threadId,'子会话编号')
     const sessionId=input.sessionId==='pending:'+threadId ? String(input.sessionId) : readId(input.sessionId,'会话编号')
-    return {type,projectId:readId(input.projectId,'项目编号'),threadId,sessionId,text:readText(input.text,'消息',32_000)}
+    return {type,projectId:readId(input.projectId,'项目编号'),threadId,sessionId,text:readText(input.text,'消息',32_000),
+      ...(input.questionId===undefined?{}:{questionId:readId(input.questionId,'问题编号')})}
   }
   if (type==='withdrawMemberChat' || type==='cancelMember') return {type,projectId:readId(input.projectId,'项目编号'),
     messageId:readId(input.messageId,'消息编号')}
@@ -1243,7 +1247,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath) {
             SELECT 1 FROM child_bindings b WHERE b.thread_id=m.thread_id AND b.provider='claude'
               AND b.session_id=coalesce(d.session_id,r.session_id))
           ORDER BY m.rowid
-        `).all() as (Omit<Message,'images'|'activity'|'pictures'|'stale'|'exchange'|'cancelling'> & {projectId:string;stale:number|null})[]
+        `).all() as (Omit<Message,'body'|'images'|'activity'|'pictures'|'stale'|'exchange'|'cancelling'|'questionOpen'|'originRunId'> & {projectId:string;stale:number|null})[]
         for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
           byId.get(projectId)?.threads.push(sessionId ? {...thread,...cli.lifecycle.read(thread.id),provider,sessionId:(provider==='agy-cli'||provider==='codex-cli') && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery,...runs.summary(thread.id)}:{})} : thread)
         }
@@ -1258,7 +1262,9 @@ export function openWorkbench(home: string, initialProjectPath = repoPath) {
         }
         // Mirror one durable answer to the originating coordinator. This never
         // queues a model turn, and a different coordinator cannot inherit it.
-        for (const row of db.prepare(`SELECT m.id,m.project_id,coalesce(r.text,d.error) AS text,
+        for (const row of db.prepare(`SELECT m.id,m.project_id,CASE WHEN ltrim(r.text,char(9,10,13,32)) LIKE '【待回复】%' THEN '成员需要用户回复，请在子会话查看。'
+              WHEN length(r.text)>360 THEN substr(r.text,1,360)||'…（交付节选）'
+              ELSE coalesce(r.text,d.error) END AS text,
             coalesce(r.created_at,a.completed_at,m.created_at) AS created_at,t.title,d.delivery,d.provider,
             x.task_id,x.version,(x.version<>p.version OR x.attempt<>p.attempt OR ctx.version IS NOT ctx.latest) AS stale FROM coordinator_requests cr
             JOIN deliveries d ON d.message_id=cr.message_id JOIN messages m ON m.id=d.message_id
@@ -1288,12 +1294,36 @@ export function openWorkbench(home: string, initialProjectPath = repoPath) {
           activity.set(row.message_id as string,{status:row.status as Activity['status'],startedAt:row.started_at as number,
             completedAt:row.completed_at as number|null,steps:JSON.parse(row.steps as string)})
         }
+        const bodies=new Map(db.prepare(`SELECT first.message_id,first.version,substr(first.body,1,240) AS preview,
+          (SELECT count(*) FROM member_pages p WHERE p.message_id=first.message_id AND p.part=-1) AS pages
+          FROM member_pages first WHERE first.part=-1 AND first.page=0`).all().map(r=>[String(r.message_id),
+            {preview:String(r.preview),ref:{part:-1,version:String(r.version),pages:Number(r.pages)}}]))
         const internal=exchanges()
+        const questions=new Map(cli.questions.rows().map(q=>[q.id,q]))
+        const questionReports=new Map([...questions.values()].filter(q=>q.reportId).map(q=>[q.reportId,q.answerReplyId]))
+        const questionResults=new Map([...questions.values()].filter(q=>q.reportId && q.answerReplyId).map(q=>[q.answerReplyId,q.runId]))
         for (const project of projects) {
           project.messages.sort((a,b) => a.createdAt-b.createdAt)
           project.messages = project.messages.flatMap((m):Message[] => {
+            if(questionReports.has(m.id)) return []
+            const q=questions.get(m.id)
+            if(q) {
+              m.kind='reply'
+              m.provider=q.provider as CliProvider
+              m.questionOpen=!!q.active
+            }
+            const originRunId=questionResults.get(m.id)
+            if(originRunId) m.originRunId=originRunId
+            const body=bodies.get(m.id)
+            if(body && !m.assignmentMessageId && m.source!=='team-exchange') {
+              m.body=body.ref
+              m.text=body.preview
+            }
             const exchange=internal.get(m.id)
-            if (exchange) m.exchange=exchange
+            if (exchange && !q) {
+              const answerId=questionReports.get(exchange.messageId)
+              m.exchange=answerId?{...exchange,messageId:answerId}:exchange
+            }
             if (m.delivery==='running' && cli.isCancelling(m.id)) m.cancelling=true
             const detail = activity.get(m.id)
             return detail ? [m,{id:'activity-'+m.id,threadId:m.threadId,kind:'activity',text:'执行过程',

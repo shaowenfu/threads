@@ -45,6 +45,7 @@ const assets = new Map([
   ['/lead-setup.css', ['lead-setup.css','text/css; charset=utf-8']],
   ['/projects.js', ['projects.js', 'text/javascript; charset=utf-8']],
   ['/panes.js', ['panes.js', 'text/javascript; charset=utf-8']],
+  ['/member-timeline.js', ['member-timeline.js', 'text/javascript; charset=utf-8']],
   ['/rich.js', ['rich.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']],
@@ -699,6 +700,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       }
       if(request.method==='GET' && path==='/api/desktop') {
         return sendJson(response,200,{app:'threads',protocol:1})
+      }
+      if(request.method==='GET' && path==='/api/member-output') {
+        return sendJson(response,200,store.cli.output.read(new URL(request.url!,origin).searchParams))
       }
       if(path==='/api/lead/accounts') {
         if(request.method==='GET') return sendJson(response,200,modelAccounts().state())

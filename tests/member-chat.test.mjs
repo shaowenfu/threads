@@ -1,3 +1,4 @@
+import {tmpdir} from 'node:os'
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
@@ -23,7 +24,7 @@ async function until(read,done) {
 }
 
 function fixture(t) {
-  const dir=mkdtempSync('/tmp/threads-member-chat-')
+  const dir=mkdtempSync(join(tmpdir(),'threads-member-chat-'))
   const home=join(dir,'home'), project=join(dir,'project')
   mkdirSync(project)
   let store, runner
@@ -288,4 +289,217 @@ test('Codex interrupt acknowledgment waits for the matching turn to report that 
   stoppedTurn(turnId)
   await failed
   assert.equal(stopped,1)
+})
+
+test('public member pages survive restart, isolate concurrent threads and keep questions local',async t=>{
+  const f=fixture(t)
+  const a=f.start(), b=f.start()
+  const full='段落一\n\n'+ 'x'.repeat(16378)+'📚\n\n```js\n'+
+    'console.log("<img src=x onerror=alert(1)>")\n'.repeat(3000)+'```\n\n结尾'
+  const progress='已核实\n\n'+ '📚'.repeat(20000)
+  const read=(message,body,thread=a.threadId,version=body.version)=>{
+    const pages=[]
+    for(let page=0;page<body.pages;page++) {
+      const query=new URLSearchParams({project:f.projectId,thread,message,part:body.part,version,page})
+      const {text}=f.store.cli.output.read(query)
+      assert.equal(text.isWellFormed(),true)
+      assert.ok(text.length<=16384)
+      pages.push(text)
+    }
+    return pages.join('')
+  }
+  const first=f.calls[0]
+  for(const call of f.calls) call.progress('agent','ready')
+  first.progress('commentary',progress)
+  first.progress('agent','checkpoint')
+  const steps=()=>f.message('activity-'+a.messageId).activity.steps
+  const ref=steps().find(s=>s.kind==='commentary').body
+  assert.equal(read(a.messageId,ref),progress)
+  assert.throws(()=>read(a.messageId,ref,b.threadId),{status:404})
+  assert.throws(()=>read(a.messageId,ref,a.threadId,'stale'),{status:404})
+  first.progress('commentary',full)
+  first.resolve(full)
+  f.calls[1].resolve('【待回复】请选择输出格式')
+  await f.delivery(a.messageId,'answered')
+  await f.delivery(b.messageId,'waiting_user')
+  const reply=f.state().messages.find(m=>m.threadId===a.threadId && m.kind==='reply')
+  assert.equal(steps().filter(s=>s.kind==='commentary').length,1)
+  assert.equal(read(reply.id,reply.body),full)
+  f.restart()
+  assert.equal(read(reply.id,f.message(reply.id).body),full)
+  assert.equal(read(a.messageId,ref),progress)
+  assert.equal(f.member(b.threadId).lifecycle,'waiting_user')
+  assert.equal(f.member(a.threadId).lifecycle,'idle')
+  const question=f.state().messages.find(m=>m.threadId===b.threadId && m.kind==='reply')
+  assert.equal(question.questionOpen,true)
+  assert.equal(read(question.id,question.body,b.threadId),'【待回复】请选择输出格式')
+  assert.doesNotMatch(f.store.result(f.coordinatorId,b.messageId).reply,/请选择输出格式/u)
+  assert.doesNotMatch(JSON.stringify(f.state().brief),/请选择输出格式/u)
+  assert.ok(!f.state().messages.some(m=>!m.threadId && m.text.includes('请选择输出格式')))
+  assert.throws(()=>f.send(a.threadId,'wrong thread',{questionId:question.id}),{status:409})
+  const answer=f.send(b.threadId,'JSON',{questionId:question.id})
+  assert.throws(()=>f.send(b.threadId,'duplicate',{questionId:question.id}),{status:409})
+  const more=f.send(b.threadId,'附上说明')
+  assert.equal(f.calls.length,3)
+  for(const [i,id] of [answer,more].entries()) {
+    const call=f.calls[2+i]
+    assert.equal(call.job.sessionId,f.member(b.threadId).sessionId)
+    assert.equal(call.job.resume,true)
+    assert.match(call.job.memberInstructions,/待回复/u)
+    call.progress('agent','ready')
+    call.resolve('private reply '+i)
+    await f.delivery(id,'answered')
+    assert.equal(f.store.result(f.coordinatorId,id),undefined)
+  }
+  assert.equal(f.member(b.threadId).lifecycle,'idle')
+  assert.equal(f.state().brief.tasks.length,2)
+  assert.equal(f.state().messages.filter(m=>m.kind==='report').length,2)
+  assert.equal(f.message(b.messageId).delivery,'answered')
+  assert.equal(f.message(question.id).questionOpen,false)
+  assert.doesNotMatch(f.store.result(f.coordinatorId,b.messageId).reply,/private reply/u)
+  assert.equal(f.calls.length,4)
+})
+
+test('offline public CLI events keep long finals and exclude tools, thinking and nested messages',async t=>{
+  const {default:child}=await import('node:child_process')
+  const {syncBuiltinESMExports}=await import('node:module')
+  const {EventEmitter}=await import('node:events')
+  const {PassThrough}=await import('node:stream')
+  const sessionId=randomUUID(),signal=new AbortController().signal
+  const job={sessionId,path:process.cwd(),resume:false,model:'default',effort:'default',
+    text:'fixture',memberInstructions:'direct'}
+  const answer='first\n\n```js\n'+'📚'.repeat(55000)+'\n```\nlast'
+  const progress='public '.repeat(6000)
+  const calls=[]
+  const receive=(kind,text,_block,_replace,complete)=>calls.push([kind,text,complete])
+  const mock=t.mock.method(child,'spawn',name=>{
+    const proc=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()})
+    const emit=row=>proc.stdout.write(JSON.stringify(row)+'\n')
+    queueMicrotask(()=>{
+      if(name==='claude-fixture') {
+        const send=data=>emit({session_id:sessionId,...data})
+        send({type:'system',subtype:'init'})
+        send({type:'assistant',message:{content:[{type:'thinking',thinking:'SECRET'},{type:'text',text:progress}]}})
+        for(const parent of ['nested',null]) send({type:'stream_event',parent_tool_use_id:parent,event:{
+          type:'content_block_delta',delta:{type:'text_delta',text:parent?'SECRET':'delta'}}})
+        send({type:'assistant',message:{content:[{type:'text',text:'delta'}]}})
+        send({type:'result',subtype:'success',result:answer})
+      } else {
+        emit({event:'init',conversation_id:sessionId,init:{permission_mode:'strict'}})
+        const step=(step_type,text)=>emit({event:'step_update',step_update:{
+          conversation_id:sessionId,step_index:1,state:'DONE',step_type,text}})
+        step('thinking','SECRET')
+        step('agent_response',progress)
+        emit({event:'result',result:{conversation_id:sessionId,status:'SUCCESS',response:answer}})
+      }
+      proc.stdout.end()
+      proc.emit('close',0)
+    })
+    return proc
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.equal(await executeClaude('claude-fixture',{...job,model:'sonnet',effort:'medium'},receive,signal),answer)
+    assert.equal(await executeAgy('agy-fixture',job,receive,signal,()=>{}),answer)
+  } finally {
+    mock.mock.restore()
+    syncBuiltinESMExports()
+  }
+  const codex=codexRunner(undefined,(_,work,observer)=>work(async method=>{
+    if(method==='model/list') return {data:[]}
+    if(method==='account/rateLimits/read') return {}
+    if(method==='thread/start') return {thread:{id:sessionId,cwd:job.path},sandbox:{type:'readOnly'}}
+    assert.equal(method,'turn/start')
+    const turnId=randomUUID()
+    const frame=(method,params)=>observer.frame({method,params:{threadId:sessionId,turnId,...params}},()=>{})
+    frame('item/completed',{item:{type:'reasoning',text:'SECRET'}})
+    frame('item/completed',{threadId:randomUUID(),item:{type:'agentMessage',text:'SECRET'}})
+    for(let i=0;i<2;i++) frame('item/completed',{item:{id:'p',type:'agentMessage',phase:'commentary',text:progress}})
+    frame('item/completed',{item:{type:'agentMessage',phase:'final_answer',text:answer}})
+    frame('turn/completed',{turn:{id:turnId,status:'completed'}})
+    return {turn:{id:turnId}}
+  }))
+  assert.equal(await codex(job,receive,signal,()=>{}),answer)
+  assert.equal(calls.filter(([,text])=>text===progress).length,3)
+  assert.equal(calls.filter(([,text,complete])=>text==='delta' && complete===true).length,1)
+  assert.doesNotMatch(JSON.stringify(calls),/SECRET/u)
+})
+
+test('member timeline resumes a failed page before rendering, labels legacy progress and keeps untrusted HTML inert',async t=>{
+  const {memberEntries,loadMemberBody,memberTexts}=await import('../apps/web/src/member-timeline.js')
+  const [activity,note]=memberEntries({id:'activity-original',activity:{
+    steps:[{kind:'commentary',text:'legacy'},{kind:'tool',text:'读取文件'}]}})
+  assert.equal(note.legacy,true)
+  assert.deepEqual(activity.activity.steps.map(s=>s.kind),['tool'])
+  const [reply]=memberEntries({id:'result',threadId:'one',kind:'reply',exchange:{kind:'report'},
+    body:{part:-1,version:'v1',pages:2}})
+  assert.equal(reply.exchange,undefined)
+  const pages=['one\n\n```html\n<img src=x ','onerror=alert(1)>\n```\nlast']
+  const requests=[]
+  t.mock.method(globalThis,'fetch',async path=>{
+    const q=new URL(path,'http://localhost').searchParams
+    requests.push(q.get('page'))
+    if(requests.length===2) throw Error('disconnected')
+    return {ok:true,json:async()=>({text:pages[q.get('page')]})}
+  })
+  const previous=globalThis.document
+  t.after(()=>{if(previous) globalThis.document=previous;else delete globalThis.document})
+  globalThis.document={createElement:()=>({}),createDocumentFragment:()=>({
+    append(node){this.node=node},querySelectorAll(){return []}
+  })}
+  const bubble={isConnected:true,replaceChildren(node){this.child=node}}
+  await loadMemberBody(bubble,reply,'project')
+  assert.match(bubble.child.textContent,/继续/u)
+  await bubble.child.onclick()
+  assert.deepEqual(requests,['0','1','1'])
+  assert.equal(memberTexts.get(bubble),pages.join(''))
+  assert.equal(bubble.child.node.textContent,pages.join(''))
+  assert.equal(bubble.child.node.innerHTML,undefined)
+})
+
+test('interrupted and archived members never start new sessions for private messages',async t=>{
+  const f=fixture(t)
+  const a=f.start()
+  f.calls[0].reject(Error('SECRET'))
+  await f.delivery(a.messageId,'failed')
+  assert.throws(()=>f.send(a.threadId,'no session'),{status:409})
+  assert.doesNotMatch(JSON.stringify(f.state()),/SECRET/u)
+  const b=f.start()
+  f.calls[1].progress('agent','ready')
+  f.calls[1].resolve('complete')
+  await f.delivery(b.messageId,'answered')
+  f.request('archive',{threadId:b.threadId})
+  assert.throws(()=>f.send(b.threadId,'archived'),{status:409})
+  assert.equal(f.calls.length,2)
+})
+
+test('public snapshots replace earlier partials and filter split sensitive text before persistence',async t=>{
+  const f=fixture(t)
+  const turn=f.start()
+  const call=f.calls[0]
+  call.progress('agent','ready')
+  call.progress('commentary','Authorization: Bearer SECRET','first',false,false)
+  call.progress('agent','checkpoint')
+  assert.doesNotMatch(JSON.stringify(f.state()),/SECRET/u)
+  const token='sk-ant-'+ 'a'.repeat(42)
+  call.progress('commentary','visible '+'x'.repeat(16372)+token.slice(0,18),'first',true,false)
+  call.progress('agent','second checkpoint')
+  assert.doesNotMatch(JSON.stringify(f.state()),/sk-ant/u)
+  call.progress('commentary','visible '+'x'.repeat(16372)+token+'尾部','first',true,true)
+  for(let i=0;i<110;i++) call.progress('tool','操作')
+  call.progress('commentary','last progress','last')
+  call.resolve('done <thinking>SECRET</thinking>\n\nlast')
+  await f.delivery(turn.messageId,'answered')
+  f.restart()
+  const state=JSON.stringify(f.state())
+  assert.doesNotMatch(state,/SECRET|sk-ant/u)
+  assert.match(state,/visible/u)
+  assert.match(state,/last progress/u)
+  const step=f.message('activity-'+turn.messageId).activity.steps.find(s=>s.body)
+  const {part,version,pages}=step.body
+  const text=Array.from({length:pages},(_,page)=>f.store.cli.output.read(new URLSearchParams({
+    project:f.projectId,thread:turn.threadId,message:turn.messageId,part,version,page
+  })).text).join('')
+  assert.match(text,/\[密钥已隐藏\]尾部/u)
+  assert.ok(!text.includes(token))
 })

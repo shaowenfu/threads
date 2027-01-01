@@ -109,6 +109,7 @@ const status = `CASE
   WHEN t.version<>a.version OR ctx.version IS NOT ctx.latest OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider THEN 'stale'
   WHEN a.verdict IS NOT NULL THEN a.verdict
   WHEN EXISTS(SELECT 1 FROM delivery_grants g JOIN invalid_batches i ON i.batch_id=g.batch_id WHERE g.message_id=d.message_id) THEN 'stale'
+  WHEN d.delivery='waiting_user' THEN 'waiting_user'
   WHEN d.delivery='answered' AND r.id IS NOT NULL THEN 'review'
   WHEN d.delivery IN ('sending','sent','running','queued','scheduled') THEN 'running'
   ELSE 'blocked' END`
@@ -218,7 +219,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
           throw new WorkbenchError(409,'代码任务只能通过新的交付批次返工。')
         }
         if (row.contextName && row.contextName!==ref?.name) throw new WorkbenchError(409,'请沿用原共享资料并指定最新版本。')
-        if (!['answered','failed','cancelled','withdrawn'].includes(String(row.delivery)) ||
+        if (!['answered','failed','cancelled','withdrawn','waiting_user'].includes(String(row.delivery)) ||
             !['stale','returned','blocked'].includes(String(row.status))) {
           throw new WorkbenchError(409,'请先核对上次执行结果，退回或修订后再派。')
         }

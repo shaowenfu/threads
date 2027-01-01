@@ -151,7 +151,7 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
   })
   proc.stdin.once('error', () => { inputError = true })
 
-  const parser = createAgyStreamParser(job.resume ? job.sessionId : undefined, true, launch?.cwd)
+  const parser = createAgyStreamParser(job.resume ? job.sessionId : undefined, true, launch?.cwd, !!job.memberInstructions)
   const shownTools = new Set<number>()
   let confirmed = false, total = 0, model: string | undefined
   let result: Extract<AgyParsedEvent, {type: 'result'}> | undefined
@@ -174,8 +174,9 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
       throw new WorkspaceIsolationFailure('Antigravity CLI 回报了研究未授权的操作。')
     } else if (event.type === 'result') {
       result = event
-    } else if (event.type === 'text_delta' && event.delta) {
-      progress('commentary', event.delta)
+    } else if (event.type === 'text_delta') {
+      if(job.memberInstructions) progress('commentary',event.fullText,'agy-'+event.stepIndex,true,event.state==='done')
+      else if(event.delta) progress('commentary', event.delta)
     } else if ((event.type === 'tool' || event.type === 'approval') && !shownTools.has(event.stepIndex)) {
       shownTools.add(event.stepIndex)
       progress('tool', event.type === 'tool' ? event.summary : event.message)
@@ -184,7 +185,7 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
 
   try {
     if (signal.aborted) throw unconfirmed()
-    proc.stdin.end(JSON.stringify({event: 'user', message: {content: job.text}}) + '\n')
+    proc.stdin.end(JSON.stringify({event: 'user', message: {content: job.memberInstructions ? job.memberInstructions+"\n\n"+job.text : job.text}}) + '\n')
     for await (const chunk of proc.stdout.setEncoding('utf8')) {
       total += chunk.length
       if (total > outputLimit) throw unconfirmed()
@@ -219,7 +220,7 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
       cached: counters?.cacheReadTokens, reasoning: counters?.thinkingTokens}
     const usage: NativeUsage = Object.fromEntries(Object.entries(values).filter(([,value])=>value!==undefined))
     if (Object.keys(usage).length) job.onUsage?.(usage)
-    if (result.reply.length <= replyLimit) return result.reply
+    if (job.memberInstructions || result.reply.length <= replyLimit) return result.reply
     const notice = '【回复过长，以下仅为节选。完整内容请查看 Antigravity CLI 原会话。】\n\n'
     return notice + result.reply.slice(0, replyLimit - notice.length).replace(/[\uD800-\uDBFF]$/u, '')
   } catch (error) {

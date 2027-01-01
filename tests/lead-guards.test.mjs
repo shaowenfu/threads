@@ -45,7 +45,7 @@ function fixture(t,options={}) {
     progress('agent','Synthetic test session')
     const gate=Promise.withResolvers()
     const finish=()=>gate.resolve('Checked '+task.messageId)
-    workers.push({task,finish})
+    workers.push({task,finish,reply:gate.resolve})
     signal.addEventListener('abort',finish,{once:true})
     return gate.promise
   }
@@ -125,7 +125,7 @@ function fixture(t,options={}) {
   const accept=row=>action('review',{...ids(row),verdict:'accept',text:'Finding verified.'})
   configure()
   return {action,configure,direct,send,settle,delivered,accept,workers,calls,profileId,other,view,home,
-    get store(){return store},get projectId(){return projectId},
+    get cli(){return cli},get store(){return store},get projectId(){return projectId},
     claim(d){return store.claim(d,runtime.readyToDispatch)},
     lead:()=>runtime.view(projectId).lead,
     restart(){close();open()},
@@ -1155,4 +1155,55 @@ test('a changed upstream run invalidates descendants until each one is checked a
   assert.equal((await f.settle()).work.accepted,3)
   assert.equal(f.workers.length,5)
   assert.match(f.workers[4].task.text,/Review audit/u)
+})
+
+test('a member question reports the blocker once and private replies never wake the lead',async t=>{
+  const f=fixture(t)
+  f.send('start',[job('first')])
+  await f.settle()
+  const worker=f.workers[0]
+  const question='【待回复】这个问题只给用户'+'📚'.repeat(51000)
+  worker.reply(question)
+  const state=await f.settle()
+  assert.deepEqual(state.turns.flatMap(row=>row.events.map(event=>event.kind)),['waiting_user'])
+  const waiting=state.orders[0]
+  assert.equal(waiting.status,'waiting_user')
+  conflict(()=>f.accept(waiting))
+  assert.doesNotMatch(JSON.stringify(f.store.state().projects[0].brief),/这个问题只给用户/u)
+  assert.doesNotMatch(JSON.stringify(f.calls),/这个问题只给用户/u)
+  const before=f.calls.length
+  const project=f.store.state().projects[0]
+  const {id:threadId,sessionId}=project.threads[0]
+  const reply=project.messages.find(m=>m.threadId===threadId && m.kind==='reply')
+  const {part,version,pages}=reply.body
+  assert.ok(pages>1)
+  const chunks=Array.from({length:pages},(_,page)=>f.store.cli.output.read(new URLSearchParams({
+    project:f.projectId,thread:threadId,message:reply.id,part,version,page
+  })).text)
+  assert.equal(chunks.join(''),question)
+  for(const text of ['用户私聊一','用户私聊二']) {
+    f.direct('sendMemberChat',{threadId,sessionId,text})
+    f.cli.drain()
+    assert.equal(f.workers.at(-1).task.sessionId,sessionId)
+    f.workers.at(-1).reply('私聊内容'+text)
+    await f.settle()
+  }
+  assert.equal(f.calls.length,before)
+  assert.equal(f.workers.length,3)
+  assert.equal(f.view().orders.length,1)
+  assert.equal(f.view().orders[0].status,'waiting_user')
+  const answer='这条内容只给成员'
+  f.direct('sendMemberChat',{threadId,sessionId,questionId:reply.id,text:answer})
+  f.cli.drain()
+  assert.equal(f.workers.at(-1).task.sessionId,sessionId)
+  assert.equal(f.workers.at(-1).task.text,answer)
+  f.workers.at(-1).reply('根据用户的私下回复完成任务。')
+  const complete=await f.settle()
+  assert.equal(complete.orders[0].messageId,waiting.messageId)
+  assert.equal(complete.orders[0].version,waiting.version)
+  assert.equal(complete.orders[0].status,'review')
+  assert.deepEqual(complete.turns.flatMap(row=>row.events.map(event=>event.kind)),['waiting_user','answered'])
+  assert.doesNotMatch(JSON.stringify(f.calls),/这条内容只给成员|用户的私下回复/u)
+  f.accept(complete.orders[0])
+  assert.equal(f.view().orders[0].status,'accepted')
 })

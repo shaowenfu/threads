@@ -141,7 +141,7 @@ export async function codexCapabilities(rpc:Call) {
 }
 
 type TurnHooks = {lookup?:(args:unknown)=>object;delegate?:Delegate;manage?:(action:string,threadId:string,requestId:string,state?:string,reason?:string)=>unknown;started?:(turnId:string,rpc:Call)=>void}
-export function codexRunner(socket:string|undefined) {
+export function codexRunner(socket:string|undefined,connect=connectDesktop) {
   // Cache per workbench, never across servers. The explicit capabilities
   // endpoint still reads fresh data. Do not cache a denial or unknown result.
   let recent:Awaited<ReturnType<typeof codexCapabilities>>|undefined
@@ -153,6 +153,7 @@ export function codexRunner(socket:string|undefined) {
     void done.promise.catch(()=>{})
     let threadId='',turnId='',answer='',model='',complete=false
     const calls=new Map<string,object>()
+    const publicItems=new Set<string>()
     let capabilities:Awaited<ReturnType<typeof codexCapabilities>>|undefined
     let usageId:string|undefined
     let awaitingResearchTurn=false, earlyOverflow=false
@@ -163,7 +164,7 @@ export function codexRunner(socket:string|undefined) {
       if (complete) return
       complete=true
       if (researchError) done.reject(researchError)
-      else if (message) done.resolve(message.slice(0,100000))
+      else if (message) done.resolve(job.memberInstructions ? message : message.slice(0,100000))
       else done.reject(new Error('Unconfirmed Codex result'))
     }
     function stopResearch() {
@@ -242,10 +243,15 @@ export function codexRunner(socket:string|undefined) {
         }
         reply(result)
       } else if (method==='item/completed') {
-        const item=p.item as {type:string;text?:string;phase?:string}
-        if (item?.type==='agentMessage' && item.text) {
-          if (item.phase==='commentary') progress('commentary',item.text.slice(0,1500))
-          else if (!item.phase||item.phase==='final_answer') answer=item.text
+        const item=p.item as {id?:string;type:string;text?:string;phase?:string}
+        if (item?.type==='agentMessage' && typeof item.text==='string' && item.text) {
+          if(item.id && publicItems.has(item.id)) return
+          if(item.id) publicItems.add(item.id)
+          if (item.phase==='commentary') progress('commentary',job.memberInstructions?item.text:item.text.slice(0,1500))
+          else if (!item.phase||item.phase==='final_answer') {
+            if (answer && job.memberInstructions) progress('commentary',answer)
+            answer=item.text
+          }
         } else if (item?.type==='commandExecution') progress('tool','运行命令')
         else if (item?.type==='fileChange') progress('tool','编辑文件')
       } else if (method==='thread/tokenUsage/updated') {
@@ -264,7 +270,7 @@ export function codexRunner(socket:string|undefined) {
         finish(turn?.status==='completed'?answer:undefined)
       }
     }
-    return connectDesktop(socket,async rpc=>{
+    return connect(socket,async rpc=>{
       function beforeTurn() {
         if (signal.aborted) {
           job.onStopped?.()
@@ -280,6 +286,7 @@ export function codexRunner(socket:string|undefined) {
       if (kind==='research' && (!lstatSync(path).isDirectory() ||
           ['.git','node_modules'].some(name=>lstatSync(join(path,name),{throwIfNoEntry:false})))) throw researchPermission()
       const args={...startOptions(path,kind),...(job.model==='default'?{}:{model:job.model})}
+      if(job.memberInstructions && !hooks.delegate) args.developerInstructions+="\n"+job.memberInstructions
       const dynamicTools=hooks.delegate?[delegateTool,memberTool]:kind==='research' && hooks.lookup?[lookupTool]:undefined
       const native=await (job.resume?rpc<Native>('thread/resume',{...args,threadId:job.sessionId}):
         rpc<Native>('thread/start',{...args,...(dynamicTools?{dynamicTools}:{})}))

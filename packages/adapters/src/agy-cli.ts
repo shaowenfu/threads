@@ -299,7 +299,7 @@ function readToolName(payload: Record<string, unknown>): unknown {
   return toolInfo?.name ?? toolInfo?.tool_name ?? payload.tool_name ?? toolObj?.name
 }
 
-export function createAgyStreamParser(expectedConversationId?: string, strictIdentity = false, expectedWorkspace?: string) {
+export function createAgyStreamParser(expectedConversationId?: string, strictIdentity = false, expectedWorkspace?: string, preserveWhitespace = false) {
   let pinnedId: string | null = expectedConversationId && isValidAgyConversationId(expectedConversationId)
     ? expectedConversationId.toLowerCase()
     : null
@@ -471,11 +471,11 @@ export function createAgyStreamParser(expectedConversationId?: string, strictIde
     pendingApproval = false
 
     const responseText = normalizedStatus === 'completed'
-      ? normalizeText(payload.response).trim()
+      ? normalizeText(payload.response)
       : ''
 
     // 状态虽为 SUCCESS 但缺少非空 response 时，不把半截输出或空结果当作正常完成。
-    if (normalizedStatus === 'completed' && !responseText) {
+    if (normalizedStatus === 'completed' && !responseText.trim()) {
       status = 'failed'
       confirmedReply = ''
       return [{
@@ -491,8 +491,8 @@ export function createAgyStreamParser(expectedConversationId?: string, strictIde
     }
 
     status = normalizedStatus
-    const deduplicated = Boolean(responseText && streamedText && responseText === streamedText)
-    confirmedReply = normalizedStatus === 'completed' ? responseText : ''
+    const deduplicated = Boolean(responseText && streamedText && responseText.trim() === streamedText)
+    confirmedReply = normalizedStatus === 'completed' ? (preserveWhitespace ? responseText : responseText.trim()) : ''
     const error = normalizedStatus === 'failed'
       ? 'Antigravity CLI 执行失败，请检查原会话详情。'
       : normalizedStatus === 'cancelled'

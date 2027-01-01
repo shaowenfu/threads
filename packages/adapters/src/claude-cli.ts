@@ -41,9 +41,10 @@ export type NativeUsage = {model?:string;input?:number;output?:number;cached?:nu
 export type ClaudeRun = {
   sessionId:string; resume:boolean; model:string; effort:string; path:string; text:string
   execution?:'workspace'|'review'|'research'; onUsage?:(usage:NativeUsage)=>void
+  memberInstructions?:string
   onStopped?:()=>void
 }
-export type Progress = (kind:'agent'|'commentary'|'tool', text:string)=>void
+export type Progress = (kind:'agent'|'commentary'|'tool', text:string,block?:string,replace?:boolean,complete?:boolean)=>void
 export type RunClaude = (job:ClaudeRun, progress:Progress, signal:AbortSignal)=>Promise<string>
 
 const researchTools = ['Read','Grep','Glob']
@@ -94,6 +95,7 @@ export function claudeArgs(job:ClaudeRun, settingsFile?:string) {
     '--permission-mode',workspace||research?'default':'dontAsk',
     ...(job.model==='default'?[]:['--model',job.model]),
     ...(job.effort==='default'?[]:['--effort',job.effort]),
+    ...(job.memberInstructions?['--append-system-prompt',job.memberInstructions]:[]),
     job.resume ? '--resume' : '--session-id', job.sessionId]
 }
 
@@ -151,7 +153,8 @@ export function parseClaudeEvent(input:unknown, expectedWorkspace?:string, resum
   if (row.type === 'stream_event') {
     const event = object(row.event)
     const delta = object(event.delta)
-    if (event.type === 'content_block_delta' && delta.type === 'text_delta' && typeof delta.text === 'string') {
+    if (row.parent_tool_use_id && !research) return
+    if (!row.parent_tool_use_id && event.type === 'content_block_delta' && delta.type === 'text_delta' && typeof delta.text === 'string') {
       return {kind:'delta',sessionId,text:delta.text} as const
     }
     if (event.type === 'content_block_start') {
@@ -166,10 +169,16 @@ export function parseClaudeEvent(input:unknown, expectedWorkspace?:string, resum
     }
   }
   if (row.type === 'assistant' && !row.parent_tool_use_id) {
+    const {content}=object(row.message)
     const model = reportedModel(object(row.message).model)
+    const blocks=Array.isArray(content) ? content.flatMap(value=>{
+      const block=object(value)
+      return block.type==='text' && typeof block.text==='string' ? [block.text] : []
+    }) : []
+    if(blocks.length) return {kind:'snapshot',sessionId,model,text:blocks.join('\n\n')} as const
     if (model) return {kind:'model',sessionId,model} as const
   }
-  if (row.type === 'result') {
+  if (row.type === 'result' && !row.parent_tool_use_id) {
     if (row.subtype !== 'success' || row.is_error || typeof row.result !== 'string' || !row.result.trim()) {
       // Classify errors without copying server text or request details into state.
       const detail=[row.result,...(Array.isArray(row.errors)?row.errors.slice(0,4):[])]
@@ -179,7 +188,7 @@ export function parseClaudeEvent(input:unknown, expectedWorkspace?:string, resum
         /(?:invalid|unknown|unsupported|selected) model|model(?:[_ -].{0,80})?(?:not[_ ]found|not supported|not available|does not exist)|模型不可用/iu.test(detail)?'model':'rejected'} as const
     }
     const usage = readUsage(row,resumed)
-    return {kind:'result',sessionId,text:row.result.trim(),...(usage?{usage}:{})} as const
+    return {kind:'result',sessionId,text:row.result,...(usage?{usage}:{})} as const
   }
 }
 
@@ -265,6 +274,7 @@ export async function executeClaude(binary:string,job:ClaudeRun,progress:Progres
   proc.stdin.on('error',()=>{ inputError = true })
   let ready = false, reply = '', usage:NativeUsage|undefined
   const models = new Set<string>()
+  let block=0
   try {
     if (signal.aborted) throw Error('执行已取消。')
     proc.stdin.end(job.text)
@@ -291,6 +301,14 @@ export async function executeClaude(binary:string,job:ClaudeRun,progress:Progres
         usage = event.usage
       }
       else if (event.kind==='model') models.add(event.model)
+      else if (event.kind==='snapshot') {
+        if(event.model) models.add(event.model)
+        if(job.memberInstructions) progress('commentary',event.text,'claude-'+block,true,true)
+        block++
+      }
+      else if (event.kind==='delta' && job.memberInstructions) {
+        progress('commentary',event.text,'claude-'+block,false,false)
+      }
       else progress(event.kind==='delta' ? 'commentary' : 'tool',event.text)
     }
     const code = await exited
@@ -303,7 +321,7 @@ export async function executeClaude(binary:string,job:ClaudeRun,progress:Progres
     if (models.size===1 && !usage?.model) usage = {...usage,model:models.keys().next().value}
     if (usage) job.onUsage?.(usage)
     // A size limit on the timeline does not change the outcome of the turn.
-    if (reply.length > 100_000) {
+    if (!job.memberInstructions && reply.length > 100_000) {
       const notice = '【回复过长，以下仅为节选。完整内容请查看 Claude Code 原会话。】\n\n'
       return notice + reply.slice(0,100_000-notice.length).replace(/[\uD800-\uDBFF]$/u,'')
     }

@@ -118,7 +118,7 @@ npm start
 
 ### 由 Coordinator 向 Claude Code CLI 派发评审
 
-以下命令由已绑定的 Coordinator 运行，会话需提供 `CODEX_THREAD_ID`。在 Threads 仓库执行命令，或使用客户端的绝对路径。若自定义了 `THREADS_HOME`，客户端和工作台须用同一目录。本机通信信任同一操作系统用户的进程。在工作台服务所在环境安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。`start` 默认选择 Claude。文字评审和限定文件的代码交付禁用工具，每轮最长五分钟。真实派单会使用所选服务商的额度。超过 10 万个 UTF-16 单元的回复会标明为节选，原文保留在 Claude Code 原会话。
+以下命令由已绑定的 Coordinator 运行，会话需提供 `CODEX_THREAD_ID`。在 Threads 仓库执行命令，或使用客户端的绝对路径。若自定义了 `THREADS_HOME`，客户端和工作台须用同一目录。本机通信信任同一操作系统用户的进程。在工作台服务所在环境安装并登录 [Claude Code](https://code.claude.com/docs/en/cli-reference)。`start` 默认选择 Claude。文字评审和限定文件的代码交付禁用工具，每轮最长五分钟。真实派单会使用所选服务商的额度。结果接口保留 10 万个 UTF-16 单元的节选上限。新产生的托管 CLI 回复在右栏显示完整正文和公开进度，长文分段加载。旧节选无法还原。
 
 使用已有的第三方网关时，在工作台服务中将 `THREADS_CLAUDE_SETTINGS` 设为可信 Claude 设置文件的绝对路径，确保服务能访问该 JSON 文件，然后重启服务。Threads 通过 `--settings` 和 `--restricted` 把路径交给 Claude Code。网关可能将界面上的模型别名映射到其他模型。请勿把密钥写进任务或仓库。
 
@@ -134,7 +134,7 @@ printf '%s' 'Which item needs clarification?' | node apps/client/src/team.ts fol
 
 用返回的 `threadId` 和 `messageId` 替换命令中的编号。收据丢失时，复用命令报出的 `THREADS_REQUEST_ID` 和完全相同的参数，避免重复执行。结果和失败通知显示在工作台中栏，原 Coordinator 可用 `result` 查询，不会自动消耗另一轮模型调用。
 
-右栏实时显示公开文字，结束时自动折叠过程。Agent 固定，用户可修改下一轮的模型和推理等级，实际可用选项取决于账号。归档保留原编号。恢复仅重新打开记录，下一次追问才按原编号继续。请保留原工作目录和 Claude 的本地会话文件。重启不重发执行结果不明的任务。核实后，Coordinator 可用 `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` 结束待核对的派单，不会将其标为成功。电脑重启后需启动工作台服务，本版不设置 Windows 登录启动。
+右栏持续显示公开文字，结束时只折叠工具摘要。Agent 固定，用户可修改下一轮的模型和推理等级，实际可用选项取决于账号。归档保留原编号。恢复仅重新打开记录，下一次追问才按原编号继续。请保留原工作目录和 Claude 的本地会话文件。重启不重发执行结果不明的任务。核实后，Coordinator 可用 `node apps/client/src/team.ts resolve THREAD_ID MESSAGE_ID` 结束待核对的派单，不会将其标为成功。电脑重启后需启动工作台服务，本版不设置 Windows 登录启动。
 
 ### 由 Coordinator 新建 Antigravity CLI 会话
 
@@ -250,7 +250,9 @@ printf '%s' '设计边界用例。' | node apps/client/src/team.ts start '用例
 
 ### 查看子会话执行过程
 
-右栏在执行时自动展开计时、公开的进度说明和工具操作摘要。收到回复后自动收起，点击用时可回看。托管成员提供模型和 token 用量时会显示相关数据，工作副本交付也会显示检查状态和补丁。对于绑定的桌面会话，执行时每秒检查本机记录。Claude 按项目钩子提供的提问编号匹配，Antigravity 按从 Threads 发出的消息编号匹配。每轮最多保存最近 100 条摘要，解除绑定时清除。不保存内部推理、工具参数、命令原文或工具输出。
+托管 CLI 成员的公开进度在每段完成后显示，最终正文保持展开，工具摘要在完成后收起。成员以 `【待回复】` 提问时，点击「回复此问题」在原会话续接。此任务先标记「等你回复」，成员完成续接后才转为待验收。Coordinator 收到任务状态，问题、回答和续接正文留在右栏。普通私聊也留在原会话，任务仍等待用户回答。
+
+托管成员提供模型和 token 用量时会显示相关数据，工作副本交付也会显示检查状态和补丁。对于绑定的桌面会话，执行时每秒检查本机记录。Claude 按项目钩子提供的提问编号匹配，Antigravity 按从 Threads 发出的消息编号匹配。每轮最多保存最近 100 条摘要，解除绑定时清除。不保存内部推理、工具参数、命令原文或工具输出。
 
 ### 邀请常驻桌面成员
 

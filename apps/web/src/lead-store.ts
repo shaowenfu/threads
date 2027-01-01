@@ -362,6 +362,9 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       }
       // A late reply may follow an unknown delivery. Only the answered
       // event carries its evidence, even if both are processed together.
+      if(event.kind==='waiting_user') {
+        return {...event,status:event.kind,reason:'成员等待用户在子会话直接回复。'}
+      }
       if(event.kind!=='answered') {
         const info=orders.inspect(lead,String(event.taskKey),String(event.orderId))
         const reason='reason' in info && info.status===event.kind ? info.reason : undefined

@@ -29,6 +29,7 @@ function receipt(row:PublicOrder,guideVersion:number):Assessment {
     return {stage:'accepted',invalid:false}
   }
   if(status==='review' || delivery==='answered') return {stage:'attention',invalid:false,hint:hint(key,'核对并验收交付',2)}
+  if(status==='waiting_user') return {stage:'attention',invalid:false,hint:hint(key,'在成员会话回复问题',1)}
   if(status==='suggested') return {stage:'attention',invalid:false,hint:hint(key,'确认是否启动派发',3)}
   if(active.has(status)) return {stage:'active',invalid:false,hint:hint(key,'等待执行或队列更新',4)}
   if(status==='waiting') return {stage:'waiting',invalid:false,hint:hint(key,'等待派发',4)}

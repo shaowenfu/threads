@@ -3,7 +3,7 @@ export * as draft from './lead-draft.js'
 
 const desktopAgents={'codex-desktop':'Codex Desktop',antigravity:'Antigravity Desktop'}
 const agents={'claude-cli':'Claude Code','codex-cli':'Codex','agy-cli':'Antigravity',...desktopAgents}
-const states={suggested:'待确认',queued:'排队中',starting:'正在派发',running:'执行中',review:'待验收',withdrawn:'已撤回',
+const states={suggested:'待确认',queued:'排队中',starting:'正在派发',running:'执行中',waiting_user:'等你回复',review:'待验收',withdrawn:'已撤回',
   scheduled:'等待投递',sending:'正在投递','native-queued':'原会话已排队',
   cancelled:'已取消',cancelling:'停止中',unknown:'待核对',failed:'失败',accepted:'已验收',returned:'已退回',stale:'已过期',
   historical:'历史记录',completed:'已完成'}
@@ -423,7 +423,7 @@ export async function handleLead(action,id,project,{dialog,send,setup,history,is
     const original=desktop && desktopReply(project,r)
     const reply=original || project.messages.find(m=>m.id==='report-'+r.messageId)
     return dialog('核验交付',body+reviewRequirements(project,r)+`
-      <details><summary>成员原始回报</summary><div class="lead-original">${html(reply?.text||'暂无正文')}</div></details>
+      <details><summary>${desktop?'成员原始回报':'成员回报摘要 · 完整内容见子会话'}</summary><div class="lead-original">${html(reply?.text||'暂无正文')}</div></details>
       ${r.job.mode==='research'?'<p>请打开成员会话核对提交和引用。命中仅说明原文位置相符，仍需判断结论和遗漏。</p>':''}
       ${r.job.mode==='workspace'?'<p>请在成员会话检查文件差异和测试。验收不会合并文件。</p>':''}
       <label>结论<select name="verdict" required><option value="">选择核验结果</option><option value="accept">通过</option><option value="return">退回</option></select></label>
