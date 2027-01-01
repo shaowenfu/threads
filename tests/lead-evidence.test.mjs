@@ -42,7 +42,7 @@ function fixture(t,{desktop=false}={}) {
     order,turn,conversation,JSON.stringify(spec))
   run("INSERT INTO threads VALUES (?,?,'open','Synthetic member',0)",thread,projectId)
   run('INSERT INTO child_bindings(thread_id,session_id,session_name,provider) VALUES (?,?,?,?)',thread,session,hiddenSentinel,agent)
-  if(!desktop) run('INSERT INTO cli_members VALUES (?,?,?,?,?)',thread,owner,'default','default',1)
+  if(!desktop) run('INSERT INTO cli_members(thread_id,coordinator_id,model,effort,confirmed) VALUES (?,?,?,?,?)',thread,owner,'default','default',1)
   run("INSERT INTO messages VALUES (?,?,?,'message',?,0)",message,projectId,thread,'Synthetic assignment')
   run("INSERT INTO messages VALUES (?,?,?,'message',?,0)",reply,projectId,thread,report)
   run("INSERT INTO deliveries(message_id,session_id,session_name,delivery,provider,reply_id) VALUES (?,?,?,'answered',?,?)",

@@ -15,6 +15,35 @@ const execute=promisify(execFile)
 if(process.argv[2]==='--synthetic-claude-child') {
   await fixture(process.argv[3],process.argv[4])
 } else {
+  test('upgrading a pre-profile workbench preserves the existing Claude identity without granting settings access',async t=>{
+    const {openWorkbench}=await import('../apps/web/src/workbench-store.ts')
+    const {DatabaseSync}=await import('node:sqlite')
+    const home=mkdtempSync(join(os.tmpdir(),'threads-legacy-member-'))
+    t.after(()=>rmSync(home,{recursive:true,force:true}))
+    const store=openWorkbench(home)
+    const projectId=store.state().projects[0].id
+    store.close()
+    const db=new DatabaseSync(join(home,'workbench.sqlite'))
+    const id=randomUUID(), session=randomUUID()
+    try {
+      db.exec('ALTER TABLE cli_members DROP COLUMN user_settings')
+      db.prepare("INSERT INTO threads VALUES (?,?,'open','Legacy member',0)").run(id,projectId)
+      db.prepare("INSERT INTO child_bindings(thread_id,session_id,session_name,provider) VALUES (?,?,'Legacy member','claude-cli')").run(id,session)
+      db.prepare("INSERT INTO cli_members(thread_id,coordinator_id,model,effort,confirmed) VALUES (?,?,'sonnet','low',1)").run(id,randomUUID())
+    } finally { db.close() }
+    for(let i=0;i<2;i++) {
+      const upgraded=openWorkbench(home)
+      try {
+        const member=upgraded.state().projects[0].threads.find(row=>row.id===id)
+        assert.equal(member.sessionId,session)
+        assert.equal(member.model,'sonnet')
+        assert.equal(member.effort,'low')
+        assert.equal(member.confirmed,true)
+        assert.equal(member.userSettings,false)
+      } finally { upgraded.close() }
+    }
+  })
+
   for(const mode of ['review','workspace']) {
     test('Claude '+mode+' opts into the fixed user profile and resumes the original session after interruption',
       {timeout:30_000},async t=>{
