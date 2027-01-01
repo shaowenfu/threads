@@ -250,6 +250,75 @@ test('changing account does not expose another conversation’s unsent discussio
   assert.equal(f.calls.length,1)
 })
 
+test('returning to an account with a new conversation preserves old drafts for read-only review',async t=>{
+  const f=await fixture(t)
+  const {page}=f
+  const lead=f.state.projects[0].lead
+  const area=f.primary(),mode=page.locator('.draft-intent')
+  const inspect=f.note(area).getByRole('button',{name:'核对原会话草稿',exact:true})
+  const dialog=page.locator('#modal')
+  const unknown='A 原会话发送结果未知的复述。'
+  const draft='A 原会话尚未发送的术语草稿。<b>原文</b>'
+
+  async function switchAccount(profileId,conversation) {
+    Object.assign(lead,{profileId,conversation,version:lead.version+1})
+    await f.refresh()
+    await page.locator('#write [data-lead="'+conversation+'"]').waitFor()
+  }
+  async function checkEmpty() {
+    assert.equal(await area.inputValue(),'')
+    assert.equal(await mode.inputValue(),'')
+    assert.equal(f.calls.length,1)
+  }
+  async function openOriginals() {
+    await inspect.click()
+    for(const text of [unknown,draft,'发送结果待核对 · 复述确认','未发送 · 找术语']) {
+      await dialog.getByText(text,{exact:true}).waitFor()
+    }
+    assert.equal(await dialog.locator('input:not([readonly]),textarea:not([readonly]),[contenteditable=true],button[type=submit]').count(),0)
+  }
+
+  lead.profileId='profile-a'
+  await page.reload()
+  await mode.selectOption('in-your-own-words')
+  await f.send(area,unknown)
+  await f.count(1)
+  assert.equal(f.calls[0].action.clarification,'in-your-own-words')
+  f.calls[0].reply('network')
+  await f.note(area).getByText(/发送结果待核对/u).waitFor()
+  await mode.selectOption('reframe')
+  await area.fill(draft)
+
+  await switchAccount('profile-b','lead-first-b')
+  await page.reload()
+  await checkEmpty()
+  assert.equal(await inspect.isVisible(),false)
+  for(const text of [unknown,draft]) assert.equal(await page.getByText(text,{exact:true}).isVisible(),false)
+
+  lead.provider='codex-subscription'
+  await switchAccount('profile-a','different-provider')
+  assert.equal(await inspect.isVisible(),false)
+  lead.provider='openrouter'
+  await switchAccount('profile-a','lead-first-a-new')
+  await checkEmpty()
+  await openOriginals()
+  await checkEmpty()
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click()
+  await f.send(area,'新会话的普通消息。')
+  await f.count(2)
+  assert.equal(f.calls[1].action.text,'新会话的普通消息。')
+  assert.equal(f.calls[1].action.clarification,undefined)
+  f.calls[1].reply(200)
+  await page.reload()
+  await openOriginals()
+  await switchAccount('profile-b','lead-first-b-new')
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(await dialog.getByText(draft,{exact:true}).count(),0)
+  assert.equal(await area.inputValue(),'')
+  assert.equal(await inspect.isVisible(),false)
+  assert.equal(f.calls.length,2)
+})
+
 test('a pre-upgrade outbox with no original recipient can be viewed but never posted',async t=>{
   const f=await fixture(t)
   await f.page.evaluate(()=>sessionStorage.setItem('draft:first:outbox:lead',JSON.stringify({

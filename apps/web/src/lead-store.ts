@@ -399,7 +399,11 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       tx(()=>{
         const {changes}=db.prepare(`UPDATE lead_turns SET status='unknown',error=?,updated=? WHERE status='running'`)
           .run(JSON.stringify({code:'delivery_unknown',message:errorMessages.delivery_unknown}),Date.now())
-        if(orders.recover() || changes) bump(db)
+        // A restored queue flag must not revive a closed discussion draft.
+        const stale=db.prepare(`UPDATE lead_turns SET status='cancelled',updated=?
+          WHERE status='queued' AND origin='user' AND id IN
+          (SELECT turn_id FROM lead_clarifications WHERE state<>'open')`).run(Date.now())
+        if(orders.recover() || changes || stale.changes) bump(db)
       })
     },
     collect(lead:Lead) {

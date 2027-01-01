@@ -300,6 +300,11 @@ function select(id, child = null, reveal = false) {
 function render() {
   const previous = project
   project = state.projects.find(p => p.id === projectId) || state.projects[0]
+  if (modal.querySelector('[data-prior-drafts]') && (previous?.lead?.conversation!==project?.lead?.conversation ||
+    draftAccount(previous)!==draftAccount(project))) {
+    modal.close()
+    modal.replaceChildren()
+  }
   app.classList.toggle('no-project', !project)
   if (!project) {
     leadUI?.draft.detach()
@@ -1057,7 +1062,7 @@ function saveTextOutbox(outbox) {
   const items = outbox.items.map(({text,status,clarification,clarifyFrom,replaceDraft,unbound})=>
     ({text,status,clarification,clarifyFrom,replaceDraft,unbound}))
   try {
-    if (items.length || outbox.draft) sessionStorage.setItem(outbox.key,JSON.stringify({items,draft:outbox.draft}))
+    if (items.length || outbox.draft) sessionStorage.setItem(outbox.key,JSON.stringify({items,draft:outbox.draft,account:outbox.account}))
     else sessionStorage.removeItem(outbox.key)
   } catch { /* An unavailable browser store leaves the current tab's outbox intact. */ }
 }
@@ -1070,7 +1075,8 @@ function showTextOutbox(form, outbox) {
   for (const item of outbox.items) counts[item.status]++
   status.textContent = [counts.sending?'正在发送':'',counts.queued?counts.queued+' 条本机待发':'',
     counts.unknown?counts.unknown+' 条发送结果待核对':'',counts.draft?counts.draft+' 条草稿待取回':''].filter(Boolean).join(' · ')
-  note.hidden = !status.textContent
+  note.firstElementChild.hidden = !status.textContent
+  note.hidden = !status.textContent && !note.querySelector('.previous-drafts')
   const saved = outbox.items.find(item=>item.status==='draft' || item.status==='unknown')
   recovery.hidden = !saved
   button.textContent = saved?.status==='unknown'?'取回待核对原文':'取回草稿'
@@ -1098,6 +1104,61 @@ function showTextOutbox(form, outbox) {
   }
 }
 
+// Returning to an account starts a fresh conversation. Prior text can be
+// inspected only within its original project, Coordinator and model account.
+// It never becomes part of the new outbox or its send/retry actions.
+function draftAccount(p) {
+  const lead = p?.lead
+  if (lead?.active && lead.provider && lead.profileId && p.coordinator?.id) {
+    return JSON.stringify([p.id,p.coordinator.id,lead.provider,lead.profileId])
+  }
+}
+
+function previousDrafts(outbox) {
+  if (!outbox.account || draftAccount(project)!==outbox.account) return []
+  const prefix = draftKey('outbox:lead:')
+  const keys = new Set(textOutboxes.keys())
+  try { for (const key of Object.keys(sessionStorage)) keys.add(key) } catch { /* In-memory drafts remain available. */ }
+  const entries = []
+  for (const key of keys) {
+    if (key===outbox.key || !key.startsWith(prefix)) continue
+    let saved = textOutboxes.get(key)
+    if (!saved) {
+      try { saved = JSON.parse(sessionStorage.getItem(key)) } catch { continue }
+    }
+    if (saved?.account!==outbox.account || !Array.isArray(saved.items)) continue
+    for (const item of [...saved.items,saved.draft]) {
+      if (item?.unbound || typeof item?.text!=='string' || !item.text) continue
+      entries.push(item)
+    }
+  }
+  return entries
+}
+
+function offerPreviousDrafts(form,outbox) {
+  if (!previousDrafts(outbox).length) return
+  const note = form.querySelector('[data-outbox-note]')
+  const row = document.createElement('div')
+  row.className = 'delivery previous-drafts'
+  row.innerHTML = '<button type="button" aria-haspopup="dialog">核对原会话草稿</button>'
+  row.firstChild.onclick = () => {
+    if (!form.isConnected || form.dataset.lead!==project.lead?.conversation) return
+    const entries = previousDrafts(outbox)
+    if (!entries.length) {
+      row.remove()
+      showTextOutbox(form,outbox)
+      return
+    }
+    dialog('原会话草稿','<p data-prior-drafts>本标签页中同一账号的旧稿。请先核对发送结果，按需手动复制。</p>'+
+      entries.map(item=>{
+        const status = ['queued','sending','unknown'].includes(item.status)?'发送结果待核对':'未发送'
+        const kind = item.clarification==='reframe'?'找术语':item.clarification?'复述确认':'普通消息'
+        return '<p>'+status+' · '+kind+'</p><div class="draft-original">'+esc(item.text)+'</div>'
+      }).join(''))
+  }
+  note.append(row)
+}
+
 function bindTextOutbox(form, lead, thread) {
   // An account change starts a fresh model conversation. Keep recoverable
   // text in the original conversation's tab, including unacknowledged sends.
@@ -1121,9 +1182,12 @@ function bindTextOutbox(form, lead, thread) {
     } catch { /* Ignore invalid saved state. */ }
     const items = (saved.items || []).map(({text,status,clarification,clarifyFrom,replaceDraft,unbound})=>
       ({text,clarification,clarifyFrom,replaceDraft,unbound,status:status==='sending' || status==='unknown'?'unknown':'draft'}))
-    outbox = {key,items,draft:saved.draft,running:false}
+    outbox = {key,items,draft:saved.draft,running:false,account:lead?draftAccount(project):undefined}
     textOutboxes.set(key,outbox)
+    // An upgraded tab can establish ownership only for the exact conversation currently displayed.
+    if (outbox.account && !saved.account && (items.length || outbox.draft)) saveTextOutbox(outbox)
   }
+  if (lead && !form.dataset.outbox) offerPreviousDrafts(form,outbox)
   const binding = JSON.stringify([project.coordinator?.id,lead?.conversation,lead?.version,
     externalProvider(thread),externalSession(thread)])
   form.dataset.outbox = key

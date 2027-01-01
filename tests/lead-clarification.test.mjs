@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import {test} from 'node:test'
 import {setImmediate as tick} from 'node:timers/promises'
 import {createLeadRuntime} from '../apps/web/src/lead-runtime.ts'
@@ -64,7 +65,7 @@ function fixture(t) {
     }
     assert.fail('Coordinator did not drain')
   }
-  return {calls,plans,runs,executed,action,view,settle,configure,other,restart(){close();open()},
+  return {home,calls,plans,runs,executed,action,view,settle,configure,other,restart(){close();open()},
     send:(text,fields)=>action('send',{text,...fields}).id,
     confirm:(id,fields)=>action('confirmClarification',{id,confirm:true,text:'Final instructions',...fields}).id,
     dismiss:id=>action('dismissClarification',{id,confirm:true}),
@@ -246,6 +247,39 @@ test('withdrawal and dismissal leave no earlier drafts to send after restart and
   assert.deepEqual(result.turns.map(r=>r.status),['cancelled','cancelled','cancelled'])
   conflict(()=>f.retry(first))
   conflict(()=>f.retry(last))
+})
+
+test('recovery cancels only queued drafts already superseded or dismissed',async t=>{
+  const f=fixture(t)
+  f.plans.push(answer(summary))
+  const history=f.send('/in-your-own-words historical')
+  await f.settle()
+  f.dismiss(history)
+  f.action('holdProject')
+  const ordinary=f.send('ordinary')
+  const old=f.send('/reframe superseded')
+  const removed=f.send('withdrawn',{clarification:words,clarifyFrom:old,replaceDraft:true})
+  f.action('stop',{id:removed})
+  f.dismiss(removed)
+  const latest=f.send('/in-your-own-words latest')
+  // Simulate inconsistent queue flags without changing the discussion history.
+  const db=new DatabaseSync(join(f.home,'workbench.sqlite'))
+  try {
+    const update=db.prepare("UPDATE lead_turns SET status='queued' WHERE id IN (?,?) AND status='cancelled'")
+    assert.equal(update.run(old,removed).changes,2)
+  } finally {db.close()}
+  f.restart()
+  const {turns,projectPause}=f.view()
+  assert.deepEqual(turns.map(r=>[r.id,r.status,r.clarification?.state]),[
+    [history,'completed','dismissed'],[ordinary,'queued',undefined],[old,'cancelled','continued'],
+    [removed,'cancelled','dismissed'],[latest,'queued','open']])
+  f.plans.push({},answer(summary))
+  f.action('continueProject',{stamp:projectPause.stamp,confirm:true})
+  await f.settle()
+  f.restart()
+  assert.equal((await f.settle()).clarification.id,latest)
+  assert.deepEqual(f.calls.map(c=>c.messages.at(-1).text),['historical','ordinary','latest'])
+  onlyDraft(f.calls.at(-1),'latest')
 })
 
 test('an oversized correction leaves the draft intact; restart and retry cannot promote it to ordinary work',async t=>{
