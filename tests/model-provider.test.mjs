@@ -3,6 +3,7 @@ import {test} from 'node:test'
 import {randomUUID} from 'node:crypto'
 import {CodexSubscriptionProvider,OpenRouterProvider} from '../packages/adapters/src/responses-provider.ts'
 import {ProviderError,failure} from '../packages/adapters/src/model-provider.ts'
+import {responsesStream} from '../packages/adapters/src/responses-stream.ts'
 
 const id='fixture/m'
 function message(text) { return {type:'message',role:'assistant',content:[{type:'output_text',text}]} }
@@ -13,14 +14,14 @@ const added={type:'response.output_item.added',output_index:1,item:{...call,argu
 const fragment=delta=>({type:'response.function_call_arguments.delta',item_id:'item_1',output_index:1,delta})
 const itemDone={type:'response.output_item.done',output_index:1,item:call}
 const frame=row=>typeof row==='string'?row:'data: '+JSON.stringify(row)+'\r\n\r\n'
-function stream(events,split=false) {
+function stream(events,split=false,headers={}) {
   const bytes=new TextEncoder().encode(events.map(frame).join(''))
   return new Response(split?new ReadableStream({start(c){for(const byte of bytes)c.enqueue(Uint8Array.of(byte));c.close()}}):bytes,
-    {headers:{'content-type':'text/event-stream','x-request-id':'request-0'}})
+    {headers:{'content-type':'text/event-stream','x-request-id':'request-0',...headers}})
 }
-function fixture(responses,Provider=CodexSubscriptionProvider) {
+function fixture(responses,Provider=CodexSubscriptionProvider,token) {
   const calls=[],access=[]
-  const service=new Provider(async profile=>{access.push(profile);return 'synthetic-'+profile},{fetch:async(url,options)=>{
+  const service=new Provider(async profile=>{access.push(profile);return token??'synthetic-'+profile},{fetch:async(url,options)=>{
     assert.equal(options.redirect,'error')
     if (url.endsWith('/models')) {
       assert.equal(options.method,'GET')
@@ -221,4 +222,113 @@ test('untrusted failure details never override an allowlisted UI error',async()=
   const [event]=await send()
   assert.equal(event.error.code,'auth_rejected')
   assert.doesNotMatch(JSON.stringify(event),/PRIVATE/u)
+})
+
+const echoedKey='sk-or-v1-synthetic-output-echo'
+const textDelta=delta=>({type:'response.output_text.delta',delta})
+const summaryDelta=delta=>({type:'response.reasoning_summary_text.delta',delta})
+const newSignal=()=>new AbortController().signal
+
+test('streaming withholds split credential echoes from public text and summaries',async()=>{
+  const first=echoedKey.slice(0,12), last=echoedKey.slice(12)
+  for (const frames of [
+    [textDelta('Safe '+first),textDelta(last),complete([message('Safe '+echoedKey)])],
+    [textDelta('Safe '+first),summaryDelta('Unrelated'),textDelta(last)],
+    [summaryDelta('Safe '+first),summaryDelta(last),complete()],
+    [textDelta('Safe '+first),summaryDelta(last)],
+  ]) {
+    const events=[]
+    await assert.rejects(async()=>{
+      for await (const event of responsesStream(stream(frames,true),newSignal(),echoedKey)) events.push(event)
+    },e=>e instanceof ProviderError && e.detail.code==='protocol_error' && !String(e).includes(echoedKey))
+    assert.equal(events[0].text,'Safe ')
+    assert.ok(!JSON.stringify(events).includes(first))
+    assert.ok(!JSON.stringify(events).includes(last))
+  }
+  await assert.rejects(responsesStream(stream([textDelta('Safe '+echoedKey)]),newSignal(),echoedKey).next(),
+    e=>e instanceof ProviderError && e.detail.code==='protocol_error' && !String(e).includes(echoedKey))
+})
+
+test('prefix withholding releases normal text and forwards only the public reasoning summary',async()=>{
+  const prefix=echoedKey.slice(0,12)
+  const text='Safe '+prefix+' is a prefix. Final '+prefix
+  const events=await Array.fromAsync(responsesStream(stream([
+    textDelta('Safe '+prefix),
+    {type:'response.reasoning_text.delta',delta:'HIDDEN_REASONING'},
+    summaryDelta('Public summary'),
+    textDelta(' is a prefix. Final '+prefix),complete([message(text)])
+  ]),newSignal(),echoedKey))
+  assert.equal(events.filter(e=>e.type==='text_delta').map(e=>e.text).join(''),text)
+  assert.equal(events.at(-1).text,text)
+  assert.deepEqual(events.find(e=>e.type==='summary_delta'),{type:'summary_delta',text:'Public summary'})
+  assert.ok(!JSON.stringify(events).includes('HIDDEN_REASONING'))
+})
+
+test('response and tool metadata plus split and escaped arguments cannot carry the credential',async()=>{
+  const escapedArgs='{"projectId":"\\u0073'+echoedKey.slice(1)+'"}'
+  const escapedCall={...call,arguments:escapedArgs}
+  const nestedSecret={private:{[echoedKey]:true}}
+  for (const frames of [
+    [{type:'response.created',response:{id:'resp_'+echoedKey}},complete()],
+    [complete(undefined,{id:'resp_'+echoedKey})],
+    [complete(undefined,{model:'fixture/'+echoedKey})],
+    [complete([message(echoedKey.slice(0,12)),message(echoedKey.slice(12))])],
+    [complete([{...call,id:'item_'+echoedKey}])],
+    [complete([{...call,call_id:'call_'+echoedKey}])],
+    [complete([{...call,name:echoedKey}])],
+    [complete([{...call,metadata:nestedSecret}])],
+    [complete([message('Safe'),{type:'reasoning',encrypted_content:echoedKey}])],
+    [added,fragment(escapedArgs.slice(0,25)),fragment(escapedArgs.slice(25)),
+      {...itemDone,item:escapedCall},complete([message(''),escapedCall])],
+  ]) {
+    const events=[]
+    await assert.rejects(async()=>{
+      for await (const event of responsesStream(stream(frames),newSignal(),echoedKey)) events.push(event)
+    },e=>e instanceof ProviderError && e.detail.code==='protocol_error' && !String(e).includes(echoedKey))
+    assert.deepEqual(events,[])
+  }
+})
+
+test('a credential-shaped correlation header is omitted from success and fixed failure metadata',async()=>{
+  const headers={'x-request-id':'req_'+echoedKey}
+  const events=await Array.fromAsync(responsesStream(stream([complete()],false,headers),newSignal(),echoedKey))
+  assert.equal(events[0].type,'complete')
+  assert.equal(events[0].requestId,undefined)
+  for (const frame of [
+    {type:'error',error:{code:echoedKey,message:'PRIVATE '+echoedKey,requestId:echoedKey}},
+    {type:'response.failed',response:{error:{code:echoedKey,message:echoedKey}}},
+    complete(undefined,{error:{code:echoedKey,message:echoedKey}}),
+  ]) {
+    await assert.rejects(Array.fromAsync(responsesStream(stream([frame],false,headers),newSignal(),echoedKey)),e=>{
+      assert.deepEqual(e.detail,failure({},'upstream_unavailable'))
+      assert.ok(!String(e).includes(echoedKey))
+      return true
+    })
+  }
+  const readError=new Response(new ReadableStream({start(controller){controller.error(Error(echoedKey))}}))
+  await assert.rejects(Array.fromAsync(responsesStream(readError,newSignal(),echoedKey)),e=>{
+    assert.deepEqual(e.detail,failure({},'delivery_unknown'))
+    assert.ok(!String(e).includes(echoedKey))
+    return true
+  })
+  const [short]=await Array.fromAsync(responsesStream(stream([complete([message('use a fake token for tests')])]),newSignal(),'fake'))
+  assert.equal(short.type,'complete')
+})
+
+test('the provider blocks echoes of the exact credential sent with the synthetic request',async()=>{
+  const headers={'x-request-id':'req_'+echoedKey}
+  const {service,calls,send}=fixture([
+    stream([complete()],false,headers),
+    stream([complete(undefined,{id:echoedKey})]),
+    Response.json({error:{code:'unknown',message:echoedKey}},{status:500,headers}),
+  ],OpenRouterProvider,echoedKey)
+  await service.listModels('profile')
+  const [done]=await send()
+  assert.equal(done.type,'completed')
+  assert.equal(done.requestId,undefined)
+  assert.deepEqual((await send()).map(event=>event.error),[failure({},'protocol_error')])
+  const [remoteFailure]=await send()
+  assert.deepEqual(remoteFailure.error,{...failure({},'delivery_unknown'),httpStatus:500})
+  assert.equal(calls.length,3)
+  assert.ok(calls.every(call=>call.headers.Authorization==='Bearer '+echoedKey))
 })

@@ -30,6 +30,9 @@ export type ProviderEvent=
   | {type:'failed';error:ModelFailure}
 export interface ModelProvider {
   readonly id:ProviderId
+  readonly sessionSignal?:AbortSignal
+  isPaused?(profileId:string):boolean
+  resume?(profileId:string):boolean
   listModels(profileId:string,signal?:AbortSignal):Promise<ModelInfo[]>
   streamTurn(input:TurnInput):AsyncIterable<ProviderEvent>
 }
@@ -82,10 +85,33 @@ export function failure(error:unknown, fallback:FailureCode='upstream_unavailabl
 export function assertActive(signal:AbortSignal) {
   if (signal.aborted) throw new ProviderError('cancelled')
 }
-export function safeRequestId(value:unknown) {
-  return typeof value==='string' && /^[a-zA-Z0-9_.:-]{1,150}$/u.test(value)?value:undefined
+export function credentialForEchoCheck(secret?:string) {
+  // An accepted OpenRouter key is at least 14 characters. Short synthetic
+  // credentials are too ambiguous to search for in ordinary model output.
+  return secret && secret.length>=14 ? secret : undefined
 }
-export function serviceFailure(error:unknown,status?:number,headers?:Headers) {
+export function hasCredentialEcho(value:unknown,secret?:string) {
+  const credential=credentialForEchoCheck(secret)
+  if (!credential) return false
+  if (typeof value==='string') return value.includes(credential)
+  const remaining=[value]
+  const seen=new WeakSet<object>()
+  while (remaining.length) {
+    const entry=remaining.pop()
+    if (typeof entry==='string' && entry.includes(credential)) return true
+    if (!entry || typeof entry!=='object' || seen.has(entry)) continue
+    seen.add(entry)
+    for (const [key,nested] of Object.entries(entry)) {
+      if (key.includes(credential)) return true
+      remaining.push(nested)
+    }
+  }
+  return false
+}
+export function safeRequestId(value:unknown,secret?:string) {
+  return typeof value==='string' && /^[a-zA-Z0-9_.:-]{1,150}$/u.test(value) && !hasCredentialEcho(value,secret)?value:undefined
+}
+export function serviceFailure(error:unknown,status?:number,headers?:Headers,secret?:string) {
   const record=error && typeof error==='object'?error as Record<string,unknown>:{}
   const raw=record.code
   const retry=headers?.get('retry-after')
@@ -95,6 +121,6 @@ export function serviceFailure(error:unknown,status?:number,headers?:Headers) {
     status===401 || status===403 || raw==='invalid_api_key' || raw==='subscription_sharing_invalid_user'?'auth_rejected':
     status===429 || raw==='rate_limit_exceeded'?'rate_limited':raw==='model_not_found'?'model_unavailable':
     status && status>=500?'delivery_unknown':'upstream_unavailable'
-  return new ProviderError(code,{httpStatus:status,requestId:safeRequestId(headers?.get('x-request-id')),
+  return new ProviderError(code,{httpStatus:status,requestId:safeRequestId(headers?.get('x-request-id'),secret),
     ...(Number.isSafeInteger(delay)?{retryAfterMs:Math.max(0,delay)}:{})})
 }

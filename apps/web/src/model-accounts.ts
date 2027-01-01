@@ -23,7 +23,8 @@ function routerProfile(home:string,key:string) {
 }
 type Account = {
   provider: ProviderId; profileId: string; status: Status; models: ModelInfo[]; error?: string
-  key?: string; catalogSecret?: string; stop: AbortController; loading?: Promise<void>; client: ModelProvider
+  key?: string; catalogSecret?: string; stop: AbortController; lease: AbortController; loading?: Promise<void>; client: ModelProvider
+  running:Set<{model:string;effort?:string;controller:AbortController}>
 }
 type Login = {
   profileId?: string; status:'pending'|'error'; error?: string; stop: AbortController
@@ -86,6 +87,7 @@ export function createModelAccounts(home:string, options:Options = {}) {
   }
 
   function dispose(account:Account) {
+    account.lease.abort()
     account.stop.abort()
     delete account.key
     delete account.catalogSecret
@@ -110,7 +112,7 @@ export function createModelAccounts(home:string, options:Options = {}) {
     }
     const Client = provider === 'openrouter' ? OpenRouterProvider : CodexSubscriptionProvider
     const account:Account = {
-      provider, profileId, status:'disconnected', models:[], stop, key,
+      provider, profileId, status:'disconnected', models:[], stop, lease:new AbortController(), key,running:new Set(),
       client:new Client(access, {fetch:options.fetch, timeoutMs:options.requestTimeoutMs}),
     }
     accounts.set(profileId,account)
@@ -118,15 +120,27 @@ export function createModelAccounts(home:string, options:Options = {}) {
   }
   for (const {profileId} of oauth.profiles()) add('codex-subscription',profileId)
 
+  // A new catalog cannot revive requests that outlived their authorization.
+  function invalidate(account:Account,reason:string) {
+    account.status='error'
+    account.models=[]
+    account.error=reason
+    account.lease.abort()
+    account.lease=new AbortController()
+  }
+
   // Give each consumer a view bound to one registration and one login lifetime.
   // A retained instance cannot borrow another profile or survive sign-out.
   function provider(id:ProviderId, profileId:string):ModelProvider|undefined {
     const a = accounts.get(profileId)
     if (!a || a.provider !== id || !available(a)) return
     const account = a
-    const matches = (profile:string) => profile === profileId && available(account)
+    const lease=account.lease.signal
+    const matches = (profile:string) => profile === profileId && !lease.aborted && available(account)
     return {
-      id,
+      id,sessionSignal:lease,
+      isPaused:profile=>matches(profile) && !!account.client.isPaused?.(profile),
+      resume:profile=>matches(profile) && !!account.client.resume?.(profile),
       async listModels(profile,signal) {
         if (signal) assertActive(signal)
         if (!matches(profile)) throw new ProviderError('auth_expired')
@@ -137,20 +151,25 @@ export function createModelAccounts(home:string, options:Options = {}) {
           yield {type:'failed', error:failure({},'auth_expired')}
           return
         }
-        const signal = AbortSignal.any([account.stop.signal,turn.signal])
-        for await (const event of account.client.streamTurn({...turn,signal})) {
-          if (signal.aborted) {
-            yield {type:'failed',error:failure({},'cancelled')}
-            return
+        const call={model:turn.model,effort:turn.effort,controller:new AbortController()}
+        account.running.add(call)
+        const signal = AbortSignal.any([account.stop.signal,lease,turn.signal,call.controller.signal])
+        try {
+          for await (const event of account.client.streamTurn({...turn,signal})) {
+            if(event.type==='completed' && account.loading) await account.loading.catch(()=>{})
+            if (signal.aborted) {
+              yield {type:'failed',error:failure({},call.controller.signal.aborted?'model_unavailable':'cancelled')}
+              return
+            }
+            if (event.type === 'failed' &&
+              ['auth_invalid','auth_expired','auth_rejected','credential_store_error'].includes(event.error.code)) {
+              invalidate(account,errorMessages[event.error.code])
+              changed()
+            }
+            yield event
           }
-          if (event.type === 'failed' &&
-            ['auth_invalid','auth_expired','auth_rejected','credential_store_error'].includes(event.error.code)) {
-            account.status = 'error'
-            account.models = []
-            account.error = errorMessages[event.error.code]
-            changed()
-          }
-          yield event
+        } finally {
+          account.running.delete(call)
         }
       },
     }
@@ -158,19 +177,20 @@ export function createModelAccounts(home:string, options:Options = {}) {
 
   function refresh(account:Account) {
     if (account.loading) return account.loading
-    const {profileId,stop} = account
+    const {profileId,stop,lease} = account
     account.status = 'loading'
     account.models = []
     delete account.error
     const loading = (async () => {
       try {
         if (account.key) {
-          const signal = AbortSignal.any([stop.signal,AbortSignal.timeout(options.requestTimeoutMs ?? 15000)])
+          const signal = AbortSignal.any([stop.signal,lease.signal,AbortSignal.timeout(options.requestTimeoutMs ?? 15000)])
           await verifyKey(options.fetch ?? fetch,account.key,signal)
           assertActive(signal)
         }
-        const models = await account.client.listModels(profileId,stop.signal)
+        const models = await account.client.listModels(profileId,AbortSignal.any([stop.signal,lease.signal]))
         assertActive(stop.signal)
+        assertActive(lease.signal)
         if (!models.length) throw new ProviderError('model_unavailable')
         // Even a successful response can echo a credential inside a label.
         const secret = account.catalogSecret
@@ -178,13 +198,18 @@ export function createModelAccounts(home:string, options:Options = {}) {
           value.includes(secret) || /https?:\/\/|sk-or-|\S+@\S+\.\S+/iu.test(value)))) {
           throw new ProviderError('protocol_error')
         }
+        for(const call of account.running) {
+          const model=models.find(m=>m.id===call.model)
+          if(!model || call.effort && call.effort!=='default' && !model.efforts?.includes(call.effort)) {
+            call.controller.abort()
+          }
+        }
         account.models = models
         account.status = 'ready'
       } catch (e) {
         if (stop.signal.aborted) throw new WorkbenchError(409,'该连接已关闭。')
-        account.error = message(e)
-        account.status = 'error'
-        throw new WorkbenchError(400,account.error)
+        if(!lease.signal.aborted) invalidate(account,message(e))
+        throw new WorkbenchError(400,account.error??message(e))
       } finally {
         delete account.catalogSecret
         delete account.loading

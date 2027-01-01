@@ -1,4 +1,4 @@
-import {ProviderError,assertActive,failure,serviceFailure,
+import {ProviderError,assertActive,failure,serviceFailure,hasCredentialEcho,
   type ModelInfo,type ModelProvider,type ProviderEvent,type ProviderId,type TurnInput} from './model-provider.ts'
 import {record,responsesStream} from './responses-stream.ts'
 
@@ -71,6 +71,8 @@ class ResponsesProvider implements ModelProvider {
     this.#catalogs.delete(profileId)
     this.#paused.delete(profileId)
   }
+  isPaused(profileId:string) {return this.#paused.has(profileId)}
+  resume(profileId:string) {return this.#paused.delete(profileId)}
   async #request(profile:string,signal:AbortSignal,body?:string,requestId?:string) {
     assertActive(signal)
     if (body && Buffer.byteLength(body)>512*1024) throw new ProviderError('budget_exhausted')
@@ -89,21 +91,23 @@ class ResponsesProvider implements ModelProvider {
       let error:unknown
       try { error=(await readCatalog(response,signal)).error } catch { /* only expose safe metadata */ }
       assertActive(signal)
-      throw serviceFailure(error,response.status,response.headers)
+      throw serviceFailure(error,response.status,response.headers,token)
     }
-    return response
+    return {response,token}
   }
   async listModels(profile:string,external?:AbortSignal) {
     const timeout=AbortSignal.timeout(Math.min(this.#timeout,20_000))
     const signal=external?AbortSignal.any([external,timeout]):timeout
     this.#catalogs.delete(profile)
     try {
-      const body=await readCatalog(await this.#request(profile,signal),signal)
+      const {response,token}=await this.#request(profile,signal)
+      const body=await readCatalog(response,signal)
       assertActive(signal)
       const subscription=this.id==='codex-subscription'
       const rows=subscription?body.models:body.data
       if (!Array.isArray(rows)) throw new ProviderError('protocol_error')
       const models=rows.flatMap(row=>modelEntry(row,subscription))
+      if(hasCredentialEcho(models,token)) throw new ProviderError('protocol_error')
       this.#catalogs.set(profile,structuredClone(models))
       return models
     } catch (e) {
@@ -157,8 +161,8 @@ class ResponsesProvider implements ModelProvider {
         ...(effort?{reasoning:{effort}}:{}),
         ...(this.id==='openrouter'?{provider:{allow_fallbacks:false,require_parameters:true}}:{})
       }
-      const response=await this.#request(profileId,signal,JSON.stringify(body),requestId)
-      for await (const event of responsesStream(response,signal)) {
+      const {response,token}=await this.#request(profileId,signal,JSON.stringify(body),requestId)
+      for await (const event of responsesStream(response,signal,token)) {
         assertActive(signal)
         if (event.type!=='complete') { yield event; continue }
         const {output,...data}=event

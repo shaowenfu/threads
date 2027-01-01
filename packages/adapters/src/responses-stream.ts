@@ -1,4 +1,5 @@
-import {ProviderError,assertActive,safeRequestId,serviceFailure,type ToolCall,type Usage} from './model-provider.ts'
+import {ProviderError,assertActive,credentialForEchoCheck,hasCredentialEcho,safeRequestId,serviceFailure,
+  type ToolCall,type Usage} from './model-provider.ts'
 
 type ObjectValue=Record<string,unknown>
 export function record(value:unknown):ObjectValue {
@@ -21,7 +22,10 @@ async function* events(response:Response,signal:AbortSignal) {
   try {
     for (;;) {
       assertActive(signal)
-      const {value,done}=await reader.read()
+      const {value,done}=await reader.read().catch(()=>{
+        assertActive(signal)
+        throw new ProviderError('delivery_unknown')
+      })
       assertActive(signal)
       bytes+=value?.byteLength??0
       check(bytes<=16*1024*1024)
@@ -102,8 +106,46 @@ function usageOf(raw:unknown):Usage|undefined {
   return Object.keys(result).length?result:undefined
 }
 
-export async function* responsesStream(response:Response,signal:AbortSignal) {
+function guardDeltas(credential?:string) {
+  if (!credential) return () => ({push:(text:string)=>text,tail:()=>''})
+  // A prefix table lets incremental matching keep only the possible echo
+  // suffix, including when the token has repeated characters or is very long.
+  const fallback=new Uint32Array(credential.length)
+  for (let i=1,matched=0;i<credential.length;i++) {
+    while (matched && credential[i]!==credential[matched]) matched=fallback[matched-1]
+    if (credential[i]===credential[matched]) matched++
+    fallback[i]=matched
+  }
+  return () => {
+    let held=0
+    return {
+      push(text:string) {
+        const buffered=credential.slice(0,held)+text
+        for (let i=0;i<text.length;i++) {
+          while (held && text[i]!==credential[held]) held=fallback[held-1]
+          if (text[i]===credential[held]) held++
+          check(held<credential.length)
+        }
+        return buffered.slice(0,buffered.length-held)
+      },
+      tail:()=>credential.slice(0,held)
+    }
+  }
+}
+
+function checkToolArguments(value:string,secret?:string) {
+  if (!secret) return
+  let args:unknown
+  try { args=JSON.parse(value) }
+  catch { return }
+  check(!hasCredentialEcho(args,secret))
+}
+
+export async function* responsesStream(response:Response,signal:AbortSignal,secret?:string) {
   const pending=new Map<number,Pending>()
+  const credential=credentialForEchoCheck(secret)
+  const guard=guardDeltas(credential)
+  const textDeltas=guard(), summaryDeltas=guard(), combinedDeltas=guard()
   let streamed='',responseId:string|undefined
   for await (const frame of events(response,signal)) {
     assertActive(signal)
@@ -111,19 +153,24 @@ export async function* responsesStream(response:Response,signal:AbortSignal) {
     if (type==='error' || type==='response.failed' || type==='response.incomplete' || frame.error) {
       const error=frame.error || (frame.response as ObjectValue)?.error
       if (type==='response.incomplete' && !error) throw new ProviderError('incomplete_response')
-      throw serviceFailure(error??frame,undefined,response.headers)
+      throw serviceFailure(error??frame,undefined,response.headers,credential)
     }
     if (type==='response.created' || type==='response.in_progress') {
-      const id=safeRequestId(record(frame.response).id)
+      const id=safeRequestId(record(frame.response).id,credential)
       check(id && (!responseId || id===responseId))
       responseId=id
     } else if (type==='response.output_text.delta' || type==='response.reasoning_summary_text.delta') {
       check(typeof frame.delta==='string')
+      combinedDeltas.push(frame.delta)
       if (type==='response.output_text.delta') {
         streamed+=frame.delta
         check(streamed.length<=128_000)
-        yield {type:'text_delta' as const,text:frame.delta}
-      } else yield {type:'summary_delta' as const,text:frame.delta}
+        const text=textDeltas.push(frame.delta)
+        if (text) yield {type:'text_delta' as const,text}
+      } else {
+        const text=summaryDeltas.push(frame.delta)
+        if (text) yield {type:'summary_delta' as const,text}
+      }
     } else if (type==='response.output_item.added' || type==='response.output_item.done' ||
                type==='response.function_call_arguments.delta' || type==='response.function_call_arguments.done') {
       const item=type.startsWith('response.output_item.') ? record(frame.item) : undefined
@@ -145,9 +192,10 @@ export async function* responsesStream(response:Response,signal:AbortSignal) {
       pending.set(index,call)
     } else if (type==='response.completed') {
       const final=record(frame.response)
-      if (final.error) throw serviceFailure(final.error,undefined,response.headers)
-      check((!final.status || final.status==='completed') && safeRequestId(final.id) && (!responseId || responseId===final.id))
+      if (final.error) throw serviceFailure(final.error,undefined,response.headers,credential)
+      check((!final.status || final.status==='completed') && safeRequestId(final.id,credential) && (!responseId || responseId===final.id))
       check(Array.isArray(final.output) && final.output.length<=256)
+      check(!hasCredentialEcho(final.output,credential))
       const toolCalls:ToolCall[]=[]
       let text=''
       const ids=new Set<string>()
@@ -169,6 +217,7 @@ export async function* responsesStream(response:Response,signal:AbortSignal) {
           }
         } else if (item.type==='function_call') {
           check(typeof item.name==='string' && typeof item.call_id==='string' && typeof item.arguments==='string')
+          checkToolArguments(item.arguments,credential)
           check(!ids.has(item.call_id) && (!item.status || item.status==='completed'))
           ids.add(item.call_id)
           check(toolCalls.length<32)
@@ -178,10 +227,14 @@ export async function* responsesStream(response:Response,signal:AbortSignal) {
       check(!pending.size && text.length<=128_000 && (!text || !streamed || text===streamed))
       check(typeof final.model==='string' && /^[a-zA-Z0-9_.:/+@-]{1,200}$/u.test(final.model))
       check(text || streamed || toolCalls.length)
+      check(!hasCredentialEcho(text,credential) && !hasCredentialEcho(final.model,credential))
+      const textTail=textDeltas.tail(), summaryTail=summaryDeltas.tail()
+      if (textTail) yield {type:'text_delta' as const,text:textTail}
+      if (summaryTail) yield {type:'summary_delta' as const,text:summaryTail}
       assertActive(signal)
       yield {type:'complete' as const,text:text||streamed,output:final.output,toolCalls,
         actualModel:final.model,responseId:String(final.id),usage:usageOf(final.usage),
-        requestId:safeRequestId(response.headers.get('x-request-id'))}
+        requestId:safeRequestId(response.headers.get('x-request-id'),credential)}
       return
     }
   }

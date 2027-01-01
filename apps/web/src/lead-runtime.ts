@@ -1,5 +1,5 @@
 import {coordinate} from '../../../packages/coordinator/src/index.ts'
-import {failure,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
+import {errorMessages,failure,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
 import {readId,readText,WorkbenchError,type openWorkbench} from './workbench-store.ts'
 import type {createCliRunner} from './cli-tasks.ts'
 import {conflict,readConfig,type Input,type Lead,type LeadConfig,type LeadTurn} from './lead-store.ts'
@@ -54,7 +54,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         conversationId:lead.conversation,provider,signal:task.stop.signal,
         trace:t=>{if(valid()) data.trace(row.id,t)},
         execute:commands=>{
-          if(!valid() || task.stop.signal.aborted) return []
+          if(!valid() || task.stop.signal.aborted || provider.sessionSignal?.aborted) return []
           const results=orders.execute(lead,row.id,commands)
           notify()
           kick()
@@ -77,6 +77,8 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       if(valid()) {active.delete(key);notify();kick()}
     }
   }
+  const quotaHold=(lead:Lead,provider?:ModelProvider)=>provider?.isPaused?.(lead.profileId)?
+    errorMessages.subscription_sharing_usage_limit_exceeded:undefined
   function pump() {
     const leads=data.list().filter(l=>l.active)
     if(!leads.length) return
@@ -86,7 +88,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       if(data.collect(lead)) dirty=true
       if(data.pause(lead.conversation)) continue
       const provider=available(lead)
-      if(!provider) continue
+      if(!provider || quotaHold(lead,provider)) continue
       ready.push(lead)
       if(active.has(lead.projectId)) continue
       const row=data.claim(lead)
@@ -140,7 +142,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     return data.transact(requestId,p,()=>{
       if(p.type==='send') return data.enqueue(lead,readText(p.text,'消息',32000))
       if(p.type==='resume') {
-        if(!available(lead)) return conflict('请先重新连接并核对原账号。')
+        const provider=available(lead)
+        if(!provider) return conflict('请先重新连接并核对原账号。')
+        provider.resume?.(lead.profileId)
         data.resume(lead.conversation)
         return {id:lead.conversation}
       }
@@ -196,8 +200,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       if(!view) return
       const {lead,turns,...details}=view
       const task=active.get(project)
-      const hold=lead && data.pause(lead.conversation)
-      return {lead:lead?{...lead,connected:!!available(lead),hold}:null,coordination:{...details,
+      const provider=lead && available(lead)
+      const hold=lead && (data.pause(lead.conversation)??quotaHold(lead,provider))
+      return {lead:lead?{...lead,connected:!!provider,hold}:null,coordination:{...details,
         turns:turns.map(t=>t.id===task?.id?{...t,partial:task.partial,stopping:task.stop.signal.aborted}:t)}}
     },
     close() {
