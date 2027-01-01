@@ -7,7 +7,7 @@ import {allowedPictures, clipboardImages, createPictureDrafts, encodePicture, pi
 
 applyPageLanguage(document)
 
-let leadUI,goalsUI,sourcesUI,workUI,backgroundUI,resourcesUI
+let leadUI,goalsUI,sourcesUI,workUI,backgroundUI,resourcesUI,discussionUI,discussionView,discussionProject
 const earlier = new Set()
 const $ = selector => document.querySelector(selector)
 const app = $('#app'), modal = $('#modal')
@@ -216,6 +216,10 @@ async function refresh() {
   }
   if (!resourcesUI && next.projects.some(p=>p.coordination?.resources)) resourcesUI=await import('/worker-resources.js')
   if (!workUI && next.projects.some(p=>p.coordination?.work)) workUI=await import('/lead-work.js')
+  if (!discussionUI && next.projects.some(p=>p.discussion) && $('#discussion')) {
+    discussionUI=await import('/discussion.js')
+    discussionView ||= discussionUI.initDiscussion($('#discussion'),{change,repaint:render,renderMessage,esc,stamp,notify})
+  }
   if (leadUI) for (const row of next.projects) leadUI.projectRows(row)
   if (state && next.version < state.version) return
   if (state && next.version === state.version) {
@@ -228,7 +232,11 @@ async function refresh() {
     const briefChanged = next.projects.some((p, i) => p.brief?.seq !== state.projects[i]?.brief?.seq)
     const modeChanged = next.projects.some((p, i) => projectMode(p) !== projectMode(state.projects[i]) ||
       hasLeadFlow(p)!==hasLeadFlow(state.projects[i]) || p.historyNotice!==state.projects[i]?.historyNotice || p.handoffCheck?.stamp!==state.projects[i]?.handoffCheck?.stamp)
-    if (!statusChanged && !briefChanged && !modeChanged && next.leadRevision===state.leadRevision && next.antigravityConnected === state.antigravityConnected) return
+    const discussionChanged = next.projects.some((p,i)=>{
+      const before=state.projects[i]?.discussion, current=p.discussion
+      return before?.version!==current?.version || before?.enabled!==current?.enabled || before?.phase!==current?.phase || before?.reason!==current?.reason
+    })
+    if (!statusChanged && !briefChanged && !modeChanged && !discussionChanged && next.leadRevision===state.leadRevision && next.antigravityConnected === state.antigravityConnected) return
   }
   appliedRefresh = Math.max(appliedRefresh, sequence)
   for (const prior of state?.projects || []) {
@@ -325,7 +333,13 @@ function render() {
     modal.replaceChildren()
   }
   app.classList.toggle('no-project', !project)
-  if (previous?.id!==project?.id) closeOptions()
+  if (previous?.id!==project?.id) {
+    closeOptions()
+    discussionProject=undefined
+  }
+  const discussing=!!(discussionUI && project?.discussion && discussionProject===project.id)
+  $('#center').toggleAttribute('data-discussion',discussing)
+  if ($('#discussion')) $('#discussion').hidden=!discussing
   if (!project) $('.conversation-notice').hidden=true
   if (!project) {
     leadUI?.draft.detach()
@@ -392,11 +406,14 @@ function render() {
   // Leave onboarding available when the user added the team first.
   const setup = !hasLeadFlow(project) && !project.coordinator && entries.every(m=>m.threadId && Object.hasOwn(verbs,m.kind)) &&
     !sessionStorage.getItem(notesKey(projectId)) && !sessionStorage.getItem(draftKey())
-  $('#center').classList.toggle('empty', setup || !entries.length)
-  renderCoordinatorSetup(setup)
-  composer($('#write'))
-  const timeline = $('#timeline')
-  feed(timeline, entries, preserveScroll)
+  $('#center').classList.toggle('empty', !discussing && (setup || !entries.length))
+  renderCoordinatorSetup(!discussing && setup)
+  if (discussing) {
+    discussionView.render(project,feed)
+  } else {
+    composer($('#write'))
+    feed($('#timeline'), entries, preserveScroll)
+  }
   renderWorkers(preserveScroll)
   renderOptionsDialog()
   syncActivityClock(app)
@@ -795,7 +812,7 @@ let reloadFocus = JSON.parse(sessionStorage.getItem('composer-focus'))
 sessionStorage.removeItem('composer-focus')
 window.addEventListener('pagehide',()=>{
   const area = document.activeElement
-  if (area?.matches('.composer textarea') && area.form.dataset.draft) {
+  if (area?.matches('.composer:not([data-discussion-composer]) textarea') && area.form.dataset.draft) {
     sessionStorage.setItem('composer-focus',JSON.stringify({
       key:area.form.dataset.draft,start:area.selectionStart,end:area.selectionEnd,
     }))
@@ -888,10 +905,10 @@ function matchingControl(replacement, old) {
     if (key) return replacement.querySelector(`details[data-record="${CSS.escape(key)}"] > summary`)
   }
 }
-function feed(el, entries, preserveScroll = false, childId = '') {
+function feed(el, entries, preserveScroll = false, childId = '', custom) {
   if (!feedEntries.has(el)) messageSizes.observe(el)
   const view = timelineView(el)
-  const key = draftKey('timeline:' + (childId || (project.lead?.active ? project.lead.conversation : '')))
+  const key = draftKey('timeline:' + (custom?.scope || childId || (project.lead?.active ? project.lead.conversation : '')))
   const sameView = view.key === key
   const previous = sameView ? feedEntries.get(el) || new Map() : new Map()
   const next = new Map()
@@ -916,7 +933,7 @@ function feed(el, entries, preserveScroll = false, childId = '') {
     if (item && message.kind === 'activity' && before.message.kind === 'activity') {
       updateActivityEntry(item, message.activity, before.message.activity, Boolean(message.exchange && !message.threadId))
     } else if (!item || needsUpdate(message, before.message)) {
-      const replacement = feedEntry(message,childId)
+      const replacement = custom ? custom.render(message) : feedEntry(message,childId)
       if (item?.contains(document.activeElement)) focus = matchingControl(replacement,document.activeElement)
       if (item === cursor) cursor = item.nextElementSibling
       item?.remove()
@@ -976,6 +993,7 @@ function composer(el, id = '') {
             : managed ? `<button type="button" class="mode cli-choice" data-action="cli-settings" aria-label="${translate("设置成员模型")}" aria-haspopup="dialog"></button>
                <button type="button" class="send-option member-stop" data-action="stop-member" hidden>${translate("停止")}</button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
+          ${main ? `<button type="button" class="discussion-open" data-action="discussion-open" hidden>${translate("一起讨论")}</button>` : ''}
           ${lead ? leadUI.draft.tools : ''}
           ${coordinator ? `<button class="send-option steer" type="submit" value="steer" title="${translate("立即补充到 Codex 当前轮 · Ctrl + Enter")}">${translate("插话")}</button>
             <button class="send-option explicit-queue" type="submit" value="queue" title="${translate("按序排队，等当前轮结束再发送")}">${translate("排队")}</button>` : ''}
@@ -995,6 +1013,8 @@ function composer(el, id = '') {
     : managed ? (thread.lastDelivery === 'running' ? translate("直接留言，当前轮结束后发送…") : thread.execution === 'workspace' ? translate("与成员对话，继续使用原工作副本…") : thread.execution === 'research' ? translate("继续调研原提交，只读，不运行测试…") : translate("直接发给这个成员，仅在此会话显示…"))
     : sessionId ? translate("发给 {0}，可粘贴图片…", providerName) : translate("写给这个子会话，可粘贴图片…")
   const form = area.form
+  const discussionButton=form.querySelector('[data-action=discussion-open]')
+  if (discussionButton) discussionButton.hidden=!(discussionUI && project.discussion)
   const pictureKey = lead ? key+':pictures:'+JSON.stringify([project.coordinator?.id,lead.provider,lead.profileId,lead.model]) : key
   const previousPictures = form.dataset.pictureDraft
   form.dataset.draft = key
@@ -2104,6 +2124,24 @@ async function handle(action, el) {
       }
       break
     case 'project-new': projectForm(); break
+    case 'discussion-open': {
+      if (!project?.discussion || !discussionUI) break
+      const block=discussionUI.getDiscussionBlock(project)
+      if (block && !project.discussion.entries.length) {
+        dialog(translate("一起讨论"),`<p>${translate(block.reason)}</p>
+          ${block.action?`<button type="button" class="secondary" data-action="${block.action}">${translate(block.label)}</button>`:''}`)
+        break
+      }
+      discussionProject=project.id
+      render()
+      discussionView.focus()
+      break
+    }
+    case 'discussion-exit':
+      discussionProject=undefined
+      render()
+      $('#write textarea')?.focus()
+      break
     case 'invite-member': inviteDialog(project,{dialog,modal,change,select,esc,notify,restoreCoordinator,hostCoordinator}); break
     case 'edit': projectForm(id ? state.projects.find(p => p.id === id) : project); break
     case 'project': select(id); break

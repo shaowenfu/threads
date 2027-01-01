@@ -19,7 +19,7 @@ type Input = {
   imageRef?:{turnId:string; itemId:string; index:number}
 }
 type Item = {
-  id:string; type:string; clientId?:string; phase?:string; text?:string
+  id:string; type:string; clientId?:string; clientUserMessageId?:string; phase?:string; text?:string
   content?:Input[]; startedAtMs?:number; completedAtMs?:number
 }
 type Turn = TurnInfo & {items:Item[]}
@@ -160,7 +160,8 @@ function visible(turn:Turn, binding:Binding):ChatTurn {
     if (!item.id) continue
     const id = createHash('sha256').update(JSON.stringify([binding.projectId,binding.sessionId,turn.id,item.id])).digest('hex')
     if (item.type === 'userMessage') {
-      if (item.clientId) clients.push(item.clientId)
+      const clientId=item.clientId ?? item.clientUserMessageId
+      if (clientId) clients.push(clientId)
       const content = item.content ?? []
       const text = content.filter(c => c.type === 'text').map(c => c.text).join('\n')
       const attachments:Attachment[] = []
@@ -174,7 +175,7 @@ function visible(turn:Turn, binding:Binding):ChatTurn {
             localPath:part.type === 'localImage' ? part.path : undefined})
         }
       }
-      if (text || attachments.length) entries.push({id,kind:'prompt',text,attachments,clientId:item.clientId,
+      if (text || attachments.length) entries.push({id,kind:'prompt',text,attachments,clientId,
         createdAt:item.startedAtMs ?? (turn.startedAt ?? 0)*1000})
     } else if (item.type === 'imageGeneration') {
       generated.push({type:'generated',turnId:turn.id,itemId:item.id,index:0})

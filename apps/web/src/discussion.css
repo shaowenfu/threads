@@ -1,0 +1,43 @@
+#center[data-discussion] > :not(#discussion) { display: none }
+#discussion { display: flex; flex-direction: column; flex: 1; min-height: 0; width: min(100%, 860px); margin-inline: auto }
+#discussion [hidden], #discussion[hidden], #write [data-action=discussion-open][hidden] { display: none }
+.discussion-header { display: block; padding: 9px 0; border-bottom: 1px solid var(--line) }
+.discussion-heading, .discussion-participants { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; min-width: 0 }
+.discussion-heading { margin-bottom: 5px }
+.discussion-heading button { margin-inline-start: auto; white-space: nowrap; padding: 4px 9px }
+.discussion-heading #discussion-status { flex: 1 1 90px; margin: 0 }
+.discussion-recovery { margin-top: 5px }
+.discussion-heading h2 { font-size: 16px; font-weight: 650 }
+.discussion-heading button, .discussion-participants { font-size: 13px }
+.discussion-participants span { font-weight: 580; white-space: nowrap }
+.discussion-participants select { max-width: 100%; min-width: 0; flex: 0 1 auto; margin: 0; cursor: pointer; font: inherit; padding: 2px 6px; border-radius: 6px; color: var(--ink); background: var(--soft); border: 1px solid var(--line) }
+.discussion-participants select:disabled { cursor: default; opacity: 1; appearance: none; color: var(--low); background: none; border-color: transparent; padding-inline: 0 }
+.discussion-entry.reply .entry-meta strong { display: inline-flex; align-items: center; gap: 5px }
+.discussion-entry.reply .entry-meta strong::before { content: ""; width: 6px; height: 6px; background: var(--accent); border-radius: 50% }
+.discussion-entry[data-entry-kind=antigravity] .entry-meta strong::before { background: #14a382 }
+.discussion-scope, #discussion-status, .discussion-empty { font-size: 12px; line-height: 1.5; color: var(--low) }
+.discussion-scope, #discussion-status { margin-top: 4px }
+#discussion-status { color: var(--accent); overflow-wrap: anywhere }
+#discussion[data-phase=paused] #discussion-status, #discussion-error { color: var(--brief-alert) }
+.discussion-empty { margin-top: 12px }
+.discussion-entry .entry-meta { flex-wrap: wrap; font-size: 11px }
+.discussion-copy { width: 23px; height: 23px; color: var(--low) }
+.discussion-copy svg { width: 13px; height: 13px }
+.discussion-tag { background: var(--soft); border-radius: 4px; padding: 1px 4px }
+.discussion-tag.late { color: var(--brief-alert); background: var(--brief-alert-bg) }
+.discussion-composer { flex: none; margin-top: 6px }
+.discussion-composer .discussion-tools { flex-wrap: wrap; gap: 5px }
+.discussion-tools button { font-size: 12px }
+.discussion-tools .send { color: white; margin-inline-start: auto }
+.discussion-shortcuts { display: flex; flex-wrap: wrap; gap: 4px }
+.discussion-shortcuts button { padding: 1px 5px; color: var(--accent); font-size: 11px }
+#discussion-error { font-size: 12px; margin: 0 }
+#discussion-error:not(:empty) { margin: 3px 0 }
+#write .discussion-open { white-space: nowrap; color: var(--accent); font-size: 12px; padding-inline: 6px }
+@media (max-width: 530px) {
+  #write .tools:has(.discussion-open:not([hidden])) { flex-wrap: wrap }
+  .discussion-header { padding-top: 6px }
+  .discussion-heading #discussion-status { order: 2; flex-basis: 100% }
+  .discussion-heading button { white-space: normal }
+  .discussion-participants { gap: 2px 8px }
+}

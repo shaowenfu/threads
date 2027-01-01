@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/lead-goals.css">
   <link rel="stylesheet" href="/lead-work.css">
   <link rel="stylesheet" href="/lead-sources.css">
+  <link rel="stylesheet" href="/discussion.css">
   <script defer src="/vendor/marked.js"></script>
   <script defer src="/vendor/purify.js"></script>
   <script defer src="/vendor/highlight.js"></script>
@@ -78,6 +79,38 @@
         <div id="coordinator-setup" hidden></div>
         <section id="timeline" class="timeline" aria-label="Coordinator 记录" data-i18n-aria-label="Coordinator 记录" aria-live="polite"></section>
         <div id="write"></div>
+        <section id="discussion" aria-labelledby="discussion-title" hidden>
+          <header class="discussion-header">
+            <div class="discussion-heading">
+              <h2 id="discussion-title" data-i18n="一起讨论">一起讨论</h2>
+              <p id="discussion-status" role="status"></p>
+              <button type="button" class="secondary" data-action="discussion-exit" data-discussion-action="exit" data-i18n="返回普通主对话">返回普通主对话</button>
+            </div>
+            <label class="discussion-participants" for="discussion-member">
+              <span>Codex Desktop → Antigravity</span>
+              <select id="discussion-member" aria-label="选择 Antigravity 会话" data-i18n-aria-label="选择 Antigravity 会话"></select>
+            </label>
+            <p class="discussion-scope" data-i18n="两人都能看到这里的新消息。私聊和附件不转发，原会话仍保留各自的记忆。">两人都能看到这里的新消息。私聊和附件不转发，原会话仍保留各自的记忆。</p>
+            <button type="button" class="secondary discussion-recovery" hidden></button>
+          </header>
+          <p class="discussion-empty" data-i18n="写下你希望两位参与者一起讨论的问题。">写下你希望两位参与者一起讨论的问题。</p>
+          <section id="discussion-timeline" class="timeline" aria-label="公开讨论记录" data-i18n-aria-label="公开讨论记录" aria-live="polite"></section>
+          <form class="composer discussion-composer" data-discussion-composer>
+            <textarea rows="2" maxlength="32000" aria-label="公开讨论消息" data-i18n-aria-label="公开讨论消息" aria-describedby="discussion-status"></textarea>
+            <div class="discussion-shortcuts" hidden>
+              <button type="button" data-discussion-shortcut="execute" data-i18n="按刚才方案做">按刚才方案做</button>
+              <button type="button" data-i18n="讨论一轮后直接做">讨论一轮后直接做</button>
+            </div>
+            <p id="discussion-error" role="alert"></p>
+            <div class="tools discussion-tools">
+              <button type="button" class="secondary" data-discussion-action="continue" data-i18n="再讨论一轮" hidden>再讨论一轮</button>
+              <button type="button" class="secondary" data-discussion-action="skip" data-i18n="跳过待回复者" hidden>跳过待回复者</button>
+              <button type="button" class="secondary" data-discussion-action="stop" data-i18n="停止本轮" hidden>停止本轮</button>
+              <button type="button" class="secondary" data-discussion-action="resume" data-i18n="发送排队补充" hidden>发送排队补充</button>
+              <button type="submit" class="send queue" disabled data-i18n="发送讨论">发送讨论</button>
+            </div>
+          </form>
+        </section>
       </div>
     </main>
     <div class="splitter" data-side="right" role="separator" tabindex="0" aria-orientation="vertical"

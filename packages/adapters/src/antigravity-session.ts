@@ -161,7 +161,7 @@ type TranscriptLine = {
   truncated_fields?: string[]
 }
 
-function readFullTranscriptStep(transcriptPath: string, stepIndex: number): string | null {
+function readFullTranscriptStep(transcriptPath: string, stepIndex: number, requireComplete = false): string | null {
   const fullPath = join(dirname(transcriptPath), 'transcript_full.jsonl')
   if (!existsSync(fullPath)) return null
   const lines = readFileSync(fullPath, 'utf8').split('\n')
@@ -172,7 +172,8 @@ function readFullTranscriptStep(transcriptPath: string, stepIndex: number): stri
       const parsed = JSON.parse(raw) as TranscriptLine
       if (parsed.step_index === stepIndex && parsed.type === 'PLANNER_RESPONSE' &&
         !parsed.tool_calls?.length && typeof parsed.content === 'string') {
-        return parsed.content.trim()
+        if (!requireComplete) return parsed.content.trim()
+        return parsed.truncated_fields?.includes('content') ? null : parsed.content
       }
     } catch {
       // Ignore malformed trailing line if still flushing.
@@ -183,7 +184,7 @@ function readFullTranscriptStep(transcriptPath: string, stepIndex: number): stri
 
 // Stop can race with the next request. Walk back to the latest input and
 // distinguish a matching but unfinished turn from an unrelated one.
-function matchingTurn(path: string, messageId: string, groupPromptDigest?: string): {final?: TranscriptLine} | null {
+function matchingTurn(path: string, messageId: string): {final?: TranscriptLine} | null {
   if (!path || !messageId || !existsSync(path)) return null
   const lines = readFileSync(path, 'utf8').split('\n')
   let final: TranscriptLine | undefined
@@ -195,17 +196,52 @@ function matchingTurn(path: string, messageId: string, groupPromptDigest?: strin
     if (entry?.type === 'PLANNER_RESPONSE') final ??= entry
     if (entry?.type !== 'USER_INPUT' && entry?.type !== 'SYSTEM_MESSAGE') continue
     const id = typeof entry.content === 'string' ? threadsMessageId(entry.content) : undefined
-    if (entry.type === 'SYSTEM_MESSAGE') {
-      // A group reply must originate in a native user turn. An injected
-      // system message may merge into someone else's active conversation.
-      if (groupPromptDigest) return null
-      if (!id) continue
-    }
-    if (id !== messageId || (groupPromptDigest &&
-      (typeof entry.content !== 'string' || antigravityGroupPromptDigest(entry.content) !== groupPromptDigest))) return null
+    if (entry.type === 'SYSTEM_MESSAGE' && !id) continue
+    if (id !== messageId) return null
     return {final}
   }
   return null
+}
+
+// A native group turn can contain several input records. Inspect its whole
+// input block, stopping at the preceding completed reply so a later private
+// Stop cannot claim an earlier group request.
+function matchingGroupTurn(path: string, messageId: string, digest: string): {final?: TranscriptLine; mixed: boolean} | null {
+  if (!existsSync(path)) return null
+  let final: TranscriptLine | undefined
+  let inputs = 0
+  let found = false
+  let changed = false
+  const lines = readFileSync(path, 'utf8').split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trim()) continue
+    let entry: TranscriptLine
+    try { entry = JSON.parse(lines[i]) }
+    catch { return null }
+    if (entry?.type === 'PLANNER_RESPONSE') {
+      if (!inputs) final ??= entry
+      else if (!entry.tool_calls?.length && typeof entry.content === 'string' && entry.content.trim()) break
+      continue
+    }
+    if (entry?.type !== 'USER_INPUT' && entry?.type !== 'SYSTEM_MESSAGE') continue
+    inputs++
+    if (entry.type !== 'USER_INPUT' || typeof entry.content !== 'string' || threadsMessageId(entry.content) !== messageId) continue
+    found = true
+    changed ||= !!entry.truncated_fields?.includes('content') || antigravityGroupPromptDigest(entry.content) !== digest
+  }
+  return found ? {final, mixed: changed || inputs !== 1} : null
+}
+
+function groupFinalText(path: string, final?: TranscriptLine): {reply?: string; limit?: true} {
+  if (!final || final.tool_calls?.length) return {}
+  let reply = typeof final.content === 'string' ? final.content : ''
+  if (final.truncated_fields?.includes('content')) {
+    const complete = typeof final.step_index === 'number' && readFullTranscriptStep(path, final.step_index, true)
+    if (!complete) return {limit:true}
+    reply = complete
+  }
+  if (reply.length > 32_000 || Buffer.byteLength(reply) > 120_000) return {limit:true}
+  return reply.trim() ? {reply} : {}
 }
 
 function finalText(path: string, final?: TranscriptLine): string | null {
@@ -309,18 +345,34 @@ export async function handleAntigravityStopHook(
         typeof pending.groupPromptDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(pending.groupPromptDigest)))) return {}
 
     if (!event.transcriptPath) return {}
-    const turn = matchingTurn(event.transcriptPath, pending.messageId, pending.groupReplyId ? pending.groupPromptDigest : undefined)
-    if (!turn) return {}
-    const failed = event.error || event.terminationReason === 'ERROR' || event.terminationReason === 'USER_CANCELED'
-    const reply = failed ? null : finalText(event.transcriptPath, turn.final)
-    if (!reply && !failed) return {}
-    await callRpc(socketPath, 'antigravity/reply', {
+    const receipt = {
       sessionId: event.conversationId,
       messageId: pending.messageId,
       projectId: projectId ?? pending.projectId,
       groupReplyId: pending.groupReplyId,
+    }
+    const reason = event.terminationReason ?? 'NO_TOOL_CALL'
+    const failed = event.error || reason === 'ERROR' || reason === 'USER_CANCELED'
+    if (pending.groupReplyId && pending.groupPromptDigest) {
+      const turn = matchingGroupTurn(event.transcriptPath, pending.messageId, pending.groupPromptDigest)
+      if (!turn) return {}
+      const result = turn.mixed || failed ? {} : groupFinalText(event.transcriptPath, turn.final)
+      if (turn.mixed || result.limit) {
+        await callRpc(socketPath, 'antigravity/reply', {...receipt, discussionError:turn.mixed?'mixed':'limit'})
+      } else if (result.reply || failed) {
+        await callRpc(socketPath, 'antigravity/reply', {...receipt, reply:result.reply,
+          terminationReason:reason==='ERROR' || reason==='USER_CANCELED' ? reason : 'NO_TOOL_CALL',
+          error:event.error?'AG_ERROR':undefined})
+      }
+      return {}
+    }
+    const turn = matchingTurn(event.transcriptPath, pending.messageId)
+    if (!turn) return {}
+    const reply = failed ? null : finalText(event.transcriptPath, turn.final)
+    if (!reply && !failed) return {}
+    await callRpc(socketPath, 'antigravity/reply', {...receipt,
       reply: reply ?? undefined,
-      terminationReason: event.terminationReason ?? 'NO_TOOL_CALL',
+      terminationReason: reason,
       error: event.error ? 'AG_ERROR' : undefined,
     })
   } catch {

@@ -1,3 +1,4 @@
+import {antigravityGroupPromptDigest,formatThreadsPrompt} from '../../../packages/protocol/src/antigravity.ts'
 import {desktopLookup} from './desktop-lookup.ts'
 import {managedLeads} from './managed-lead.ts'
 import {createLeadRuntime} from './lead-runtime.ts'
@@ -18,7 +19,7 @@ import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {WorkbenchError, lockWorkbenchServer, openWorkbench, prepareWorkbenchHome, readRequest, type Delivery} from './workbench-store.ts'
-import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, projectSession, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
+import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, inspectDiscussionReply, projectSession, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history,idleBoundary} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
@@ -31,6 +32,8 @@ const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/discussion.js', ['discussion.js','text/javascript; charset=utf-8']],
+  ['/discussion.css', ['discussion.css','text/css; charset=utf-8']],
   ['/localization.js', ['localization.js', 'text/javascript; charset=utf-8']],
   ['/locale-en.js', ['locale-en.js', 'text/javascript; charset=utf-8']],
   ['/compose-images.js', ['compose-images.js', 'text/javascript; charset=utf-8']],
@@ -260,20 +263,32 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       if (projectId && (params.projectId!==undefined && projectId!==params.projectId ||
           !await antigravitySession(d.projectId,d.sessionId,projectId).catch(()=>null))) return ignore
       if (closed || store.childDelivery(d.sessionId)?.messageId!==d.messageId) return ignore
-      if (pending) return {messageId:d.messageId,projectId}
+      const group=store.discussion.step(d.messageId)
+      if (pending) return {messageId:d.messageId,projectId,...group?{groupReplyId:d.messageId,
+        groupPromptDigest:antigravityGroupPromptDigest(formatThreadsPrompt(d.messageId,'discussion',store.outgoing(d.messageId)))}:{}}
+      if (group && params.groupReplyId!==d.messageId) return ignore
+      if (group && (params.discussionError==='mixed' || params.discussionError==='limit')) {
+        const updated=store.update(d,{delivery:'unknown',discussionReason:params.discussionError})
+        if(updated) changed()
+        return {updated}
+      }
       const cancelled = params.terminationReason === 'USER_CANCELED'
       const failed = cancelled || params.error || params.terminationReason === 'ERROR'
-      const reply = typeof params.reply === 'string' ? params.reply.trim() : ''
+      const reply = typeof params.reply === 'string' && params.reply.trim() ? params.reply : ''
       if (!failed && !reply) return {updated:false}
       const updated = store.update(d, cancelled ? {delivery:'cancelled'} : failed
         ? {delivery:'failed',error:'Antigravity 已停止，请在原会话查看详情。'}
         : {delivery:'answered',reply})
-      if (updated) changed()
+      if (updated) {
+        changed()
+        if(group) wakeDiscussion()
+      }
       return {updated}
     }
     // Ordinary Stop events never enqueue another turn. Only an explicit
     // child report is eligible, and its destination comes from the binding.
     if (method === 'threads/sendToCoordinator') {
+      if (store.discussion.inTurn(String(params.sessionId))) throw new WorkbenchError(409,'讨论期间请直接在本轮回复。')
       const result = store.report(params)
       if (result.changed) changed()
       return {messageId:result.id}
@@ -285,6 +300,9 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
     if (method !== 'threads/capabilities') store.requireBridgeOwner(coordinatorId)
+    if (store.discussion.inTurn(coordinatorId) && (method.startsWith('team/') || method==='threads/sendToThread')) {
+      throw new WorkbenchError(409,'本轮讨论由工作台协调，请直接回复。')
+    }
     if (method==='threads/context') return store.brief.context(params)
     if (method==='team/publish' || method==='team/plan') {
       const result=method==='team/plan'?store.brief.plan(params):store.brief.publish(params)
@@ -357,9 +375,12 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     inFlight.add(d.messageId)
     changed()
     try {
-      const hint=store.brief.plans.instruction(d.projectId,d.sessionId)
+      const hint=store.discussion.step(d.messageId)?'':store.brief.plans.instruction(d.projectId,d.sessionId)
       const queueId = await submit(rpc,d.sessionId,d.messageId,hint+text)
-      if (!closed && store.update(d,{delivery:'queued',queueId})) return 'queued'
+      if (!closed && store.update(d,{delivery:'queued',queueId})) {
+        if(store.discussion.step(d.messageId)) wakeDiscussion(600)
+        return 'queued'
+      }
     } catch (error) {
       if (!closed && error instanceof WorkbenchError && error.status === 502) {
         store.update(d,{delivery:'failed',error:'Codex 未接受此消息，请检查原会话和版本。'})
@@ -429,6 +450,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
         if (!closed) store.update(d,{delivery:'queued',queueId})
         return
       }
+      if (store.discussion.step(d.messageId)) sender='discussion'
       if (peer) await claude.send(peer,d.messageId,text,sender)
       else await antigravity.send(d.sessionId,d.messageId,text,sender,store.directory.target(d.sessionId))
       if (!closed) store.update(d,{delivery:peer ? 'sent' : 'running'})
@@ -465,7 +487,9 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       }
       const peer = d.provider === 'claude' ? claude.session(store.location(d.projectId),d.sessionId) : undefined
       const session = d.provider === 'claude' ? peer : await antigravitySession(d.projectId,d.sessionId).catch(()=>null)
-      if (closed || session?.id !== d.sessionId || session.status !== 'idle') return
+      if (closed) return
+      if (store.discussion.delay(d,session?.id!==d.sessionId?'offline':session.status!=='idle'?'busy':undefined)) changed()
+      if (session?.id !== d.sessionId || session.status !== 'idle') return
       const claimed = store.claim(d,runtime.readyToDispatch)
       if (claimed) await dispatchChild(claimed,claimed.assigned?'coordinator':'user',peer)
     } finally { polling.delete(d.sessionId) }
@@ -485,6 +509,18 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     const route=store.lead.control.route(project)
     if(route?.owner===item.owner && route.role==='coordinator' && route.version===item.version) return item.notice
     mirrorWarnings.delete(project)
+  }
+  // Move to the next speaker promptly. Idle or disconnected clients stay
+  // on the ordinary recovery interval and never receive a second send.
+  let discussionTimer:NodeJS.Timeout|undefined
+  function wakeDiscussion(ms=30) {
+    if(closed) return
+    if(discussionTimer && ms>30) return
+    clearTimeout(discussionTimer)
+    discussionTimer=setTimeout(()=>{
+      discussionTimer=undefined
+      void reconcile().catch(()=>{})
+    },ms).unref()
   }
   let lastRead = 0
   async function reconcile() {
@@ -531,6 +567,12 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
             continue
           }
           if (d.delivery === 'scheduled') {
+            if (store.discussion.step(d.messageId)) {
+              const idle=await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId).catch(()=>null)
+              if(closed) return
+              if(store.discussion.delay(d,idle?undefined:idle===null?'offline':'busy')) changed()
+              if(!idle) continue
+            }
             const claimed = store.claim(d)
             if (claimed) {
               await submitCoordinator(rpc,claimed,store.outgoing(d.messageId))
@@ -550,6 +592,25 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
             const header = `[Threads · ${author} 子会话 ${report.threadId} 主动来信，非用户指令]`
             await submitCoordinator(rpc,{...d,delivery:'sending'},header+'\n'+report.text,true)
             if (!closed) changed()
+            continue
+          }
+          if (store.discussion.step(d.messageId)) {
+            const expectedText=store.outgoing(d.messageId)
+            const result=await inspectDiscussionReply(rpc,{...d,expectedText,marker:expectedText.split('\n',1)[0]}).catch(()=>undefined)
+            if (closed || !result) continue
+            const {turnId}=result
+            if (result.status==='answered') {
+              const reply=result.reply
+              const tooLong=reply.length>32_000 || Buffer.byteLength(reply)>120_000
+              if(store.update(d,tooLong?{delivery:'unknown',turnId,discussionReason:'limit'}:{delivery:'answered',turnId,reply})) {
+                changed()
+                wakeDiscussion()
+              }
+            } else if(result.status==='ambiguous' || result.status==='failed') {
+              if(store.update(d,result.status==='ambiguous'?{delivery:'unknown',turnId,discussionReason:'mixed'}:{delivery:'failed',turnId})) changed()
+            } else if(Date.now()-d.createdAt>120_000 && await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId).catch(()=>false)) {
+              if(!closed && store.update(d,{delivery:'unknown',turnId})) changed()
+            } else if(!closed && turnId && d.delivery!=='running' && store.update(d,{delivery:'running',turnId})) changed()
             continue
           }
           const native=store.leadId(d.projectId,d.sessionId)
@@ -586,6 +647,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       })
     } catch {
       // Retry observation only. A lost queue receipt must never cause another submission.
+      if(!closed) for(const d of pending) if(d.delivery==='scheduled' && store.discussion.delay(d,'offline')) changed()
     } finally { checking = false }
   }
   const activityMonitor = setInterval(captureProgress,1000)
@@ -640,6 +702,11 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       try { return await result } finally { clones.delete(request.requestId) }
     }
     if (action.type==='createCoordinator') return leads.create(action.projectId,request)
+    if (action.type==='discussion') {
+      const result=store.action(request)
+      if (result.changed) void reconcile().catch(()=>{})
+      return result
+    }
     if (action.type==='mapSessionDirectory') {
       const s=await antigravity.session(action.sessionId,action.nativeProjectId)
       if (!s) throw new WorkbenchError(409,'未找到可用的 Antigravity 会话。')
@@ -685,6 +752,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
         stopMember:()=>cli.cancel({coordinatorId:owner.id,messageId:action.messageId})})
     }
     if (action.type === 'cancelCoordinator') {
+      if (store.discussion.step(action.messageId)) throw new WorkbenchError(409,'请使用「停止本轮」结束讨论。')
       const d = store.pending().find(row => row.messageId === action.messageId && row.projectId === action.projectId)
       if (d?.delivery === 'waiting' || d?.delivery === 'scheduled') return store.action(request)
       if (!d || d.delivery !== 'queued' || !await connectDesktop(socketPath,rpc => withdraw(rpc,d))) {
@@ -712,7 +780,9 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       let steerTurn:string|undefined
       let queuedInstead=false
       if (action.type==='sendCoordinator') {
-        const automatic=action.mode==='auto' && store.brief.plans.mode(action.projectId)==='create'
+        const talking=store.discussion.inTurn(session.id)
+        if(talking && action.mode==='steer') throw new WorkbenchError(409,'讨论发言中，请排队发送私聊。')
+        const automatic=!talking && action.mode==='auto' && store.brief.plans.mode(action.projectId)==='create'
         if (action.mode==='steer' || automatic) {
           try {
             if (!native) throw new WorkbenchError(409,'当前没有进行中的对话')
@@ -878,7 +948,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
                 return names?{...turn,attachments:media.turnAttachments(p.id,turn.id,names)}:turn
               })
             }
-            return {...p,coordinationVersion:5,residentDispatch:true,projectBackground:true,
+            return {...p,coordinationVersion:5,residentDispatch:true,projectBackground:true,discussion:store.discussion.view(p.id),
               historyNotice:historyNotice(p.id),handoffCheck:store.lead.control.pendingCheck(p.id),...view}
           }),antigravityConnected:antigravity.connected()})
         return
@@ -941,6 +1011,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     cli.close()
     claude.close()
     antigravity.close()
+    clearTimeout(discussionTimer)
     clearInterval(monitor)
     clearInterval(activityMonitor)
     clearInterval(heartbeat)

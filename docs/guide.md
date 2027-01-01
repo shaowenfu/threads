@@ -283,6 +283,16 @@ An invitation alone does not authorize dispatch. In the custom Coordinator setti
 
 After restart, reconnect the Coordinator account before its scheduled assignments can leave the local queue. Revoking permission cancels unsent assignments for that binding while preserving direct chats. Revising a requirement withdraws affected desktop assignments still waiting locally. For uncertain delivery, check the original session before closing the receipt or retrying.
 
+### Discuss together
+
+Use an existing Codex Desktop conversation as Coordinator. Invite an Antigravity conversation in the same folder. Choose **Discuss together** in the middle pane. If there is more than one candidate, select the exact conversation. Keep the Antigravity connector and Stop hook on the same version as the workbench.
+
+1. Ask a question. Codex replies, then Antigravity reads your original text and Codex’s public answer and replies once. Both clients use their own accounts. The round ends there.
+2. Type a follow-up or click **Discuss one more round**. Codex reads the latest public feedback first. Text sent during a round is saved for the next round. You can return to the regular chat or use the right-hand chat at any time.
+3. Skip a waiting participant or stop the round to withdraw unsent steps. An in-flight turn may still finish. Late answers stay with the original round. Resume queued notes explicitly or ask a new question to leave the old notes unsent.
+
+Only public text entered here and public answers are forwarded. Each client retains its native memory and may mention it in its reply. Private conversations, progress updates, attachments and tool logs are excluded from forwarding. When a private input mixes with a public turn, Threads pauses sharing. If the original client disconnects, queued steps wait for the same session. Check the original client if delivery is uncertain. Oversized public context pauses the round before a partial prompt can be sent.
+
 ### Connect an existing Antigravity conversation
 
 Keep the same workbench running on port 4317. Use **Invite** in the right pane to find or verify an Antigravity conversation by its exact ID. To bind an existing child thread, open its mode button below the input. Binding alone sends nothing. The right input sends to the selected idle conversation using its account and quota. While busy or disconnected, messages wait in the workbench queue for the same conversation. Click the mode button to unbind.

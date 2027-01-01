@@ -54,6 +54,8 @@ npm start
 
 打开右栏「邀请」，可同时查找 Codex Desktop、Claude Desktop 和 Antigravity 的已有会话。结果按工作目录分组。同名会话请核对完整编号，其他目录下的会话可定位到所属项目。[邀请常驻桌面成员](docs/guide.zh-CN.md#邀请常驻桌面成员)
 
+由 Codex Desktop 主持，邀请 Antigravity 后，在中栏选**一起讨论**。你说一句，Codex 先答，Antigravity 读完问题和答复后再答，然后等你接话。[讨论和私聊的区别](docs/guide.zh-CN.md#一起讨论)
+
 自建 Coordinator 使用单独连接的模型账号。Claude Code CLI 成员可为下一轮选择 `MiniMax-M4` 等预设，是否可用取决于已配置的账号或网关。请到对应服务核对权限、额度和模型可用性。[模型及网关配置](docs/guide.zh-CN.md#由-coordinator-向-claude-code-cli-派发评审)
 
 ## 数据与权限

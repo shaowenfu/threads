@@ -118,36 +118,85 @@ test('explicit native project queries constrain a legacy sidecar without claimin
   assert.deepEqual(legacy.sent.map(args => args[2]), [a.id])
 })
 
-test('Antigravity group Stop only returns replies for the matching clean native input', async t => {
-  const file = join(workspace(t), 'transcript.jsonl')
+function groupStop(t) {
+  const folder = workspace(t)
+  const file = join(folder, 'transcript.jsonl')
+  const full = join(folder, 'transcript_full.jsonl')
   const sessionId = randomUUID()
   const messageId = randomUUID()
+  const projectId = 'native-project'
   const input = {type:'USER_INPUT', content:'[Threads message:' + messageId + ' from:user]\ngroup question'}
   const final = {type:'PLANNER_RESPONSE', content:'matching response'}
-  const received = []
-  const stop = (lines, projectId = 'native-project') => {
+  const receipt = {sessionId,messageId,projectId,groupReplyId:messageId}
+  async function stop(lines, {group=true,...event}={}) {
+    const received = []
     writeFileSync(file, lines.map(line => JSON.stringify(line)).join('\n'))
-    return handleAntigravityStopHook({conversationId:sessionId,projectId,transcriptPath:file},{
-      projectId:'native-project',
+    await handleAntigravityStopHook({conversationId:sessionId,projectId,transcriptPath:file,...event},{
+      projectId,
       callRpc:async (_socket, method, params) => {
         if (method === 'antigravity/pendingForSession') return {
-          messageId, projectId:'native-project', groupReplyId:messageId,
-          groupPromptDigest:antigravityGroupPromptDigest(input.content),
+          messageId, projectId, ...group?{groupReplyId:messageId,groupPromptDigest:antigravityGroupPromptDigest(input.content)}:{},
         }
+        assert.equal(method,'antigravity/reply')
         received.push(params)
         return {updated:true}
       },
     })
+    return received
   }
-  await stop([input,{type:'USER_INPUT',content:'private prompt'},final])
-  await stop([{...input,content:input.content + '\nmerged private input'},final])
-  await stop([input,{type:'SYSTEM_MESSAGE',content:'unidentified private input'},final])
-  await stop([{...input,type:'SYSTEM_MESSAGE'},final])
-  await stop([input,final], 'other-project')
-  assert.deepEqual(received, [])
-  await stop([{...input,content:'<USER_REQUEST>\n' + input.content + '\n</USER_REQUEST>'},final])
-  assert.equal(received.length, 1)
-  assert.equal(received[0].groupReplyId, messageId)
-  assert.equal(received[0].projectId, 'native-project')
-  assert.equal(received[0].reply, final.content)
+  return {stop,input,final,receipt,full}
+}
+
+test('Antigravity group Stop acknowledges mixed input without forwarding any private material', async t => {
+  const {stop,input,final,receipt}=groupStop(t)
+  const privateInput={type:'USER_INPUT',content:'private prompt'}
+  const privateSystem={type:'SYSTEM_MESSAGE',content:'private inserted input'}
+  const mixed=[{...receipt,discussionError:'mixed'}]
+  const cases=[
+    [input,privateInput,final],
+    [privateInput,input,final],
+    [{...input,content:input.content+'\nmerged private input'},final],
+    [input,privateSystem,final],
+    [input,{type:'PLANNER_RESPONSE',tool_calls:[{name:'private tool'}]},privateInput,final],
+    [input,input,final],
+    [{...input,truncated_fields:['content']},final],
+  ]
+  for (const lines of cases) {
+    assert.deepEqual(await stop(lines),mixed)
+  }
+  assert.deepEqual(await stop(cases[0],{terminationReason:'ERROR',error:'private credential'}),mixed)
+
+  assert.deepEqual(await stop([privateInput,final]),[])
+  assert.deepEqual(await stop([{...privateInput,content:'Quoted marker\n'+input.content},final]),[])
+  assert.deepEqual(await stop([input,final,privateInput]),[])
+  assert.deepEqual(await stop([input,final,privateInput,{...final,content:'private reply'}]),[])
+  assert.deepEqual(await stop([{...input,type:'SYSTEM_MESSAGE'},final]),[])
+  assert.deepEqual(await stop([input,final],{projectId:'other-project'}),[])
+
+  const clean = await stop([privateInput,final,{...input,content:'<USER_REQUEST>\n'+input.content+'\n</USER_REQUEST>'},
+    {type:'PLANNER_RESPONSE',tool_calls:[{name:'private tool'}]},final])
+  assert.deepEqual(clean,[{...receipt,reply:final.content,terminationReason:'NO_TOOL_CALL',error:undefined}])
+})
+
+test('Antigravity group Stop sends a limit receipt without a reply preview or partial text',async t=>{
+  const {stop,input,final,receipt,full}=groupStop(t)
+  const limit=[{...receipt,discussionError:'limit'}]
+  const preview={...final,step_index:9,content:'private preview',truncated_fields:['content']}
+  assert.deepEqual(await stop([input,preview]),limit)
+  assert.deepEqual(await stop([input,{...final,content:'x'.repeat(32_001)}]),limit)
+
+  const complete='  '+ '完整公开回复。\n' + '保留原格式。  '
+  writeFileSync(full, [
+    {...final,step_index:9,content:'older response with reused step index'},
+    {...final,step_index:9,content:complete,truncated_fields:['content']},
+  ].map(row=>JSON.stringify(row)).join('\n'))
+  assert.deepEqual(await stop([input,preview]),limit)
+  writeFileSync(full,JSON.stringify({...final,step_index:9,content:'x'.repeat(32_001)}))
+  assert.deepEqual(await stop([input,preview]),limit)
+  const direct=await stop([input,{...final,content:'x'.repeat(32_001)}],{group:false})
+  assert.equal(direct[0].reply.length,32_001)
+  assert.equal(direct[0].discussionError,undefined)
+
+  writeFileSync(full,JSON.stringify({...final,step_index:9,content:complete}))
+  assert.deepEqual(await stop([input,preview]),[{...receipt,reply:complete,terminationReason:'NO_TOOL_CALL',error:undefined}])
 })

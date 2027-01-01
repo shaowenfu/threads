@@ -1,3 +1,4 @@
+import {installDiscussions,discussions,readDiscussion,type DiscussionAction} from './discussion-store.ts'
 import {installSessionDirectory,sessionDirectory} from './session-directory.ts'
 import type {ExternalSession} from '../../../packages/protocol/src/antigravity.ts'
 import {installExecution,execution} from './execution.ts'
@@ -34,7 +35,7 @@ export type Delivery = {
   queueId:string|null; turnId:string|null
 }
 export type DeliveryUpdate = {
-  delivery:Delivery['delivery']; queueId?:string; turnId?:string; reply?:string; error?:string
+  delivery:Delivery['delivery']; discussionReason?:'unknown'|'mixed'|'limit'; queueId?:string; turnId?:string; reply?:string; error?:string
 }
 
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number;
@@ -51,7 +52,7 @@ export type Message = {
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
-type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string;userSettings?:boolean}
+type Action = DiscussionAction | {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string;userSettings?:boolean}
   | {type:'sendMemberChat';projectId:string;threadId:string;sessionId:string;text:string;questionId?:string}
   | {type:'withdrawMemberChat';projectId:string;messageId:string}
   | {type:'resolveMemberChat';projectId:string;threadId:string;sessionId:string;messageId:string;confirmed:true}
@@ -139,6 +140,7 @@ function desktopProvider(value:unknown):ChildProvider {
 
 function readAction(input: Record<string, unknown>): Action {
   const type = input.type
+  if (type==='discussion') return readDiscussion(input)
   const pictures = input.pictures === undefined ? undefined : pictureInputs(input.pictures)
   if (input.pictures !== undefined && (!(type === 'message' && input.threadId || type === 'sendThread') || !pictures)) {
     throw new WorkbenchError(400,'子会话每次最多粘贴 4 张有效的 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。每张最长边 8192 像素，总像素不超过 16777216。')
@@ -453,6 +455,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
         db.exec('ALTER TABLE cli_members ADD COLUMN user_settings INTEGER NOT NULL DEFAULT 0 CHECK(user_settings IN (0,1))')
       }
       installSessionDirectory(db)
+      installDiscussions(db)
       installBrief(db)
       installExecution(db)
       installLifecycle(db)
@@ -468,6 +471,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
   }
 
   const directory=sessionDirectory(db,localEnvironment)
+  const discussion=discussions(db)
   const runs=execution(db,home)
   const brief = projectBrief(db,transaction,home)
   const findProject = db.prepare('SELECT path,name FROM projects WHERE id = ?')
@@ -495,7 +499,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
   // Even if a native turn becomes visible after a role switch, a known
   // resident delivery and all of its tool activity stay in the right pane.
   const memberTurn = db.prepare(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
-    WHERE m.thread_id IS NOT NULL AND d.provider='codex-desktop' AND m.project_id=? AND d.session_id=?
+    WHERE (m.thread_id IS NOT NULL AND d.provider='codex-desktop' OR d.source='discussion') AND m.project_id=? AND d.session_id=?
       AND (d.turn_id=? OR d.message_id IN (SELECT value FROM json_each(?)))`)
   const matchSteer = db.prepare(`SELECT d.message_id AS id FROM deliveries d JOIN messages m ON m.id=d.message_id
     WHERE d.source='steer' AND d.message_id=? AND d.turn_id=? AND d.session_id=? AND m.project_id=?`)
@@ -738,6 +742,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
     }
     const projectId = action.projectId
     if (action.type==='deleteProject') return deleteProject(projectId,action.name)
+    if (action.type==='discussion') return discussion.apply(action,requestId)
     const pathNow = location(projectId)
     if (action.type==='createCoordinator') {
       if (!checked || (pathNow && pathNow!==checked.path) || findCoordinator.get(projectId)) throw new WorkbenchError(409,'项目已绑定或目录已变化，请刷新。')
@@ -863,7 +868,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
     }
     if (action.type === 'cancelCoordinator') {
       const {changes} = db.prepare(`UPDATE deliveries SET delivery=CASE WHEN delivery='scheduled' THEN 'withdrawn' ELSE 'cancelled' END
-        WHERE message_id=? AND delivery IN ('scheduled','waiting','queued')
+        WHERE message_id=? AND delivery IN ('scheduled','waiting','queued') AND source IS NOT 'discussion'
         AND message_id IN (SELECT id FROM messages WHERE project_id=?)`).run(action.messageId,projectId)
       if (!changes) throw new WorkbenchError(409,'此消息已离开队列')
       return {id:action.messageId,changed:true}
@@ -1015,7 +1020,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
   }
 
   return {
-    brief,lead,directory,
+    brief,lead,directory,discussion,
     coordinatorFor,leadId,
     identifyLead(project:string,id:string,native:string) {
       return transaction(()=>{
@@ -1122,6 +1127,10 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       return transaction(() => {
         // Re-check the head and binding under the write lock, after asynchronous availability checks.
         if (!d.threadId && hasCoordinatorConflict(d.projectId,d.sessionId)) return
+        if (discussion.step(d.messageId) && !discussion.active(d)) {
+          if (discussion.changedBinding(d.projectId)) db.exec('UPDATE state SET version=version+1')
+          return
+        }
         const tasks = (pending.all() as Delivery[]).filter(row=>row.sessionId===d.sessionId)
         if (tasks[0]?.messageId !== d.messageId || tasks[0].delivery !== 'scheduled' ||
             tasks.some(row=>row.delivery !== 'scheduled' && row.delivery !== 'waiting')) return
@@ -1246,7 +1255,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
           if (head?.messageId !== d.messageId || !waitingReport.get(d.messageId)) return false
           db.prepare('UPDATE child_reports SET submitted_at=? WHERE message_id=?').run(Date.now(),d.messageId)
         }
-        if (d.threadId) {
+        if (d.threadId && !discussion.step(d.messageId)) {
           if (change.delivery === 'running') startActivity.run(d.messageId,Date.now())
           const status = change.delivery === 'answered' ? 'completed' : change.delivery === 'failed' ? 'failed'
             : change.delivery === 'cancelled' ? 'interrupted' : change.delivery === 'unknown' ? 'unconfirmed' : null
@@ -1256,6 +1265,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
         db.prepare(`UPDATE deliveries SET delivery=?,queue_id=coalesce(?,queue_id),
           turn_id=coalesce(?,turn_id),error=?,reply_id=? WHERE message_id=?`).run(
           change.delivery,change.queueId ?? null,change.turnId ?? null,change.error ?? null,reply,d.messageId)
+        discussion.observe(d,change)
         db.exec('UPDATE state SET version=version+1')
         return true
       })
@@ -1275,6 +1285,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
             const current=lead.get(action.projectId)
             if(current) lead.detachResident(current,action.threadId)
           }
+          if ('projectId' in action) discussion.changedBinding(action.projectId)
           cancelDetached.run()
           cancelScheduled.run()
           db.prepare(`DELETE FROM child_activity WHERE message_id NOT IN (SELECT a.message_id ${boundActivity})`).run()
@@ -1318,9 +1329,9 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
             LEFT JOIN task_context ctx ON ctx.message_id=r.message_id
             LEFT JOIN task_attempts x ON x.message_id=r.message_id LEFT JOIN project_tasks p ON p.id=x.task_id
             LEFT JOIN child_bindings b ON b.thread_id=p.thread_id
-          WHERE coalesce(d.source,r.source) IS NOT 'desktop' OR EXISTS (
+          WHERE coalesce(d.source,r.source) IS NOT 'discussion' AND (coalesce(d.source,r.source) IS NOT 'desktop' OR EXISTS (
             SELECT 1 FROM child_bindings b WHERE b.thread_id=m.thread_id AND b.provider='claude'
-              AND b.session_id=coalesce(d.session_id,r.session_id))
+              AND b.session_id=coalesce(d.session_id,r.session_id)))
           ORDER BY m.rowid
         `).all() as (Omit<Message,'body'|'images'|'activity'|'pictures'|'stale'|'exchange'|'cancelling'|'questionOpen'|'originRunId'> & {projectId:string;stale:number|null})[]
         for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,userSettings,...thread} of threads) {

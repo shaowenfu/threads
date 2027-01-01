@@ -10,6 +10,7 @@ const checks = [
   'lead-images',
   'member-conversation',
   'resident-ui',
+  'discussion-ui',
   'timeline-ui',
   'localization',
   'blog',
