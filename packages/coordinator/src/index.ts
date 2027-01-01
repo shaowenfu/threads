@@ -28,6 +28,8 @@ const instructions=`你是 Threads 项目 Coordinator，直接与用户沟通，
 根据当前任务编号、执行版本和权限核对证据。标有 stale 或 superseded 的结果属于旧要求或旧执行，不能作为当前成果。withheld 表示无权查看，不得从旧总结推断内容。
 对需要派发的工作调用 dispatch。能并行的任务在同一轮分别提出。用 after 声明真正的依赖，等待明确验收。跨成员只共享必要事实、授权边界和可核对的版本。
 用户要求创建可启动的建议、准备派单并等确认时，每项都调用 dispatch 并设 requireApproval=true，收到 suggested 后才有任务卡。单写一份清单不会创建卡片。只讨论方案、用户不允许派单或不允许你调用工具时，不创建卡片。
+work 是根据最新任务、执行回执和前置关系计算的进展。closed 包含取消和撤回，不能算验收通过。basisChanged 表示前置交付已替换，须重新核对。after 只规定启动顺序，不会共享代码、报告或工作副本。需要上游成果的任务必须等证据可用并确认材料后再派。不要让后续成员假定能看到别人的文件。
+成员事件 kind 为 check 表示请求只读复核。分清成员自述、仓库测试、独立验收和已登记的人工判定，给出建议通过、退回或证据不足及具体理由。不能替用户通过验收，也不派单。
 给原成员追加独立事项时，用该成员编号作为 member 并使用新的 key，不传新模型或等级。现有工作用 inspect 核对，相同目标不要重复派发。
 review 只能处理提供的文本。需要读写仓库或运行测试用 workspace，在独立 Git 副本交付候选改动，合并须人工决定。不要在工具参数中包含凭证、私人对话、未经授权的资料或无关路径。
 已获准的桌面常驻成员只可用 desktop 和对应 member 续接，不能新建、归档、调模型或代替工作副本。每次派发都要用户确认。它会在原软件按原权限处理。不要声称能够强行停止已送达的桌面任务。
@@ -109,7 +111,7 @@ export function turnMessages(turn:Turn):ModelMessage[] {
 
 export async function coordinate(turn:Turn):Promise<{text:string;model:string}|{error:ModelFailure}> {
   const readOnly=turn.input.origin==='reports'
-  const mode=turn.mode==='work'?'\n持续工作模式。按已确认的目标、约束和验收条件推进。用依赖拆解长任务。先查已有进展和实际回执，交付与核验分开；暂停或有疑问时解释所需决定。':
+  const mode=turn.mode==='work'?'\n持续工作模式。优先检查固定要求、work 和对应回执。先做依赖拆解，能独立执行且获准的步骤一次安排，保留关键验收点。汇报时点明本轮变化、当前阻碍、下一步能否自动推进。未知结果先核对原派发。':
     '\n创造模式。先回应当前想法，主动辨别讨论和执行要求。取得已授权任务的编号后继续交流，不等待成员。'
   const tools=coordinatorTools(readOnly,turn.agents)
   const seen=new Set<string>()

@@ -176,7 +176,8 @@ function orderBlock(r,project) {
   const currentGuide=project.coordination?.guide?.version||0
   const changed=r.current && currentGuide>(r.checkedGuide||0)
   if(r.current) {
-    if(changed && state==='accepted' && !r.stale) ops.push(control('confirmBasis','核对新版要求',r.id))
+    if((changed || r.basisChanged) && state==='accepted' && !r.stale && !r.basisReview?.blocked)
+      ops.push(control('confirmBasis',r.basisChanged?'核对新版交付':'核对新版要求',r.id))
     if(state==='suggested' && approvable(r,project)) ops.push(control('approve','启动',r.id,true))
     if(pendingOrder(r)) ops.push(control('cancel','撤回',r.id),control('priority','优先级 '+r.priority,r.id))
     else if(desktop && withdrawableDesktop(r)) ops.push(control('cancel','撤回',r.id))
@@ -186,8 +187,11 @@ function orderBlock(r,project) {
     const retry=retryLabel(r)
     if(retry && reusable) ops.push(control('retry',retry,r.id))
     if(!desktop && r.threadId && !r.confirmed && !j.member && ['failed','cancelled'].includes(state)) ops.push(control('replace','改用新会话重试',r.id))
-    if(state==='review') ops.push(control('review','核验交付',r.id,true))
-    if(['review','returned','failed','cancelled'].includes(state) && r.taskId) ops.push(control('revise','修订要求',r.id))
+    if(state==='review') {
+      ops.push(control('review','核验交付',r.id,true))
+      if(project.coordination?.work && !r.stale && !r.reviewRequested) ops.push(control('checkDelivery','请主模型复核',r.id))
+    }
+    if(['review','accepted','returned','failed','cancelled'].includes(state) && r.taskId) ops.push(control('revise','修订要求',r.id))
     if(!desktop && member && state!=='running' && state!=='cancelling') {
       const newest=project.coordination.orders.findLast(o=>o.threadId===r.threadId)
       if(newest?.id===r.id) {
@@ -217,6 +221,7 @@ function orderBlock(r,project) {
     ${desktop?`<p class="lead-task-meta">${html(desktopTarget(r,member))} · ${desktopPermissions}</p>`:''}
     ${desktopActive?'<p class="lead-task-meta">请到原软件核对投递或执行状态。</p>':''}
     ${desktop && member && state==='suggested' && !r.dispatchText?.trim()?'<p class="lead-reason">派单文字待核对，请刷新。</p>':''}
+    ${r.current && (r.basisChanged || r.basisReview?.blocked)?'<p class="lead-reason">前置交付需重新核对。'+(r.basisReview?.blocked?'请先核对 '+html(r.basisReview.blocked)+'。':'请对照新版重新核对。')+'</p>':''}
     ${changed?'<p class="lead-reason">项目要求已更新到 v'+currentGuide+'。'+(state==='accepted'?'重新核对后，这次交付才能用于后续任务。':'请对照原任务检查是否仍然适用。')+'</p>':''}
     ${r.reason||r.error?`<p class="lead-reason">${html(r.error||r.reason)}</p>`:''}
     <div class="lead-task-actions">
@@ -259,7 +264,7 @@ export function coordinationEntry(m,project) {
   const t=m.detail
   const suggestions=t.orders.filter(r=>r.current && r.status==='suggested')
   const waiting=t.status==='queued',active=t.status==='running'
-  const label=t.retryOf?'重新汇总':t.origin==='reports'?'汇总成员回报':'Coordinator'
+  const label=t.retryOf?'重新汇总':t.events.some(e=>e.kind==='check')?'复核交付':t.origin==='reports'?'汇总成员回报':'Coordinator'
   const state=t.status==='completed'?'':t.stopping?'停止中':active?'正在处理':stateOf(t)
   const op=waiting?'撤回':'停止'
   article.innerHTML=`<div class="lead-info">
@@ -346,10 +351,18 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
   }
   if(!r) throw Error('找不到这次派发。')
   if(action==='confirmBasis') {
-    if(!c.guide || r.status!=='accepted' || r.stale || r.checkedGuide>=c.guide.version) throw Error('请刷新后核对本次交付。')
-    return dialog('核对新版要求','<p>确认「'+html(r.job.title)+'」的原交付仍符合项目要求 v'+c.guide.version+
-      ' 后，已批准的依赖任务可继续。操作不会重做这次交付。</p>'+guideDetails(c.guide)+requirementsPreview(r),
-      '确认仍适用',()=>send('confirmBasis',{id,messageId:r.messageId,taskVersion:r.version,guideVersion:c.guide.version,confirm:true}))
+    if(!c.guide || r.status!=='accepted' || r.stale || (r.basisChanged?!r.basisReview?.stamp:r.checkedGuide>=c.guide.version))
+      throw Error('请刷新后核对本次交付。')
+    const basis=r.basisReview
+    const versions=basis?detailPairs(basis.records.map(item=>['前置 · '+item.key,'v'+item.version+' · '+item.messageId])):''
+    return dialog(r.basisChanged?'核对新版交付':'核对新版要求','<p>核对「'+html(r.job.title)+'」是否仍适用于当前要求和前置交付。'+
+      '确认后，已批准的依赖任务可继续。操作不会重做这次交付。</p>'+guideDetails(c.guide)+versions+requirementsPreview(r),
+      '确认仍适用',()=>send('confirmBasis',{id,messageId:r.messageId,taskVersion:r.version,guideVersion:c.guide.version,basisStamp:basis?.stamp,confirm:true}))
+  }
+  if(action==='checkDelivery') {
+    return dialog('请主模型复核','<p>主模型将按当前共享权限核对「'+html(r.job.title)+
+      '」的证据，可能消耗模型额度。复核只提供建议，验收仍由你决定。不会再次派发任务。</p>'+reviewRequirements(project,r),
+      '只读复核',()=>send('checkDelivery',{id,messageId:r.messageId,taskVersion:r.version,confirm:true}))
   }
   if(action==='retry' && !retryLabel(r)) throw Error('请先核对本次派发。')
   const desktop=desktopOrder(r)

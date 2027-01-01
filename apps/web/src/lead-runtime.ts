@@ -1,6 +1,6 @@
 import {coordinate} from '../../../packages/coordinator/src/index.ts'
 import type {IdleProof} from './lead-control.ts'
-import {errorMessages,failure,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
+import {errorMessages,failure,ProviderError,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
 import {readId,readRequest,readText,WorkbenchError,type openWorkbench} from './workbench-store.ts'
 import {retrySpec} from './project-brief.ts'
 import type {createCliRunner} from './cli-tasks.ts'
@@ -60,6 +60,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         trace:t=>{if(valid()) data.trace(row.id,t)},
         execute:commands=>{
           if(!valid() || task.stop.signal.aborted || provider.sessionSignal?.aborted) return []
+          if(data.work.paused(lead)) throw new ProviderError('cancelled')
           const results=orders.execute(lead,row.id,commands)
           notify()
           kick()
@@ -91,7 +92,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     const ready:Lead[]=[]
     for(const lead of leads) {
       if(data.collect(lead)) dirty=true
-      if(data.pause(lead.conversation)) continue
+      if(data.work.paused(lead) || data.pause(lead.conversation)) continue
       const provider=available(lead)
       if(!provider || quotaHold(lead,provider)) continue
       ready.push(lead)
@@ -136,6 +137,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         return data.configure(project,p,cfg,canMove,proof)
       })
     }
+    if(p.type==='holdProject' || p.type==='continueProject') {
+      return data.transact(requestId,p,()=>data.work.change(check(project,p),p))
+    }
     if(p.type==='readSource') return data.guides.readSource(check(project,p),p)
     if(p.type==='saveSource') return data.transact(requestId,p,()=>data.guides.saveSource(check(project,p),p))
     if(p.type==='saveGuide') return data.transact(requestId,p,()=>data.guides.save(check(project,p),p))
@@ -168,6 +172,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     }
     return data.transact(requestId,p,()=>{
       if(p.type==='send') return data.enqueue(lead,readText(p.text,'消息',32000))
+      if(p.type==='checkDelivery') return data.checkDelivery(lead,p)
       if(p.type==='confirmBasis') return orders.confirmBasis(lead,p)
       if(p.type==='resume') {
         const provider=available(lead)
@@ -212,7 +217,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
   return {
     kick,
     readyToDispatch(lead:Lead) {
-      if(!started || closed) return false
+      if(!started || closed || data.work.paused(lead)) return false
       const provider=available(lead)
       return !!provider && !quotaHold(lead,provider)
     },

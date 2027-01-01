@@ -1,7 +1,7 @@
 import {projectDialog,inviteDialog} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
 
-let leadUI,goalsUI,sourcesUI
+let leadUI,goalsUI,sourcesUI,workUI
 const earlier = new Set()
 const $ = selector => document.querySelector(selector)
 const app = $('#app'), modal = $('#modal')
@@ -196,6 +196,7 @@ async function refresh() {
   if (!goalsUI && next.projects.some(p=>p.coordination?.guide)) {
     ;[goalsUI,sourcesUI]=await Promise.all([import('/lead-goals.js'),import('/lead-sources.js')])
   }
+  if (!workUI && next.projects.some(p=>p.coordination?.work)) workUI=await import('/lead-work.js')
   if (leadUI) for (const row of next.projects) leadUI.projectRows(row)
   if (state && next.version < state.version) return
   if (state && next.version === state.version) {
@@ -410,6 +411,7 @@ function renderCoordinatorSetup(visible) {
   setup.querySelectorAll('button').forEach(button => {button.disabled = pending})
 }
 function renderProjectMode() {
+  if (workUI && $('#lead-work')) workUI.renderWork($('#lead-work'),project,leadAction)
   if (goalsUI && $('#lead-goals')) goalsUI.renderGoals($('#lead-goals'),project,leadAction)
   const bar = $('.project-mode-bar')
   const mode = projectMode(project)
@@ -979,7 +981,7 @@ function composer(el, id = '') {
     stop.disabled = Boolean(current?.cancelling)
   }
   if(lead) {
-    const queue=!lead.connected || lead.hold || project.coordination.turns.some(t=>t.status==='running'||t.status==='queued')
+    const queue=!lead.connected || lead.hold || project.coordination.projectPause || project.coordination.turns.some(t=>t.status==='running'||t.status==='queued')
     send.firstElementChild.textContent=queue?'排队':'发送'
   }
   const automatic = coordinator && projectMode(project) === 'create'

@@ -17,6 +17,8 @@ import {runAgy} from '../packages/adapters/src/agy-run.ts'
 const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE||'playwright')
 const live=process.argv.includes('--live-members')
 const mixed=process.argv.includes('--mixed')
+const progress=process.argv.includes('--with-progress')
+assert.ok(!progress||!live,'Progress scenario requires offline member fixtures')
 const changeAlias=process.argv.includes('--change-alias')
 const followModel=live && !changeAlias?'sonnet':'haiku'
 const followEffort='low'
@@ -150,13 +152,28 @@ try {
   if(mixed) await page.check('.lead-setup [value=agy-cli]')
   await page.check('.lead-setup [name=consent]')
   await click('.lead-setup [type=submit]')
-  await main.waitFor()
+  await page.locator('#write form[data-lead]:not([data-lead=""]) textarea').waitFor()
   assert.equal(inbound.length,0)
   await send(main,goal)
   await page.locator('[data-action=lead-all]').waitFor()
   assert.equal(launches.length,0)
   await image('proposals')
+  if(progress) {
+    await click('#lead-work .lead-work-control')
+    await waitFor(s=>s.coordination.projectPause?.suggestions===2,'project hold')
+  }
   await click('[data-action=lead-all]')
+  if(progress) {
+    await waitFor(s=>s.coordination.projectPause?.approved===2,'deferred dispatch')
+    assert.equal(launches.length,0)
+    await page.reload()
+    await page.locator('#lead-work .lead-work-paused').waitFor()
+    assert.equal(launches.length,0)
+    await click('#lead-work .lead-work-control')
+    await page.locator('.lead-work-review[open]').waitFor()
+    assert.match(await page.locator('.lead-work-review dl').innerText(),/2/u)
+    await click('.lead-work-review button[type=submit]')
+  }
   const running=await waitFor(s=>s.coordination?.orders.filter(o=>o.status==='running').length===2,'parallel claims')
   assert.equal(launches.length,2)
   assert.notEqual(launches[0].session,launches[1].session)
@@ -222,6 +239,23 @@ try {
   await click('#dialog-form button[type=submit]')
   await page.locator('[data-action=lead-archive]').first().waitFor()
   assert.equal(launches.length,3)
+  if(progress) {
+    await click('#lead-work summary')
+    await page.locator('.lead-work-steps [data-stage=accepted]').waitFor()
+    assert.equal(await page.locator('.lead-work-steps li').count(),2)
+    await click('.lead-work-steps [data-stage=attention] [data-action=result]')
+    await click('[data-action=lead-checkDelivery]')
+    await click('#dialog-form button[type=submit]')
+    const checked=await waitFor(s=>s.coordination.turns.some(t=>t.status==='completed' &&
+      t.events.some(e=>e.kind==='check')),'review recommendation')
+    assert.equal(checked.coordination.work.accepted,1)
+    assert.equal(checked.coordination.work.attention,1)
+    assert.equal(reports.filter(r=>r.kind==='check').length,1)
+    assert.equal(launches.length,3)
+    await page.locator('#dialog-form').waitFor({state:'hidden'})
+    await page.locator('.lead-work-tally').waitFor()
+    await image('progress')
+  }
   assert.deepEqual(decisions,[goal,nextQuestion,'稍后请分别列出依据。'])
   for(const width of [320,390,800,960,1220,1720]) {
     await page.setViewportSize({width,height:830})

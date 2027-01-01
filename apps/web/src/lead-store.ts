@@ -8,6 +8,8 @@ import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
 import {errorMessages,validModelId,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
 import {WorkbenchError,readId,readText} from './workbench-store.ts'
 import {leadOrders} from './lead-orders.ts'
+import {workProgress} from './lead-progress.ts'
+import {projectWork} from './lead-work.ts'
 import {projectGuides} from './lead-guides.ts'
 import {leadControl,type IdleProof,type Handoff} from './lead-control.ts'
 
@@ -85,6 +87,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     return {shareDetails:false,...JSON.parse(String(row.config)),projectId,owner:String(row.owner),version:Number(row.version),
       local:!!row.local,conversation:String(row.conversation),active:row.role==='member',handoff:control.describe(projectId)}
   }
+  const work=projectWork(db,queueChange)
   const guides=projectGuides(db)
   const orders=leadOrders(db,tx,guides)
   const grants=residentPermissions(db)
@@ -178,7 +181,10 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     const conversation=fresh?randomUUID():old.conversation
     if(!fresh && old.policy==='auto' && config.policy==='confirm') orders.confirmQueued(old)
     if(old) for(const grant of removed) grants.revoke(old,grant)
-    if(fresh) db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
+    if(fresh) {
+      db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
+      db.prepare('UPDATE lead_work_pauses SET conversation=? WHERE project_id=?').run(conversation,project)
+    }
     // Replies may quote a previous report or a privileged tool result.
     // After a reduction in scope, retain the local timeline and the user's
     // own requests, but don't replay old assistant text to the model.
@@ -244,6 +250,10 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   }
   function reports(lead:Lead,turnId:string) {
     return events(turnId).map(event=>{
+      if(event.kind==='check') {
+        const evidence=orders.inspect(lead,String(event.taskKey),String(event.orderId),'tasks',undefined,'evidence')
+        return {...event,...orders.inspect(lead,String(event.taskKey),String(event.orderId)),evidence}
+      }
       if(event.kind==='notice') {
         const row=lead.shareReports && db.prepare(`SELECT b.provider,m.text FROM child_reports r
           JOIN messages m ON m.id=r.message_id JOIN threads t ON t.id=r.thread_id AND t.project_id=m.project_id
@@ -285,7 +295,18 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   }
   return {
     get,list,busy,orders,guides,current,receive,enqueue,retryReports,configure,queueChange,finish,detachResident:grants.detach,
-    control,
+    control,work,
+    checkDelivery(lead:Lead,p:Input) {
+      const row=orders.expecting(lead,readId(p.id,'任务编号'))
+      if(p.confirm!==true || !row.messageId || p.messageId!==row.messageId || row.delivery!=='answered' ||
+        row.stale || row.verdict || p.taskVersion!==row.version) return conflict('请核对当前待验收的交付。')
+      const event=row.messageId+':check:'+guides.current(lead).version
+      if(!db.prepare(`INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,order_id,created)
+        VALUES (?,?,?,?,'check',?,?)`).run(event,lead.projectId,lead.conversation,row.messageId,row.id,Date.now()).changes) {
+        return conflict('本版交付已安排复核，请查看原记录。')
+      }
+      return {id:row.id}
+    },
     handoff(project:string,p:Input,proof?:IdleProof) {
       const lead=get(project)
       if(!lead) return conflict('当前项目没有可交接的原会话。')
@@ -328,10 +349,10 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       return tx(()=>{const result=collect(lead);if(result) bump(db);return result})
     },
     claim(lead:Lead) {
-      if(!next.get(lead.conversation)||running.get(lead.projectId)) return
+      if(!next.get(lead.conversation)||running.get(lead.projectId)||work.paused(lead)) return
       return tx(()=>{
         const fresh=get(lead.projectId)
-        if(!fresh?.active || fresh.version!==lead.version || fresh.conversation!==lead.conversation || running.get(lead.projectId)) return
+        if(!fresh?.active || work.paused(fresh) || fresh.version!==lead.version || fresh.conversation!==lead.conversation || running.get(lead.projectId)) return
         const row=next.get(lead.conversation) as LeadTurn|undefined
         if(!row) return
         db.prepare(`UPDATE lead_turns SET status='running',model=?,provider=?,revision=?,updated=? WHERE id=?`)
@@ -370,7 +391,10 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       if(!lead && !turns.length) return
       const noticeIds=lead?db.prepare("SELECT message_id FROM lead_inbox WHERE conversation=? AND kind IN ('notice','local')")
         .all(lead.conversation).map(row=>String(row.message_id)):[]
-      return {lead,turns,...(lead?{guide:guides.current(lead),guideHistory:guides.history(lead)}:{}),orders:orders.view(projectId),proposals:orders.proposals(projectId),noticeIds}
+      const items=orders.view(projectId,lead)
+      const details=lead?{guide:guides.current(lead),guideHistory:guides.history(lead),projectPause:work.review(lead),
+        work:workProgress(items.filter(o=>o.conversation===lead.conversation),guides.current(lead).version)}:{}
+      return {lead,turns,...details,orders:items,proposals:orders.proposals(projectId),noticeIds}
     },
   }
 }

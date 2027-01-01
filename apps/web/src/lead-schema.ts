@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite'
+import {installWork} from './lead-work.ts'
 import {installGuides} from './lead-guides.ts'
 
 // Each project can have one active model binding. Its identity is separate
@@ -142,4 +143,5 @@ export function installLead(db:DatabaseSync) {
     END;
   `)
   installGuides(db)
+  installWork(db)
 }
