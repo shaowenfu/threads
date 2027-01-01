@@ -41,7 +41,7 @@ export function managedLeads(home:string,socket:string|undefined,store:Store,cli
     const params={coordinatorId:d.sessionId,requestId,text:job.goal}
     if(job.threadId) {
       const target=store.target(d.sessionId,job.threadId)
-      if(!target || target.provider!==job.agent || store.cli.jobs.isWorkspace(job.threadId)!==(job.mode==='workspace')) {
+      if(!target || target.provider!==job.agent || store.cli.jobs.kind(job.threadId)!==job.mode) {
         throw new WorkbenchError(409,'请核对原成员、项目与任务权限。')
       }
       return cli.request('follow',{...params,threadId:job.threadId})

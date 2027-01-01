@@ -1117,7 +1117,7 @@ export function openWorkbench(home: string) {
         const id=String(row.threadId)
         const provider=findChild.get(id)?.provider
         return {...row,provider,...cli.lifecycle.read(id),
-          ...(String(provider).endsWith('-cli')?{execution:runs.isWorkspace(id)?'workspace':'review'}:{})}
+          ...(String(provider).endsWith('-cli')?{execution:runs.kind(id)}:{})}
       })
     },
     target(coordinatorId:string, threadId:string) {

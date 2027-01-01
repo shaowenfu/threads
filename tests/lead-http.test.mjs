@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {chmodSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
@@ -632,4 +633,125 @@ test('a former source cannot escape through an old unsent assignment, retry, tit
   assert.ok(!question.payload.includes(marker))
   assert.ok(!JSON.stringify(f.modelCalls.at(-1).messages).includes(marker))
   assert.equal(f.workers.length,0)
+})
+
+async function researchProject(t) {
+  const f=await fixture(t)
+  await f.accounts()
+  const git=(...args)=>execFileSync('/usr/bin/git',args,{cwd:f.path,encoding:'utf8',
+    env:{PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_ALLOW_PROTOCOL:''}}).trim()
+  const commit=text=>{
+    writeFileSync(join(f.path,'stock.js'),text+'\n')
+    git('add','stock.js')
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Stock')
+    return git('rev-parse','HEAD')
+  }
+  git('init','-q','--template=')
+  const code='export const reserveUnits = 418'
+  const hash=commit(code)
+  await f.direct({type:'editProject',path:f.path,name:'Warehouse'})
+  const config={...f.config,policy:'auto',shareDetails:true}
+  await f.configure({config})
+  const propose=async(key,changes={})=>{
+    f.plans.set(key,[tool('dispatch',{...job(key),mode:'research',...changes})])
+    const sent=await f.send(key)
+    const value=await f.until('proposal '+key,p=>p.coordination.turns.some(x=>x.id===sent.id && ['completed','failed'].includes(x.status)))
+    return value.coordination.orders.find(o=>o.key===key)
+  }
+  const quote='stock.js:1 | '+code
+  const preview=async o=>(await f.lead({type:'previewResearch',id:o.id})).id
+  const approve=(o,expected=200)=>f.lead({type:'approve',ids:[o.id],confirm:true,...(!o.job.member?{researchBase:hash}:{})},expected)
+  const accept=o=>f.lead({type:'review',id:o.id,messageId:o.messageId,taskVersion:o.version,verdict:'accept',text:'Manually inspected.'})
+  const snapshot=async(text,version=1,project=f.projectId)=>{
+    const turn=await backgroundTurn(f,project,version,text)
+    const raw=turn.call.messages.find(m=>m.text?.startsWith('[项目快照')).text
+    return JSON.parse(raw.slice(raw.indexOf('{')))
+  }
+  return {...f,config,commit,hash,quote,propose,preview,approve,accept,snapshot}
+}
+
+test('only manually accepted research with matching locations survives long chats and restarts in the same authorized project',{timeout:25000},async t=>{
+  const f=await researchProject(t)
+  assert.equal(await f.propose('noTests',{projectTest:'node'}),undefined)
+  assert.equal(await f.propose('noDesktop',{agent:'codex-desktop',member:randomUUID()}),undefined)
+  const first=await f.propose('readStock')
+  assert.equal(first.status,'suggested')
+  assert.ok(first.dispatchText.includes(first.job.goal))
+  assert.equal(f.workers.length,0)
+  const approval={type:'approve',ids:[first.id]}
+  await f.lead({...approval,confirm:true},409)
+  await f.lead({...approval,researchBase:f.hash},409)
+  await f.lead({...approval,confirm:true,researchBase:'invalid'},409)
+  const {id:other}=await f.direct({type:'createProject',name:'Other project'})
+  await f.configure({projectId:other,config:f.config})
+  await f.lead({type:'previewResearch',id:first.id,projectId:other},409)
+  assert.equal(await f.preview(first),f.hash)
+  await f.approve(first)
+  await f.until('started read',()=>f.workers.length===1)
+  const worker=f.workers[0]
+  assert.equal(worker.task.execution,'research')
+  assert.ok(worker.task.text.includes(f.hash.slice(0,12)))
+  assert.notEqual(worker.task.path,f.path)
+  worker.answer('A reserve is required.\n'+f.quote)
+  const state=await f.until('reported',p=>p.coordination.orders[0].status==='review' &&
+    p.coordination.turns.some(o=>o.origin!=='user' && o.status==='completed'))
+  const dispatch=state.coordination.orders[0]
+  const mail=f.modelCalls.find(c=>c.last.text?.startsWith('[成员事件') && c.last.text.includes('A reserve is required.'))
+  assert.equal(mail.last.role,'assistant')
+  assert.match(mail.last.text,/"matched":1/)
+  assert.ok(!mail.last.text.includes(f.path))
+  assert.equal((await f.snapshot('Before review')).findings,undefined)
+  await f.accept(dispatch)
+  const thread=state.threads.find(s=>s.id===dispatch.threadId)
+  assert.equal(thread.execution,'research')
+  await f.direct({type:'sendMemberChat',threadId:thread.id,sessionId:thread.sessionId,text:'Private research exchange'})
+  await f.until('member chat',()=>f.workers.length===2)
+  assert.equal(f.workers[1].task.execution,'research')
+  f.workers[1].answer('Private detail.\n'+f.quote)
+  await f.until('private reply',p=>p.messages.some(m=>m.text.includes('Private detail.')))
+  for(let n=0;n<11;n++) await f.snapshot('Intervening turn '+n)
+  await f.stop()
+  await f.start()
+  const saved=await f.snapshot('After restart')
+  assert.deepEqual(saved.findings,[{key:'readStock',member:thread.id,base:f.hash.slice(0,12),matched:1,
+    references:[{path:'stock.js',line:1}],excerpt:'A reserve is required.\n'+f.quote}])
+  assert.equal(saved.members[0].researchBase,f.hash.slice(0,12))
+  assert.equal(f.workers.length,2)
+  assert.equal((await f.snapshot('Other project',1,other)).findings,undefined)
+  assert.equal(await f.propose('noWrite',{member:thread.id,mode:'workspace'}),undefined)
+  assert.equal(await f.propose('noDemotion',{member:thread.id,mode:'review'}),undefined)
+  const ask=await f.propose('follow',{member:thread.id})
+  await f.approve(ask)
+  await f.until('resume',()=>f.workers.length===3)
+  assert.equal(f.workers[2].task.resume,true)
+  f.workers[2].answer('Incorrect line.\n'+f.quote+'\nstock.js:4 | nonexistent line')
+  const answered=await f.until('follow reported',p=>p.coordination.orders[1].status==='review' &&
+    p.coordination.turns.every(t=>t.status==='completed'||t.status==='failed'))
+  await f.accept(answered.coordination.orders[1])
+  assert.equal((await f.snapshot('No misleading matches')).findings.length,1)
+  const change=await f.configure({expectedOwner:state.coordinator.id,version:1,config:{...f.config,agents:[]}})
+  const revoked=await f.snapshot('Access revoked',change.version)
+  assert.equal(revoked.findings,undefined)
+  assert.ok(f.modelCalls.every(c=>!JSON.stringify(c.messages).includes('Private detail.')))
+})
+
+test('a replaced Git head cannot send different code and tampering with a copy invalidates delivery without retry',{timeout:15000},async t=>{
+  const f=await researchProject(t)
+  const old=await f.propose('base')
+  assert.equal(await f.preview(old),f.hash)
+  const next=f.commit('export const reserveUnits = 800')
+  await f.approve(old)
+  await f.until('refuse different commit',p=>p.coordination.orders[0].status==='failed')
+  assert.equal(f.workers.length,0)
+  const current=await f.propose('newBase')
+  assert.equal(await f.preview(current),next)
+  await f.lead({type:'approve',ids:[current.id],confirm:true,researchBase:next})
+  await f.until('fresh research',()=>f.workers.length===1)
+  const worker=f.workers[0]
+  writeFileSync(join(worker.task.path,'stock.js'),'tampered')
+  worker.answer('Untrusted reply.')
+  const blocked=await f.until('reject edits',p=>p.coordination.orders[1].status==='failed')
+  assert.ok(!blocked.messages.some(item=>item.text.includes('Untrusted reply.')))
+  assert.equal(f.workers.length,1)
+  assert.equal((await f.snapshot('No tampered reports')).findings,undefined)
 })

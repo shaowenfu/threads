@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto'
 import {open,realpath} from 'node:fs/promises'
 import {constants} from 'node:fs'
 import type {DatabaseSync} from 'node:sqlite'
-import {prepareWorkspace,verifyWorkspace,type TaskWorkspace,type WorkspaceOptions,type WorkspaceVerification} from './task-workspace.ts'
+import {checkResearch,prepareWorkspace,verifyWorkspace,type ResearchFiles,type TaskWorkspace,type WorkspaceOptions,type WorkspaceVerification} from './task-workspace.ts'
 import {readId,WorkbenchError} from './workbench-store.ts'
 import type {ClaudeRun} from '../../../packages/adapters/src/claude-cli.ts'
 
@@ -27,9 +27,15 @@ export function installExecution(db:DatabaseSync) {
 }
 
 export function executionOptions(p:Params):WorkspaceOptions|undefined {
+  if(p.researchBase!==undefined && (p.execution!=='research' || typeof p.researchBase!=='string' ||
+    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(p.researchBase))) throw new WorkbenchError(400,'调研提交编号无效。')
   if(p.execution===undefined || p.execution==='review') {
     if (p.projectTest || p.acceptanceScript) throw new WorkbenchError(400,'只有开发任务支持验收脚本。')
     return
+  }
+  if(p.execution==='research') {
+    if (p.projectTest!==undefined || p.acceptanceScript!==undefined) throw new WorkbenchError(400,'只读调研不允许运行测试或验收脚本。')
+    return {research:true,...(p.researchBase?{researchBase:p.researchBase}:{})}
   }
   if (p.execution!=='workspace' || (p.projectTest!==undefined && p.projectTest!=='node' && p.projectTest!=='npm') ||
      (p.acceptanceScript!==undefined && (typeof p.acceptanceScript!=='string'||!isAbsolute(p.acceptanceScript)))) {
@@ -43,7 +49,7 @@ export function execution(db:DatabaseSync,home:string) {
   const evidence=db.prepare('SELECT usage,verification FROM run_evidence WHERE message_id=?')
   const save=db.prepare(`INSERT INTO run_evidence VALUES (?,?,?) ON CONFLICT(message_id) DO UPDATE SET
     usage=coalesce(excluded.usage,usage), verification=coalesce(excluded.verification,verification)`)
-  const last=db.prepare(`SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.thread_id=?
+  const last=db.prepare(`SELECT m.id,d.delivery FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.thread_id=?
     AND d.delivery NOT IN ('scheduled','withdrawn') ORDER BY coalesce(d.dispatched_at,m.created_at) DESC,m.rowid DESC LIMIT 1`)
   const lastAssignment=db.prepare(`SELECT m.id,d.delivery FROM messages m JOIN deliveries d ON d.message_id=m.id
     JOIN coordinator_requests c ON c.message_id=m.id WHERE m.thread_id=? ORDER BY m.rowid DESC LIMIT 1`)
@@ -52,26 +58,40 @@ export function execution(db:DatabaseSync,home:string) {
     return {usage:row?.usage?JSON.parse(String(row.usage)) as Usage:undefined,
       workspace:row?.verification?JSON.parse(String(row.verification)) as Omit<WorkspaceVerification,'diff'>:undefined}
   }
+  function kind(thread:string) {
+    const row=work.get(thread)
+    if(!row) return 'review'
+    return JSON.parse(String(row.options)).research===true?'research':'workspace'
+  }
+  async function research(ws:TaskWorkspace,text?:string,capture?:(files:ResearchFiles)=>void) {
+    return checkResearch(ws,text,capture).catch(()=>{
+      throw new WorkbenchError(409,'只读调研副本无法核实，已停止本次任务。请重新创建调研成员。')
+    })
+  }
   return {
+    kind,
     create(thread:string,options:WorkspaceOptions) {
       db.prepare('INSERT INTO member_work(thread_id,options) VALUES (?,?)').run(thread,JSON.stringify(options))
     },
     isWorkspace:(thread:string)=>!!work.get(thread),
-    async prepare(thread:string,path:string,signal:AbortSignal) {
+    async prepare(thread:string,path:string,signal:AbortSignal,capture?:(files:ResearchFiles)=>void) {
       const row=work.get(thread)
       if (!row) return
       if(row.workspace) {
         const ws=JSON.parse(String(row.workspace)) as TaskWorkspace
         const expected=join(await realpath(home),'task-workspaces',createHash('sha256').update(thread).digest('hex'),'work')
-        if(ws.root!==await realpath(path) || ws.path!==expected || await realpath(ws.path)!==expected) {
+        if(ws.research!==JSON.parse(String(row.options)).research || ws.root!==await realpath(path) || ws.path!==expected || await realpath(ws.path)!==expected) {
           throw new WorkbenchError(409,'原任务目录已变化，请核对后继续。')
         }
+        if(ws.research) await research(ws,undefined,capture)
+        signal.throwIfAborted()
         return ws
       }
       const ws=await prepareWorkspace(home,path,thread,JSON.parse(String(row.options))).catch(err=>{
         const reason=err instanceof Error && /^[一-鿿]/u.test(err.message)?err.message:'准备工作目录失败，请检查仓库和本地依赖。'
         throw new WorkbenchError(409,reason)
       })
+      if(ws.research) await research(ws,undefined,capture)
       signal.throwIfAborted()
       db.prepare('UPDATE member_work SET workspace=? WHERE thread_id=?').run(JSON.stringify(ws),thread)
       return ws
@@ -83,6 +103,13 @@ export function execution(db:DatabaseSync,home:string) {
         if(Number.isSafeInteger(u[key]) && u[key]!>=0) safe[key]=u[key]
       }
       if(Object.keys(safe).length) save.run(messageId,JSON.stringify(addUsage(report(messageId).usage,safe)),null)
+    },
+    async verifyResearch(messageId:string,ws:TaskWorkspace,answer:string,signal:AbortSignal) {
+      const citations=await research(ws,answer)
+      signal.throwIfAborted()
+      const record:Omit<WorkspaceVerification,'diff'>={base:ws.base,paths:[],patchPath:'',digest:'',status:'unverified',
+        passed:false,citations,reason:'引用只核对文件、行号和原文，结论仍需审查。'}
+      save.run(messageId,null,JSON.stringify(record))
     },
     async verify(messageId:string,ws:TaskWorkspace,signal:AbortSignal) {
       // A packaging conflict is a known outcome. Preserve the worker's
@@ -98,16 +125,17 @@ export function execution(db:DatabaseSync,home:string) {
     summary(thread:string) {
       const latest=last.get(thread)
       const {usage}=report(String(latest?.id))
-      const write=!!work.get(thread)
-      const assignment=write ? lastAssignment.get(thread) : undefined
+      const execution=kind(thread)
+      const write=execution!=='review'
+      const assignment=execution==='research'?last.get(thread):write?lastAssignment.get(thread):undefined
       const messageId=String(assignment?.id)
       const {workspace}=report(messageId)
       // Only expose the pinned baseline and verdicts. Console output, test
       // parameters and the private paths of the copies stay in local evidence.
       const check=workspace?.project
       const project=check?{baseline:{status:check.baseline.status},candidate:{status:check.candidate.status}}:undefined
-      return {execution:write?'workspace':'review',usage,workspace:write?(workspace?
-        {paths:workspace.paths,status:workspace.status,reason:workspace.reason,messageId,base:workspace.base,project}:
+      return {execution,usage,workspace:write?(workspace?
+        {paths:workspace.paths,status:workspace.status,reason:workspace.reason,messageId,base:workspace.base,project,...(execution==='research'?{citations:workspace.citations}:{})}:
           {paths:[],status:assignment?.delivery==='running'?'pending':'unverified'}):undefined}
     },
     async patch(message:string) {

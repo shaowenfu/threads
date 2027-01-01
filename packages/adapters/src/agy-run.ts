@@ -47,6 +47,14 @@ export function agyWorkspaceSettings(path: string, profile = join(homedir(), '.g
       ...['.git', '.agents', '.gemini'].map(file=>`write_file(${join(path,file)})`)]},
   })
 }
+export function agyResearchSettings(path: string, profile = join(homedir(), '.gemini')) {
+  if ([path, profile].some(value => /[()\r\n*]/u.test(value))) throw new AgyFailure('configuration')
+  return JSON.stringify({
+    toolPermission: 'proceed-in-sandbox', enableTerminalSandbox: true, allowNonWorkspaceAccess: false,
+    permissions: {allow: [`read_file(${path})`],
+      deny: [...workspaceDenied, 'command(*)', 'write_file(*)', `read_file(${profile})`, 'read_file(/proc)']},
+  })
+}
 const safeEnvironment = ['HOME', 'PATH', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TERM',
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR']
 const outputLimit = 8_000_000
@@ -86,13 +94,15 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     throw unconfirmed()
   }
   if (job.resume && !isValidAgyConversationId(job.sessionId)) throw new AgyFailure('configuration')
-  const workspace = job.execution === 'workspace'
+  const execution = job.execution === 'research' || job.execution === 'workspace' ? job.execution : undefined
+  const research = execution === 'research'
   let settings = reviewSettings
-  if (workspace) {
+  if (execution) {
     if (!isAbsolute(job.path) || !existsSync(job.path)) throw new AgyFailure('configuration')
     const home = realpathSync(homedir())
     const localProfile = join(home, '.gemini')
-    settings = agyWorkspaceSettings(realpathSync(job.path), existsSync(localProfile) ? realpathSync(localProfile) : localProfile)
+    const permissions = research ? agyResearchSettings : agyWorkspaceSettings
+    settings = permissions(realpathSync(job.path), existsSync(localProfile) ? realpathSync(localProfile) : localProfile)
   }
   const args = launchArgs(job, settings)
   const env: NodeJS.ProcessEnv = {AGY_CLI_DISABLE_AUTO_UPDATE: '1'}
@@ -100,7 +110,7 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     if (process.env[name] !== undefined) env[name] = process.env[name]
   }
 
-  const launch = workspace ? await nativeWorkspaceLaunch(binary, job.path, {kind: 'agy', settings}, signal).catch(error=>{
+  const launch = execution ? await nativeWorkspaceLaunch(binary, job.path, {kind: 'agy', settings}, signal, execution).catch(error=>{
     if (signal.aborted) job.onStopped?.()
     throw error
   }) : undefined
@@ -149,8 +159,8 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     if (signal.aborted) throw unconfirmed()
     if (event.type === 'init') {
       if (!isValidAgyConversationId(event.conversationId)) throw unconfirmed()
-      if (workspace && (!event.workspaceMatches || event.permissionMode !== 'proceed-in-sandbox')) {
-        throw new WorkspaceIsolationFailure('Antigravity CLI 未确认工作副本及受限权限。')
+      if (execution && (!event.workspaceMatches || event.permissionMode !== 'proceed-in-sandbox')) {
+        throw new WorkspaceIsolationFailure(research ? 'Antigravity CLI 未确认调研目录和受限权限。' : 'Antigravity CLI 未确认工作副本及受限权限。')
       }
       identify(event.conversationId)
       confirmed = true
@@ -159,6 +169,9 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
       model = reportedModel(event.model)
       if (signal.aborted) throw unconfirmed()
       progress('agent', job.resume ? '已恢复原会话' : 'Antigravity CLI 已接收任务')
+    } else if (research && (event.type === 'approval' || (event.type === 'tool' &&
+        !((event.kind === 'files' && event.summary === '读取文件') || (event.kind === 'search' && event.summary === '搜索项目'))))) {
+      throw new WorkspaceIsolationFailure('Antigravity CLI 回报了研究未授权的操作。')
     } else if (event.type === 'result') {
       result = event
     } else if (event.type === 'text_delta' && event.delta) {
@@ -180,10 +193,11 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     }
     for (const event of parser.flush()) accept(event)
     if (parser.mismatchedConversation || signal.aborted) throw unconfirmed()
+    if (research && parser.snapshot().invalidLines) throw new WorkspaceIsolationFailure('Antigravity CLI 的操作记录不完整，未采信本次调研。')
     const code = await exited
     if (signal.aborted) throw unconfirmed()
-    if (workspace && /(?:^bwrap:|terminal sandbox unavailable|sandbox(?: is)? not available)/imu.test(diagnostic)) {
-      throw new WorkspaceIsolationFailure('Antigravity CLI 无法启用终端隔离。')
+    if (execution && /(?:^bwrap:|terminal sandbox unavailable|sandbox(?: is)? not available)/imu.test(diagnostic)) {
+      throw new WorkspaceIsolationFailure(research ? 'Antigravity CLI 无法启用研究隔离。' : 'Antigravity CLI 无法启用终端隔离。')
     }
     if (launchError && ['ENOENT', 'EACCES', 'ENOEXEC'].includes(launchError.code ?? '')) {
       throw new AgyFailure('installation')
@@ -193,6 +207,10 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
       if (rejection) throw new AgyFailure(rejection)
     }
     if (result?.rejection) throw new AgyFailure(result.rejection)
+    // Headless tools may be denied despite a successful process exit.
+    if (research && /\bread_file\b[^\n]*\bdenied\b/i.test(diagnostic)) {
+      throw new WorkspaceIsolationFailure('Antigravity 未获准读取快照，未采信本次调研。')
+    }
     if (code !== 0 || inputError || !confirmed || !result?.reply) throw unconfirmed()
     // The result counters are cumulative for a stream. Each process sends one prompt.
     // On resume only use counters that explicitly describe a single turn.

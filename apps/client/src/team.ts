@@ -57,7 +57,7 @@ try {
   if (!coordinatorId) throw Error('请通过已绑定的 Coordinator 操作。')
   if (!['start','follow','result','evidence','capabilities','cancel','archive','restore','state','resolve','list','brief','task','context','publish','revise','review','plan','develop','verify'].includes(action) ||
       !['list','brief','capabilities'].includes(action) && !subject) {
-    throw Error('team.ts start TITLE [--agy|--codex] [--workspace] [--acceptance PATH] [--test node|npm] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | capabilities | evidence MESSAGE | cancel MESSAGE | result MESSAGE | state THREAD idle|waiting_user|waiting_peer|blocked | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | develop BASE | verify BATCH | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
+    throw Error('team.ts start TITLE [--agy|--codex] [--workspace|--research] [--acceptance PATH] [--test node|npm] [MODEL] [EFFORT] [--context NAME VERSION] [--ask THREAD] | follow THREAD [TASK VERSION] [--context NAME VERSION] [--ask THREAD] | publish NAME PREVIOUS_VERSION | context NAME [VERSION] | capabilities | evidence MESSAGE | cancel MESSAGE | result MESSAGE | state THREAD idle|waiting_user|waiting_peer|blocked | archive THREAD | restore THREAD | resolve THREAD MESSAGE [account|interrupted] | list | brief [AFTER] [OFFSET] | plan PREVIOUS_VERSION | develop BASE | verify BATCH | task TASK | revise TASK VERSION | review TASK VERSION MESSAGE accept|return')
   }
   const method = ['result','list','brief','task','context','evidence','capabilities'].includes(action) ? 'threads/'+action : 'team/'+action
   const params:Record<string,unknown> = {coordinatorId,requestId}
@@ -110,6 +110,10 @@ try {
     const agy=flag('--agy'),codex=flag('--codex')
     if(agy && codex) throw Error('请选择一个 Agent。')
     if(flag('--workspace')) params.execution='workspace'
+    if(flag('--research')) {
+      if(params.execution) throw Error('只读调研和开发只能选择一种。')
+      params.execution='research'
+    }
     params.acceptanceScript=option('--acceptance')
     params.projectTest=option('--test')
     const [model=agy||codex?'default':'sonnet',effort=agy||codex?'default':'medium'] = args

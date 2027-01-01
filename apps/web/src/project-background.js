@@ -155,6 +155,8 @@ export function renderBackground(container,project,action) {
   const lead=project?.lead
   const enabled=project?.projectBackground && lead?.active
   if(active && (!enabled || active.conversation!==lead.conversation || active.project!==project.id)) active.dialog.close()
+  let hint=document.querySelector('[data-first-background]')
+  if(!enabled) hint?.remove()
   const group=container?.querySelector('.lead-goals')
   if(!group || !enabled) return
   let button=group.querySelector('[data-edit-background]')
@@ -173,6 +175,18 @@ export function renderBackground(container,project,action) {
   button.textContent=outOfDate?'背景待核对':b?.sources.length?'项目背景 · '+b.sources.length:'项目背景'
   button.title=outOfDate?'有来源发生变化，请重新预览。':b?.note || b?.sources.length?'查看本次主对话的背景':'添加项目说明和资料'
   button.onclick=()=>edit(project,action)
+  // The toolbar is compact. Give a new project a visible way to select
+  // evidence before the first message, without opening or sending any file.
+  if(!hint) {
+    hint=document.createElement('button')
+    hint.type='button'
+    hint.dataset.firstBackground=''
+    hint.setAttribute('aria-haspopup','dialog')
+    document.querySelector('.welcome #context')?.before(hint)
+  }
+  const selected=[b?.note && '项目说明',b?.sources.length && b.sources.length+' 份资料'].filter(Boolean)
+  hint.textContent=outOfDate?'项目背景已变化，重新核对':selected.length?'已选 '+selected.join('和 ')+' · 查看背景':'选取 README 或补充项目说明'
+  hint.onclick=button.onclick
   if(active && active.version!==lead.version) active.conflict()
 }
 

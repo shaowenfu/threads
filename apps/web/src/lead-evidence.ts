@@ -40,7 +40,7 @@ const currentAccess=`d.message_id=$messageId AND s.project_id=$project AND s.own
       AND newer.task_key=o.task_key AND newer.revision>o.revision)`
 
 const memberAccess=`cm.confirmed=1 AND d.provider IN ('codex-cli','claude-cli','agy-cli')
-    AND json_extract(o.spec,'$.mode') IN ('review','workspace')
+    AND json_extract(o.spec,'$.mode') IN ('review','research','workspace')
     AND EXISTS (SELECT 1 FROM json_each(s.config,'$.agents') WHERE value=d.provider)
     AND EXISTS (SELECT 1 FROM json_each($agents) WHERE value=d.provider)`
 
@@ -62,7 +62,25 @@ function testStatus(value:unknown):TestStatus|null {
   return value==='pass'||value==='assertion'||value==='fail'||value==='unavailable'?value:null
 }
 
-export function readRunEvidence(db:DatabaseSync,lead:EvidenceLead,messageId:string) {
+// Only the check made for this delivery may enter the Coordinator's
+// summary. Reference text and test output stay with the original delivery.
+export function referenceSummary(row:Record<string,unknown>,redact:(text:string)=>string,limit=3) {
+  if(typeof row.researchBase!=='string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(row.researchBase) ||
+    typeof row.citations!=='string') return
+  const checked=JSON.parse(row.citations) as WorkspaceVerification['citations']
+  if(!checked || !Array.isArray(checked.matched)) return
+  const references:{path:string;line:number}[]=[]
+  let room=limit>3?3000:900
+  for(const ref of checked.matched.slice(0,limit)) {
+    const item={path:redact(ref.path),line:ref.line}
+    if((room-=JSON.stringify(item).length)<0) break
+    references.push(item)
+  }
+  return {base:row.researchBase.slice(0,12),matched:checked.matched.length,mismatched:checked.mismatched,
+    truncated:checked.truncated,references,more:checked.matched.length>references.length}
+}
+
+export function readRunEvidence(db:DatabaseSync,lead:EvidenceLead,messageId:string,redact:(text:string)=>string=s=>s) {
   if(!lead.active || lead.shareDetails!==true) return
   const row=db.prepare(`WITH run AS (
     SELECT p.id AS taskId,a.version,a.attempt,json_extract(o.spec,'$.mode') AS execution,a.verdict,
@@ -75,6 +93,7 @@ export function readRunEvidence(db:DatabaseSync,lead:EvidenceLead,messageId:stri
     WHERE ${currentAccess} AND ((${memberAccess}) OR (${residentAccess}))
   ) SELECT taskId,version,attempt,execution,verdict,hasEvidence,hasReport,
     json_extract(verification,'$.status') AS verification,
+    json_extract(verification,'$.base') AS researchBase,json_extract(verification,'$.citations') AS citations,
     json_extract(verification,'$.project.baseline.status') AS projectBaseline,
     json_extract(verification,'$.project.candidate.status') AS projectCandidate,
     json_extract(verification,'$.baseline.status') AS independentBaseline,
@@ -87,7 +106,8 @@ export function readRunEvidence(db:DatabaseSync,lead:EvidenceLead,messageId:stri
   const projectBaseline=testStatus(row.projectBaseline)
   const independentBaseline=testStatus(row.independentBaseline)
   return {messageId,taskId:String(row.taskId),version:Number(row.version),attempt:Number(row.attempt),
-    execution:row.execution as 'workspace'|'review'|'desktop',verification,
+    execution:row.execution as 'workspace'|'review'|'research'|'desktop',verification,
+    ...(row.execution==='research' && row.hasReport===1?{research:referenceSummary(row,redact,32)}:{}),
     memberReport:{available:row.hasReport===1},
     // An unavailable baseline prevents its candidate from running. The
     // workspace verifier may persist the project baseline status for both.

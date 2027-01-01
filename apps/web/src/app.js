@@ -46,7 +46,7 @@ const coordinatorInstructions = coordinator => coordinator?.managed ? '发送消
 const coordinatorName = coordinator => (coordinator.managed ? 'Codex Coordinator · ' : 'Codex Desktop · ') + coordinator.name
 const childProviders = {'codex-desktop':'Codex Desktop', antigravity: 'Antigravity Desktop', claude: 'Claude Desktop'}
 const cliProviders = {'claude-cli': 'Claude Code CLI', 'agy-cli': 'Antigravity CLI', 'codex-cli': 'Codex CLI'}
-const cliExecutionLabels = {workspace: '工作区交付', review: '只读评审'}
+const cliExecutionLabels = {research: '只读调研', workspace: '工作区交付', review: '只读评审'}
 const workspaceLabels = {passed: '检查通过', failed: '检查失败', unverified: '待核对', pending: '检查待完成'}
 const codexEfforts = ['default','minimal','low','medium','high','xhigh']
 const tokenCount = new Intl.NumberFormat('zh-CN')
@@ -323,6 +323,7 @@ function render() {
     }
     $('#write').hidden = $('#coordinator-setup').hidden = true
     $('#center').classList.add('empty')
+    $('[data-first-background]')?.remove()
     $('#welcome-title').textContent = '开始一个项目'
     $('#context').innerHTML = '<button class="primary" data-action="project-new">' + icon('plus') + '新建项目</button>'
     return
@@ -965,7 +966,7 @@ function composer(el, id = '') {
     ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
     : '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
-    : managed ? (thread.lastDelivery === 'running' ? '直接留言，当前轮结束后发送…' : thread.execution === 'workspace' ? '与成员对话，继续使用原工作副本…' : '直接发给这个成员，仅在此会话显示…')
+    : managed ? (thread.lastDelivery === 'running' ? '直接留言，当前轮结束后发送…' : thread.execution === 'workspace' ? '与成员对话，继续使用原工作副本…' : thread.execution === 'research' ? '继续调研原提交，只读，不运行测试…' : '直接发给这个成员，仅在此会话显示…')
     : sessionId ? `发给 ${providerName}，可粘贴图片…` : '写给这个子会话，可粘贴图片…'
   const form = area.form
   const newDraft = form.dataset.draft !== key
@@ -1399,7 +1400,7 @@ function restoreMemberList(pane) {
 const managedDetails = new WeakMap()
 function renderManagedDetails(el, thread) {
   const {usage, workspace} = thread
-  const key = JSON.stringify([usage, workspace])
+  const key = JSON.stringify([thread.execution, usage, workspace])
   if (managedDetails.get(el) === key) return
   managedDetails.set(el, key)
   const counts = usage && [['输入', usage.input], ['输出', usage.output], ['缓存输入', usage.cached], ['推理', usage.reasoning]]
@@ -1411,7 +1412,14 @@ function renderManagedDetails(el, thread) {
   const detailsOpen = el.querySelector('details')?.open
   const usageLine = usage?.model || usageText ? `<p>最近一轮${usage?.model ? ' · ' + esc(usage.model) : ''}
       ${usageText ? `<span>${usageText}</span>` : ''}</p>` : ''
-  const workspaceCheck = check ? `<details ${detailsOpen ? 'open' : ''}>
+  const refs = workspace?.citations
+  const workspaceCheck = thread.execution === 'research' ? (refs ? `<details ${detailsOpen ? 'open' : ''}>
+      <summary>引用核对 · 命中 ${refs.matched.length} · 未命中 ${refs.mismatched}</summary>
+      <p>提交 <code title="${esc(workspace.base)}">${esc(workspace.base.slice(0,12))}</code> · 仅核实原文位置，结论仍需审查。</p>
+      ${refs.truncated ? '<p>部分引文超出核对上限，未逐条检查。</p>' : ''}
+      ${!refs.matched.length && !refs.mismatched ? '<p>未找到可核对的引用。</p>' : ''}
+      ${refs.matched.length ? '<ul>' + refs.matched.map(ref => '<li><code>' + esc(ref.path) + ':' + ref.line + '</code></li>').join('') + '</ul>' : ''}
+    </details>` : '') : check ? `<details ${detailsOpen ? 'open' : ''}>
       <summary>文件变更 <span data-check="${esc(workspace.status)}">${check}</span></summary>
       ${workspace.base?`<p>提交基线 <code title="${esc(workspace.base)}">${esc(workspace.base.slice(0,12))}</code></p>`:''}
       ${workspace.project?`<p>项目测试 · 基线${verdict(workspace.project.baseline?.status)} · 候选${verdict(workspace.project.candidate?.status)}</p>`:''}
@@ -2150,7 +2158,7 @@ async function handle(action, el) {
   if(action.startsWith('lead-') && leadUI && project) {
     const p=project
     return leadUI.handleLead(action.slice(5),id,p,{
-      dialog,send:(type,fields)=>leadAction(p,type,fields),setup:()=>setupLead(p),
+      dialog,isCurrent:()=>p.id===projectId && p.lead.version===project.lead?.version,send:(type,fields)=>leadAction(p,type,fields),setup:()=>setupLead(p),
       history:()=>{if(earlier.has(p.id)) earlier.delete(p.id);else earlier.add(p.id);render()}
     })
   }

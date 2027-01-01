@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process'
 import {access,chmod,link,mkdir,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import {join} from 'node:path'
-import {inspectWorkspace,prepareWorkspace,verifyWorkspace} from '../apps/web/src/task-workspace.ts'
+import {checkResearch,inspectWorkspace,prepareWorkspace,researchHead,verifyWorkspace} from '../apps/web/src/task-workspace.ts'
 
 const git=(cwd,...args)=>execFileSync('/usr/bin/git',args,{cwd,stdio:['ignore','pipe','pipe']}).toString().trim()
 
@@ -202,4 +202,62 @@ assert.equal((await import(entry)).default, 3)
   assert.equal(result.baseline.status,'assertion',result.baseline.detail)
   assert.equal(result.candidate.status,'pass',result.candidate.detail)
   assert.equal(result.status,'passed')
+})
+
+test('read-only members never use the working tree, its modules, tests or later commits',async t=>{
+  const {root,home}=await fixture(t)
+  await assert.rejects(prepareWorkspace(home,root,'empty',{research:true}),/提交/)
+  await assert.rejects(researchHead(''))
+  const source='export const issueQuota = 45\n'
+  await writeFile(join(root,'stock.js'),source)
+  await writeFile(join(root,'.local'),'synthetic')
+  await writeFile(join(root,'credentials.json'),'synthetic')
+  const base=commit(root)
+  assert.equal(await researchHead(root),base)
+  await mkdir(join(root,'node_modules'))
+  await writeFile(join(root,'node_modules','demo'),'synthetic')
+  await writeFile(join(root,'stock.js'),'uncommitted')
+  await writeFile(join(root,'untracked'),'untracked')
+  const options={research:true,researchBase:base}
+  const ws=await prepareWorkspace(home,root,'research',options)
+  assert.equal(ws.research,true)
+  assert.equal(await readFile(join(ws.path,'stock.js'),'utf8'),source)
+  for(const name of ['node_modules','untracked','.local','credentials.json','.git']) await assert.rejects(access(join(ws.path,name)))
+  const result=await checkResearch(ws,'stock.js:1 | export const issueQuota = 45\nstock.js:2 | invented value')
+  assert.deepEqual(result,{matched:[{path:'stock.js',line:1}],mismatched:1,truncated:false})
+  await assert.rejects(verifyWorkspace(ws),/只读/)
+  await assert.rejects(inspectWorkspace(ws),/只读/)
+  await assert.rejects(prepareWorkspace(home,root,'research',{}),/固定/)
+  for(const option of [{projectTest:'npm'},{acceptanceScript:'/private/script'}]) {
+    await assert.rejects(prepareWorkspace(home,root,'denied',{...options,...option}),/只读/)
+  }
+  const newer=commit(root)
+  assert.notEqual(newer,base)
+  await assert.rejects(prepareWorkspace(home,root,'never-open',options),/批准/)
+  assert.deepEqual(await prepareWorkspace(home,root,'research',options),ws)
+  await assert.rejects(prepareWorkspace(home,root,'research',{...options,researchBase:newer}),/固定/)
+  await checkResearch(ws)
+  await assert.rejects(checkResearch({...ws,seal:'incorrect'}),/基线/)
+  await assert.rejects(checkResearch({...ws,research:undefined}),/权限/)
+  for(const entry of ['.new-file','node_modules','other','empty-dir','symlink']) {
+    const file=join(ws.path,entry)
+    if(entry==='empty-dir') await mkdir(file)
+    else if(entry==='symlink') await symlink(join(root,'untracked'),file)
+    else await writeFile(file,'test')
+    await assert.rejects(checkResearch(ws))
+    await rm(file,{recursive:true})
+  }
+  await writeFile(join(ws.path,'stock.js'),'untrusted')
+  await assert.rejects(checkResearch(ws),/变化/)
+  assert.equal(await readFile(join(root,'stock.js'),'utf8'),'uncommitted')
+})
+
+test('a project cannot be a private copy directory, even if it has a commit',async t=>{
+  const {home}=await fixture(t)
+  const parent=join(home,'task-workspaces')
+  await mkdir(parent)
+  await writeFile(join(parent,'example'),'a')
+  commit(parent)
+  await assert.rejects(prepareWorkspace(home,parent,'copy',{research:true}),/重叠/)
+  await assert.rejects(prepareWorkspace(home,parent,'copy'),/重叠/)
 })

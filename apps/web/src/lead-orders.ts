@@ -8,7 +8,7 @@ import {contextRef} from './shared-context.ts'
 import {retryInstructions} from './project-brief.ts'
 import {readText,WorkbenchError} from './workbench-store.ts'
 import {workProgress} from './lead-progress.ts'
-import {readRunEvidence,readSharedSource} from './lead-evidence.ts'
+import {readRunEvidence,readSharedSource,referenceSummary} from './lead-evidence.ts'
 import {autoText,type ProjectInfo} from './lead-background.ts'
 import type {projectGuides} from './lead-guides.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
@@ -18,7 +18,7 @@ type Order={
   id:string;key:string;turnId:string;conversation:string;projectId:string;owner:string;revision:number
   guideVersion:number;checkedGuide:number;basisChanged:boolean;backgroundRevoked:number;privateBasis:number;job:Assignment;state:string;priority:number;reason:string|null;created:number;updated:number
   messageId:string|null;threadId:string|null;taskId:string|null;attempt:number|null;version:number|null;replyId:string|null
-  targetSession?:string;targetName?:string
+  targetSession?:string;targetName?:string;researchBase?:string
   delivery:string|null;verdict:string|null;stale:number;archived:number;confirmed:number;cancelling:number;error:string|null
   currentVersion:number|null;currentAttempt:number|null;launchedModel:string|null;launchedEffort:string|null
   retry:{taskId?:string;version?:number;text:string}|null
@@ -61,8 +61,8 @@ const latest=`o.revision=(SELECT max(z.revision) FROM lead_orders z WHERE z.conv
 function unpack(row:Record<string,unknown>) {
   const {spec,retry,...fields}=row
   // The binding is local metadata, never a model-authored job field.
-  const {targetSession,targetName,...job}=JSON.parse(String(spec))
-  return {...fields,basisChanged:!!fields.basisChanged,job,...(targetSession?{targetSession,targetName}:{}),retry:retry?JSON.parse(String(retry)):null} as Order
+  const {targetSession,targetName,researchBase,...job}=JSON.parse(String(spec))
+  return {...fields,basisChanged:!!fields.basisChanged,job,...(researchBase?{researchBase}:{}),...(targetSession?{targetSession,targetName}:{}),retry:retry?JSON.parse(String(retry)):null} as Order
 }
 function status(row:Order) {
   if(row.stale) return 'stale'
@@ -101,7 +101,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         JOIN lead_background_checks bg ON bg.turn_id=o.turn_id
         WHERE m.thread_id=t.id AND json_extract(bg.receipt,'$.revoked')=1)
         THEN '已撤回背景的成员' ELSE t.title END AS title,t.status,b.provider AS agent,x.model,x.effort,x.confirmed,
-      CASE WHEN w.thread_id IS NULL THEN 'review' ELSE 'workspace' END AS mode,
+      CASE WHEN w.thread_id IS NULL THEN 'review' WHEN json_extract(w.options,'$.research')=1 THEN 'research' ELSE 'workspace' END AS mode,
+      CASE WHEN json_extract(w.options,'$.research')=1 THEN substr(json_extract(w.workspace,'$.base'),1,12) END AS researchBase,
       json_extract(w.options,'$.projectTest') AS projectTest,
       (SELECT d.delivery FROM deliveries d WHERE d.session_id=b.session_id AND d.delivery NOT IN ('scheduled','withdrawn')
          ORDER BY d.rowid DESC LIMIT 1) AS last,
@@ -189,7 +190,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       spec={...job,targetSession:binding.sessionId,targetName}
     }
     add.run(id,turnId,lead.conversation,job.key,(prior?.revision??0)+1,JSON.stringify(spec),prior?.priority??job.priority,
-      auto && job.mode!=='desktop'?'queued':'suggested',retry,now,now)
+      auto && job.mode!=='desktop' && job.mode!=='research'?'queued':'suggested',retry,now,now)
     guides.trackOrder(lead,id)
     return byId(id)!
   }
@@ -221,7 +222,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       // than an arbitrarily truncated string, especially when finding old work.
       const page=rows.slice(start,start+12)
       while(page.length>1 && JSON.stringify(page).length>5700) page.pop()
-      return {[scope]:page,total:rows.length,nextBefore:start+page.length<rows.length?cursor(page.at(-1)!):undefined}
+      return {...(scope==='tasks'?{tasks:page}:{members:page}),total:rows.length,nextBefore:start+page.length<rows.length?cursor(page.at(-1)!):undefined}
     }
     const row=byKey(lead,key)
     if(!row || row.projectId!==lead.projectId || row.owner!==lead.owner) return {key,status:'missing'}
@@ -241,13 +242,14 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       return {key,status:'withheld'}
     }
     if(field==='evidence') {
-      const evidence=row.messageId && readRunEvidence(db,lead,row.messageId)
+      const evidence=row.messageId && readRunEvidence(db,lead,row.messageId,redact)
       return evidence?{key,status:status(row),...evidence}:{key,status:'withheld'}
     }
     // Only this dispatch's answer is eligible. Never substitute a later
     // member chat or infer revised requirements from the original job.
     const data=row.messageId?db.prepare(`SELECT
         m.text AS report,
+        json_extract(e.verification,'$.base') AS researchBase,json_extract(e.verification,'$.citations') AS citations,
         CASE WHEN a.version>1 THEN q.text END AS revised,
         json_extract(e.verification,'$.status') AS verification, json_extract(e.usage,'$.model') AS model,
         json_extract(e.verification,'$.project.baseline.status') AS baselineTest,
@@ -260,7 +262,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         WHERE d.message_id=? AND p.project_id=? AND p.coordinator_id=? AND p.thread_id=?`)
       .get(row.messageId,lead.projectId,lead.owner,row.threadId):undefined
     if((row.messageId && !data) || (!row.messageId && row.retry?.taskId)) return field?{key,status:'withheld'}:summary(row,redact)
-    const {report,revised,...evidence}=data??{}
+    const {report,revised,researchBase,citations,...evidence}=data??{}
+    const research=row.job.mode==='research' && typeof report==='string' && referenceSummary({researchBase,citations},redact)
     const amended=typeof revised==='string'
     const goal=amended?revised:row.job.goal
     if(field) {
@@ -284,7 +287,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       if(!text) invalid()
       return {...head,text,truncated:false}
     }
-    const base={...summary(row,redact),...evidence,...(expectedId?{}:{context:row.job.context,projectTest:row.job.projectTest})}
+    const base={...summary(row,redact),...evidence,...(research?{research}:{}),...(expectedId?{}:{context:row.job.context,projectTest:row.job.projectTest})}
     const truncatedFields:InspectField[]=[]
     let remaining=5800-JSON.stringify(base).length
     const excerpt=(name:InspectField,value:string,limit:number)=>{
@@ -359,16 +362,30 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     const pool=poolFor(lead,redact)
     const pinned=guides.current(lead)
     const progress=workProgress(tasks.map(row=>({...row,status:status(row)})),pinned.version)
+    // Carry a small, versioned index beyond the dialogue window. Reuse
+    // inspect's permission and current-attempt checks, never member chat.
+    const findings=[]
+    for(const row of tasks) {
+      if(row.job.mode!=='research' || !row.confirmed || row.archived || row.basisChanged || row.backgroundRevoked ||
+         row.checkedGuide!==pinned.version || status(row)!=='accepted' || row.delivery!=='answered') continue
+      const result=inspect(lead,row.key,row.id)
+      if(!('research' in result) || !result.research?.matched || result.research.truncated || result.research.mismatched ||
+         !('excerpt' in result) || typeof result.excerpt!=='string' || !result.excerpt) continue
+      const {base,references,matched}=result.research
+      findings.push({key:row.key,member:row.threadId,base,matched,references:references.slice(0,2),
+        excerpt:result.excerpt.slice(0,280).toWellFormed()})
+      if(findings.length>=3) break
+    }
     const counts:Record<string,number>={}
     for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
     const result={
-      project,
+      project,...(findings.length?{findings}:{}),
       ...(pinned.version?{pinned:{...pinned,source:'user'}}:{}),
       work:{total:progress.total,accepted:progress.accepted,attention:progress.attention,active:progress.active,
         waiting:progress.waiting,closed:progress.closed,next:progress.next},
-      dispatch:autoText(lead)?'文本自动，资料及工作区须确认':'等待逐项或一键确认',
+      dispatch:autoText(lead)?'文本自动，调研、资料及工作区须确认':'等待逐项或一键确认',
       agents:agents(lead),limits:{maxParallel:lead.maxParallel,capacity:96},
-      capabilities:'CLI 支持独立会话，文本评审与工作副本分开。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
+      capabilities:'CLI 支持独立会话，区分文本评审、已提交快照的只读调研与开发副本。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
         (lead.shareDetails?'可按需用 field 分页核对当前派单的要求、回报原文和 evidence 执行依据。':'只允许使用摘录，不可用 field 读取原文。')+
@@ -385,15 +402,22 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       else result.tasks.pop()
     }
     while(JSON.stringify(result).length>15800 && result.shared.length) result.shared.pop()
+    while(JSON.stringify(result).length>15800 && findings.length) findings.pop()
     return result
   }
-  function approve(lead:Lead,ids:string[],confirmed=false) {
+  function approve(lead:Lead,ids:string[],confirmed=false,researchBase?:unknown) {
     if(!ids.length || ids.length>96) return conflict('请检查待确认任务。')
     for(const id of ids) {
       const row=expecting(lead,id)
       if(row.backgroundRevoked || row.state!=='suggested') return conflict('建议已更新，请刷新。')
-      if(row.privateBasis && !confirmed) return conflict('请先核对将发给成员的任务正文。')
-      if(row.job.mode==='desktop' && !preview(row)) return conflict('派发依据已变化，请重新核对。')
+      if((row.privateBasis || row.job.mode==='research') && !confirmed) return conflict('请先核对将发给成员的任务正文。')
+      if(row.job.mode==='research' && !row.job.member) {
+        if(typeof researchBase!=='string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(researchBase)) {
+          return conflict('请先核对要调研的提交。')
+        }
+        db.prepare("UPDATE lead_orders SET spec=json_set(spec,'$.researchBase',?) WHERE id=?").run(researchBase,row.id)
+      }
+      if((row.job.mode==='desktop' || row.job.mode==='research') && !preview(row)) return conflict('派发依据已变化，请重新核对。')
       try {validate(lead,row.job,row.targetSession)} catch {return conflict('成员范围、模型或资料版本已变化，请重新核对。')}
       guides.confirm(lead,row.id)
       mark(id,'queued')
@@ -527,6 +551,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         }
         const params={requestId:row.id,coordinatorId:lead.owner,
           ...(member?{threadId:spec.member}:{title:spec.title,execution:spec.mode,provider:spec.agent,...launch}),
+          ...(!member && spec.mode==='research'?{researchBase:row.researchBase}:{}),
           ...(!member && spec.projectTest?{projectTest:spec.projectTest}:{}),
           ...(spec.context?{context:spec.context}:{}),
           ...(row.retry?.taskId?{taskId:row.retry.taskId,version:row.retry.version}:{}),
@@ -647,7 +672,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
           inputs(row,row.job,guideVersion):undefined
         const reviewRequested=checked.has(row.messageId+':check:'+guideVersion)
         return {...fields,status:status(row),supplement:retry?.text,...(reviewRequested?{reviewRequested}:{}),...(basisReview?{basisReview}:{}),
-          ...(row.job.mode==='desktop' || row.privateBasis && row.state==='suggested'?{dispatchText:preview(row)}:{})}
+          ...(row.job.mode==='desktop' || (row.privateBasis || row.job.mode==='research') && row.state==='suggested'?{dispatchText:preview(row)}:{})}
       })
     },
     proposals(project:string) {

@@ -145,7 +145,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
             <div><label for="lead-policy">执行策略</label><select id="lead-policy" name="policy"><option value="confirm">逐项确认</option><option value="auto">自动执行文本任务</option></select></div>
             <label>并行任务上限<input name="maxParallel" type="number" min="1" max="24" step="1" required></label>
           </div>
-          <p>仅 CLI 文本任务可自动执行。工作副本、常驻派单和归档都要先确认。</p>
+          <p>仅 CLI 文本任务可自动执行。只读调研、工作副本、常驻派单和归档都要先确认。</p>
           <fieldset>
             <legend>可派发的成员</legend>
             <div class="lead-agents">${agents.map(([value,label])=>`<label><input type="checkbox" name="agent" value="${value}">${label}</label>`).join('')}</div>
@@ -160,7 +160,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
         <section aria-labelledby="lead-sharing-title">
           ${project.projectBackground && project.lead?'<p>可在中栏「项目背景」查看并调整已授权的资料和自动文本派单权限。切换账号后需重新选择。</p>':''}
           <h3 id="lead-sharing-title">发送范围</h3>
-          <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
+          <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。已验收且引用匹配的调研会保留近期摘要和原提交位置。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
           <label class="lead-checkbox"><input type="checkbox" name="shareDetails">允许按需查阅本次协调中已派任务的完整要求和回报</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareMembers">纳入本项目原有 CLI 成员${currentFlow?'代号':'名单'}及已发布资料的名称和版本</label>
           <label class="lead-checkbox" ${currentFlow?'':'hidden'}><input type="checkbox" name="shareSources">允许主模型按需读取已批准派单所附的资料正文。须同时勾选完整要求和资料索引，只开放相同任务的当前版本。</label>

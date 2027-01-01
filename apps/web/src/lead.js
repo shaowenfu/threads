@@ -226,7 +226,7 @@ function orderBlock(r,project) {
       </div>
     </div>
     <div class="lead-task-meta">
-      ${html(agents[j.agent])} · ${desktop?'原桌面会话':j.mode==='workspace'?'独立工作副本':'文本评审'}${r.attempt?' · 第 '+r.attempt+' 次':''}
+      ${html(agents[j.agent])} · ${desktop?'原桌面会话':j.mode==='workspace'?'独立工作副本':j.mode==='research'?'只读调研':'文本评审'}${r.attempt?' · 第 '+r.attempt+' 次':''}
       ${r.version?' · v'+r.version:''}${member?` · <button type="button" data-action="thread" data-id="${html(member.id)}">进入成员对话 ↗</button>`:''}
       ${r.taskId?`<button type="button" data-action="brief-task" data-id="${html(r.taskId)}">任务与交付</button>`:''}
     </div>
@@ -329,7 +329,7 @@ export function leadBar(root,project,earlier) {
 const guideDetails=g=>detailPairs([['目标',g.goal],['约束',g.constraints],['验收条件',g.acceptance]])
 const requirementsPreview=r=>detailPairs([['目标',r.job.goal],['范围',r.job.scope],['交付物',r.job.deliverable],
   ['验收',r.job.acceptance],['补充说明',r.supplement]])
-export function handleLead(action,id,project,{dialog,send,setup,history}) {
+export async function handleLead(action,id,project,{dialog,send,setup,history,isCurrent}) {
   if(action==='setup') return setup()
   if(action==='history') return history()
   if(action==='resume') return send('resume',{})
@@ -352,9 +352,13 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
     const rows=(action==='approve'?[r]:c.orders.filter(o=>o.turnId===id)).filter(o=>o?.status==='suggested')
     if(!rows.length || rows.some(o=>!approvable(o,project))) throw Error('建议或成员绑定已更新，请刷新后核对。')
     const hasBackground=rows.some(o=>o.privateBasis)
-    const launch=()=>send('approve',{ids:rows.map(v=>v.id),...(hasBackground?{confirm:true}:{})})
+    const research=rows.filter(o=>o.job.mode==='research')
+    const fresh=research.find(o=>!o.job.member)
+    const researchBase=fresh?await send('previewResearch',{id:fresh.id}):undefined
+    if(fresh && (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(researchBase) || !isCurrent())) throw Error('请回到原项目重试。')
+    const launch=()=>send('approve',{ids:rows.map(v=>v.id),...(hasBackground||research.length?{confirm:true}:{}),researchBase})
     const changed=rows.some(o=>c.guide?.version>(o.checkedGuide||0))
-    if(changed || hasBackground || rows.some(o=>desktopOrder(o)||o.job.mode==='workspace'||o.job.context)) {
+    if(changed || hasBackground || research.length || rows.some(o=>desktopOrder(o)||o.job.mode==='workspace'||o.job.context)) {
       const items=rows.map(order=>{
         const {job}=order
         if(desktopOrder(order)) return `<section class="lead-dispatch-preview">
@@ -363,19 +367,20 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
           <details open><summary>${dispatchTitle}</summary>${dispatchPreview(order.dispatchText)}</details>
         </section>`
         const check=projectCheck(job)
-        return `<p><strong>${html(job.title)}</strong> · ${html(agents[job.agent])} · ${job.mode==='workspace'?'开发':'文本评审'}
+        return `<p><strong>${html(job.title)}</strong> · ${html(agents[job.agent])} · ${job.mode==='workspace'?'开发':job.mode==='research'?'只读调研 · '+html(job.member?(project.threads.find(t=>t.id===job.member)?.workspace?.base?.slice(0,12)||'原提交'):researchBase.slice(0,12)):'文本评审'}
           ${job.context?' · '+html(job.context.name)+' v'+job.context.version:''}
           ${check?'<br>项目回放 · '+html(check):''}</p>
-          ${order.privateBasis?'<details open><summary>给成员的任务正文</summary><div class="lead-original">'+html(order.dispatchText)+'</div></details>':''}`
+          ${order.privateBasis || job.mode==='research'?'<details open><summary>给成员的任务正文</summary><div class="lead-original">'+html(order.dispatchText)+'</div></details>':''}`
       })
       const disclosure=hasBackground?'<p>请核对正文是否引用了仅供主模型使用的项目背景。</p>':''
       const desktopNote=rows.some(desktopOrder)?'<p>桌面派单会唤起指定的原会话，使用原账号额度。回复摘录将交给主模型。任务在原客户端权限下执行，无独立工作副本。</p>':''
       const sourceNote=rows.some(o=>o.job.context)?'<p>所列资料的完整正文会交给相应 CLI 成员。可在项目简报中核对当前版本。'+
         (project.lead?.shareSources?'主模型可按需查询本次派单绑定的正文。':'成员的回报也可能提到资料内容。')+'</p>':''
+      const researchNote=research.length?'<p>只读查看已提交的 Git 快照，不含未提交改动和本地依赖，不运行项目测试。续问沿用原提交。成员的回报摘录与引用位置会交给主模型。引用命中不能代替验收。</p>':''
       const workspaceNote=rows.some(o=>o.job.mode==='workspace')?'<p>开发任务可读取提交快照，在隔离副本写文件并执行测试。合并仍需人工核对。</p>':''
       const basis=changed?'<p>项目要求已改为 v'+c.guide.version+'，请核对原任务能否继续，不会自动把新版全文发给成员。</p>'+guideDetails(c.guide)+
         rows.filter(o=>!desktopOrder(o)).map(o=>'<details open><summary>'+html(o.job.title)+'</summary>'+requirementsPreview(o)+'</details>').join(''):''
-      return dialog('确认派发',`<p>以下成员将按各自的权限接收任务，可能使用模型额度。</p>${basis}${disclosure}${desktopNote}${sourceNote}${workspaceNote}${items.join('')}`,'确认派发',launch)
+      return dialog('确认派发',`<p>以下成员将按各自的权限接收任务，可能使用模型额度。</p>${basis}${disclosure}${desktopNote}${sourceNote}${researchNote}${workspaceNote}${items.join('')}`,'确认派发',launch)
     }
     return launch()
   }
@@ -419,6 +424,7 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
     const reply=original || project.messages.find(m=>m.id==='report-'+r.messageId)
     return dialog('核验交付',body+reviewRequirements(project,r)+`
       <details><summary>成员原始回报</summary><div class="lead-original">${html(reply?.text||'暂无正文')}</div></details>
+      ${r.job.mode==='research'?'<p>请打开成员会话核对提交和引用。命中仅说明原文位置相符，仍需判断结论和遗漏。</p>':''}
       ${r.job.mode==='workspace'?'<p>请在成员会话检查文件差异和测试。验收不会合并文件。</p>':''}
       <label>结论<select name="verdict" required><option value="">选择核验结果</option><option value="accept">通过</option><option value="return">退回</option></select></label>
       <label>核对依据<textarea name="text" required maxlength="4000" placeholder="已核对的结果、缺口或复验步骤"></textarea></label>`,'记录结论',data=>op('review',data))

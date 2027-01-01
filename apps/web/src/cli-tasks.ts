@@ -1,3 +1,5 @@
+import {researchLookup} from './research-lookup.ts'
+import {researchPrompt} from './research-citations.ts'
 import {WorkspaceIsolationFailure} from '../../../packages/adapters/src/native-workspace.ts'
 import {execution,executionOptions} from './execution.ts'
 import {memberLifecycle} from './member-lifecycle.ts'
@@ -386,7 +388,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
   }
 }
 
-export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,changed:()=>void,agy:RunAgy=runAgy,codex:RunAgy=codexRunner(undefined)) {
+export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,changed:()=>void,agy:RunAgy=runAgy,codex:ReturnType<typeof codexRunner>=codexRunner(undefined)) {
   const active = new Map<string,{controller:AbortController;question?:Question;cancelling:boolean}>()
   const waiting = new Map<string,Question>()
   let closed=false
@@ -439,25 +441,30 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       }
       const write=store.jobs.isWorkspace(task.threadId)
       const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(write?1_800_000:300_000)])
-      const ws=write?await store.jobs.prepare(task.threadId,task.path,signal):undefined
+      let lookup:ReturnType<typeof researchLookup>|undefined
+      const ws=write?await store.jobs.prepare(task.threadId,task.path,signal,
+        isCodex?files=>{lookup=researchLookup(files)}:undefined):undefined
       signal.throwIfAborted()
       if(write) idle=setTimeout(()=>controller.abort(),600_000)
-      const job:ClaudeRun={...task,...(ws?{execution:'workspace',path:ws.path}:{}),
+      const job:ClaudeRun={...task,...(ws?{execution:ws.research?'research':'workspace',path:ws.path}:{}),
         onUsage:u=>{if(active.has(task.messageId) && !stopping()) store.jobs.saveUsage(task.messageId,u)},
         onStopped:()=>{providerStopped=true}}
+      if(ws?.research) job.text=researchPrompt(ws.base,task.text)
       async function invoke() {
         signal.throwIfAborted()
         if (stopping()) throw Error('Stop requested')
         invoked=true
         providerStopped=false
         providerFinished=false
-        const answer=await (isAgy||isCodex ? (isCodex?codex:agy)(job,progress,signal,nativeId=>{
+        const identify=(nativeId:string)=>{
           if (!active.has(task.messageId)) throw Error('Inactive delivery')
           store.identify({...task,resume:job.resume,sessionId:job.sessionId},nativeId)
           job.sessionId=nativeId
           confirmed=true
           changed()
-        }) : run(job,progress,signal))
+        }
+        const answer=await (isCodex?codex(job,progress,signal,identify,{lookup}):
+          isAgy?agy(job,progress,signal,identify):run(job,progress,signal))
         if (active.has(task.messageId) && !stopping()) providerFinished=true
         return answer
       }
@@ -466,7 +473,10 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       signal.throwIfAborted()
       if (stopping()) throw Error('Stop requested')
       if (!confirmed) throw Error('Missing session confirmation')
-      if(ws && !task.direct) {
+      if(ws?.research) {
+        progress('tool','正在核对只读副本和报告中的引用')
+        await store.jobs.verifyResearch(task.messageId,ws,answer,signal)
+      } else if(ws && !task.direct) {
         progress('tool','正在独立检查工作目录改动')
         const report=await store.jobs.verify(task.messageId,ws,signal)
         if(report.status==='failed' && report.digest && store.canRepair(task)) {

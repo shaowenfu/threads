@@ -9,7 +9,7 @@ export function isResidentAgent(agent:unknown):agent is ResidentAgentId {
   return agent==='codex-desktop'||agent==='antigravity'
 }
 export type Assignment={
-  key:string;title:string;agent:AgentId;mode:'review'|'workspace'|'desktop'
+  key:string;title:string;agent:AgentId;mode:'review'|'research'|'workspace'|'desktop'
   goal:string;scope:string;deliverable:string;acceptance:string
   projectTest?:'node'|'npm';requireApproval?:boolean
   priority:number;after:string[];member?:string;model?:string;effort?:string
@@ -36,7 +36,7 @@ const tools:ToolSpec[]=[
   inspect,
   {name:'dispatch',description:'生成一张可启动的任务卡，同一轮可并列调用多次。使用全新且稳定的 key，重复同一项沿用原 key。新建成员或以 member 续接。等待确认或排队都不代表正在执行。',
     inputSchema:schema({
-      key,title:string(100),agent:{type:'string',enum:agentIds},mode:{type:'string',enum:['review','workspace']},
+      key,title:string(100),agent:{type:'string',enum:agentIds},mode:{type:'string',enum:['review','research','workspace']},
       goal:string(4000),scope:string(2000,'工作边界、允许触及的文件和禁止项'),deliverable:string(1200),acceptance:string(1600),
       priority:{type:'integer',minimum:0,maximum:3,description:'默认 1，较大者优先'},
       requireApproval:{type:'boolean',description:'用户想先看任务建议、暂不启动时设为 true。只能额外要求确认，不能取消项目的确认要求。'},
@@ -57,7 +57,7 @@ export function coordinatorTools(readOnly:boolean,agents:readonly AgentId[]=cliA
   return tools.flatMap(tool=>{
     if(tool.name!=='dispatch') return [tool]
     if(!agents.length) return []
-    const modes=agents.some(a=>!isResidentAgent(a))?['review','workspace']:[]
+    const modes=agents.some(a=>!isResidentAgent(a))?['review','research','workspace']:[]
     if(agents.some(isResidentAgent)) modes.push('desktop')
     const inputSchema=tool.inputSchema
     return [{...tool,inputSchema:{...inputSchema,properties:{
@@ -86,7 +86,7 @@ function number(v:unknown,min:number,max:number) {
 export function readJob(value:unknown):Assignment {
   const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest','requireApproval'])
   const key=id(v.key)
-  if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='workspace' && v.mode!=='desktop')) reject()
+  if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='research' && v.mode!=='workspace' && v.mode!=='desktop')) reject()
   if ((v.mode==='desktop')!==isResidentAgent(v.agent)) reject()
   if (v.mode==='desktop' && (!v.member || v.context!==undefined)) reject()
   const after=v.after===undefined?[]:v.after

@@ -1,3 +1,4 @@
+import {researchHead} from './task-workspace.ts'
 import {coordinate} from '../../../packages/coordinator/src/index.ts'
 import {autoText,type Prepared} from './lead-background.ts'
 import type {IdleProof} from './lead-control.ts'
@@ -211,7 +212,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         return {id:lead.conversation}
       }
       if(p.type==='approve' && Array.isArray(p.ids)) {
-        return orders.approve(lead,p.ids.map(id=>readId(id,'派发建议')),p.confirm===true)
+        return orders.approve(lead,p.ids.map(id=>readId(id,'派发建议')),p.confirm===true,p.researchBase)
       }
       const id=readId(p.id,'记录编号')
       if(p.type==='stop') {
@@ -262,6 +263,16 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     action(input:unknown,proof?:IdleProof) {
       if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查请求。')
       const p=input as Input
+      if(p.type==='previewResearch') {
+        const lead=check(readId(p.projectId,'项目编号'),p)
+        const order=orders.expecting(lead,readId(p.id,'派发建议'))
+        if(order.job.mode!=='research' || order.job.member || order.backgroundRevoked || order.state!=='suggested') {
+          return conflict('请核对待启动的调研建议。')
+        }
+        return researchHead(store.location(lead.projectId)).then(id=>({id})).catch(()=>{
+          throw new WorkbenchError(409,'只读调研需要 Git 项目根目录和已有提交。也可以先在项目背景中选择资料。')
+        })
+      }
       if(p.type==='previewBackground') return data.backgrounds.preview(p)
       const apply=(prepared?:Prepared)=>{
         const result=act(p,proof,prepared)

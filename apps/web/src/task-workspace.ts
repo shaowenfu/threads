@@ -3,17 +3,19 @@ import {createHash} from 'node:crypto'
 import {constants} from 'node:fs'
 import {cp,lstat,mkdir,mkdtemp,open,readlink,readdir,realpath,rename,rm,symlink,writeFile} from 'node:fs/promises'
 import {dirname,isAbsolute,join,normalize,relative,resolve} from 'node:path'
+import {researchCitations} from './research-citations.ts'
 import {runWorkspaceTest,type WorkspaceTest} from './task-workspace-test.ts'
 
-export type TaskWorkspace = {path:string;base:string;root:string;seal:string}
-export type WorkspaceOptions = {acceptanceScript?:string;projectTest?:'node'|'npm'}
+export type TaskWorkspace = {path:string;base:string;root:string;seal:string;research?:true}
+export type WorkspaceOptions = {research?:true;researchBase?:string;acceptanceScript?:string;projectTest?:'node'|'npm'}
 export type WorkspaceChanges = {base:string;paths:string[];diff:string;digest:string;patchPath:string}
 export type WorkspaceVerification = WorkspaceChanges & {
   status:'passed'|'failed'|'unverified';passed:boolean;reason?:string
+  citations?:ReturnType<typeof researchCitations>
   baseline?:WorkspaceTest;candidate?:WorkspaceTest
   project?:{baseline:WorkspaceTest;candidate:WorkspaceTest}
 }
-type Pin = {root:string;base:string;baseline:string;modules:string;acceptance?:string;projectTest?:WorkspaceOptions['projectTest']}
+type Pin = {research?:true;root:string;base:string;baseline:string;modules:string;acceptance?:string;projectTest?:WorkspaceOptions['projectTest']}
 type File = {contents:Buffer;executable:boolean}
 type Snapshot = Map<string,File>
 
@@ -99,23 +101,46 @@ async function scan(path:string,visit:(entry:string,path:string,stats:Awaited<Re
   } finally { await directory.close() }
 }
 
-async function snapshot(path:string) {
+async function snapshot(path:string,strict=false) {
+  const directories=new Set<string>()
   const files:Snapshot=new Map()
   let total=0
   await scan(path,async (entry,file,stats)=>{
-    if (excluded(entry)) return false
-    if (stats.isDirectory()) return true
+    if (excluded(entry)) {
+      if(strict) throw new Error('只读副本出现额外文件。')
+      return false
+    }
+    if (stats.isDirectory()) {
+      if(strict) {
+        if(directories.size>=20_000) throw new Error('只读副本的目录过多。')
+        directories.add(entry)
+      }
+      return true
+    }
     if (!stats.isFile()) throw new Error(`工作副本包含链接或特殊文件：${entry}`)
     const value=await readRegular(file)
     total+=value.contents.length
     if (total>treeLimit || files.size>=20_000) throw new Error('工作副本超过大小限制。')
+    if(strict) {
+      for(let dir=dirname(entry);dir!=='.' && directories.delete(dir);dir=dirname(dir)) {}
+    }
     files.set(entry,value)
     return false
   })
+  if(directories.size) throw new Error('只读副本出现额外目录。')
   return files
 }
 
-async function committed(root:string):Promise<{base:string;files:Snapshot}> {
+export async function researchHead(root:string) {
+  if(!isAbsolute(root)) throw new Error('请指定 Git 项目根目录。')
+  const repo=await realpath(root)
+  const top=(await git(repo,['rev-parse','--show-toplevel'])).toString().replace(/\n$/u,'')
+  const id=(await git(repo,['rev-parse','--verify','HEAD^{commit}'],undefined,1024)).toString().trim()
+  if(top!==repo || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(id)) throw new Error('需要 Git 项目根目录和可用提交。')
+  return id
+}
+
+async function committed(root:string,expected?:string):Promise<{base:string;files:Snapshot}> {
   const emptyProject=()=>({base:'empty',files:new Map<string,File>()})
   const needsCommit=()=>new Error('项目目录已有文件。请初始化 Git 并提交现有文件，或选择空目录。')
   let top:string
@@ -141,6 +166,7 @@ async function committed(root:string):Promise<{base:string;files:Snapshot}> {
   }
   const base=head.stdout.toString().trim()
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(base)) throw new Error('Git 基线无效。')
+  if(expected && expected!==base) throw new Error('Git 提交与批准时不同，未读取新版本。请核对后重新提出调研。')
   const records=utf8.decode(await git(root,['ls-tree','-rlz','--full-tree',base])).split('\0').filter(Boolean)
   let total=0
   const entries=records.flatMap(record=>{
@@ -242,7 +268,7 @@ async function dependencyFingerprint(directory:string) {
 }
 
 function workspace(folder:string,pin:Pin):TaskWorkspace {
-  return {path:join(folder,'work'),root:pin.root,base:pin.base,seal:digest(JSON.stringify(pin))}
+  return {path:join(folder,'work'),root:pin.root,base:pin.base,seal:digest(JSON.stringify(pin)),...(pin.research?{research:true}:{})}
 }
 
 async function loadPin(folder:string):Promise<Pin> {
@@ -252,10 +278,15 @@ async function loadPin(folder:string):Promise<Pin> {
 export async function prepareWorkspace(home:string,root:string,key:string,options:WorkspaceOptions={}):Promise<TaskWorkspace> {
   if (process.platform!=='linux' || !isAbsolute(home) || !isAbsolute(root) || !key || key.length>256 ||
     (options.projectTest!==undefined && !['node','npm'].includes(options.projectTest))) throw new Error('任务工作目录参数无效。')
+  if(options.researchBase!==undefined && (!options.research || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.researchBase))) throw new Error('调研提交编号无效。')
+  if(options.research!==undefined && (options.research!==true || options.acceptanceScript!==undefined || options.projectTest!==undefined)) {
+    throw new Error('只读调研不允许运行项目测试或验收脚本。')
+  }
   const project=await realpath(root)
   const privateHome=await realpath(home)
   if (!(await lstat(project)).isDirectory() || within(project,privateHome)) throw new Error('任务副本必须在项目外的私有目录。')
   const parent=join(privateHome,'task-workspaces')
+  if(within(project,parent) || within(parent,project)) throw new Error('项目与工作副本目录不能重叠。')
   await mkdir(parent,{recursive:true,mode:0o700})
   if (await realpath(parent)!==parent) throw new Error('任务目录不能是符号链接。')
   const folder=join(parent,digest(key))
@@ -271,21 +302,22 @@ export async function prepareWorkspace(home:string,root:string,key:string,option
   const existing=async ()=>{
     if (await realpath(folder)!==folder) throw new Error('任务目录不能是符号链接。')
     const pin=await loadPin(folder)
-    if (pin.root!==project || pin.acceptance!==(acceptance && digest(acceptance)) || pin.projectTest!==options.projectTest) {
+    if (pin.research!==options.research || options.researchBase && options.researchBase!==pin.base || pin.root!==project || pin.acceptance!==(acceptance && digest(acceptance)) || pin.projectTest!==options.projectTest) {
       throw new Error('该任务键已固定到不同的项目或验收条件。')
     }
     return workspace(folder,pin)
   }
   if (await exists(folder)) return existing()
-  const {base,files}=await committed(project)
+  const {base,files}=await committed(project,options.researchBase)
+  if(options.research && !files.size) throw new Error('只读调研需要已有 Git 提交并包含可读文件。也可以先提供项目背景。')
   const staging=await mkdtemp(join(parent,'prepare-'))
   try {
-    await writeSnapshot(join(staging,'base'),files)
+    if(!options.research) await writeSnapshot(join(staging,'base'),files)
     const modules=join(staging,'modules')
     await mkdir(modules,{mode:0o700})
-    await dependencies(project,modules,files)
+    if(!options.research) await dependencies(project,modules,files)
     const pin:Pin={root:project,base,baseline:fingerprint(files),modules:await dependencyFingerprint(modules),
-      acceptance:acceptance && digest(acceptance),projectTest:options.projectTest}
+      acceptance:acceptance && digest(acceptance),projectTest:options.projectTest,research:options.research}
     await writeSnapshot(join(staging,'work'),files)
     await cp(modules,join(staging,'work'),{recursive:true,verbatimSymlinks:true,force:false})
     if (acceptance) await writeFile(join(staging,'acceptance.mjs'),acceptance,{mode:0o600,flag:'wx'})
@@ -323,13 +355,32 @@ async function noOverwrite(root:string,path:string,baseline:Snapshot) {
   }
 }
 
-async function collect(task:TaskWorkspace) {
+async function checkedPin(task:TaskWorkspace) {
   const folder=dirname(task.path)
   if (task.path!==join(folder,'work') || await realpath(folder)!==folder || await realpath(task.root)!==task.root) {
     throw new Error('任务工作目录无效。')
   }
   const pin=await loadPin(folder)
   if (pin.root!==task.root || pin.base!==task.base || workspace(folder,pin).seal!==task.seal) throw new Error('任务基线已变化。')
+  if(pin.research!==task.research) throw new Error('任务权限已变化。')
+  return {folder,pin}
+}
+
+// Validate the very same copy on resume and on return. Never open a path
+// supplied by the model, nor invoke the project to check a citation.
+export type ResearchFiles=ReadonlyMap<string,{contents:Buffer}>
+export async function checkResearch(task:TaskWorkspace,answer='',capture?:(files:ResearchFiles)=>void) {
+  const {pin}=await checkedPin(task)
+  if(!pin.research) throw new Error('需要只读调研副本。')
+  const current=await snapshot(task.path,true)
+  if(fingerprint(current)!==pin.baseline) throw new Error('只读调研副本已变化。')
+  capture?.(current)
+  return researchCitations(answer,current)
+}
+
+async function collect(task:TaskWorkspace) {
+  const {folder,pin}=await checkedPin(task)
+  if(pin.research) throw new Error('只读调研不能生成补丁或运行测试。')
   const baseline=await snapshot(join(folder,'base'))
   if (fingerprint(baseline)!==pin.baseline) throw new Error('任务基线已变化。')
   const current=await snapshot(task.path)

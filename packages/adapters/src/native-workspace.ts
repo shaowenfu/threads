@@ -99,7 +99,8 @@ function releaseClaudeMounts(owned: Map<string,BigIntStats>) {
   }
 }
 
-export async function nativeWorkspaceLaunch(binary: string, path: string, provider: WorkspaceProvider, signal: AbortSignal) {
+export async function nativeWorkspaceLaunch(binary: string, path: string, provider: WorkspaceProvider, signal: AbortSignal,
+  execution: 'workspace' | 'research' = 'workspace') {
   const home = realpathSync(homedir())
   if (!isAbsolute(path) || !statSync(path).isDirectory()) {
     throw new WorkspaceIsolationFailure('需要绝对工作副本路径。')
@@ -111,6 +112,9 @@ export async function nativeWorkspaceLaunch(binary: string, path: string, provid
   if (cwd === '/' || inside(cwd, home) || inside(cwd, profile) || inside(profile, cwd) ||
       ['/usr', '/etc', '/dev', '/proc', '/sys', '/run', '/bin', '/sbin', '/lib', '/lib64'].some(root => inside(root, cwd))) {
     throw new WorkspaceIsolationFailure('工作副本与系统目录或本机配置重叠。')
+  }
+  if (execution === 'research' && ['.git', 'node_modules'].some(name => optionalExists(join(cwd, name)))) {
+    throw new WorkspaceIsolationFailure('研究需要不含 Git 元数据或已安装依赖的提交快照。')
   }
   if (provider.kind === 'agy' && agyWorkspaceConfig.some(file => optionalExists(join(cwd, file)))) {
     throw new WorkspaceIsolationFailure('Antigravity 工作副本含可执行的项目配置。')
@@ -220,11 +224,13 @@ export async function nativeWorkspaceLaunch(binary: string, path: string, provid
       }
       env.AGY_CLI_DISABLE_AUTO_UPDATE = '1'
     }
-    mount(cwd, cwd, true)
-    const git = join(cwd, '.git')
-    if (optionalExists(git)) mount(git)
+    mount(cwd, cwd, execution === 'workspace')
+    if (execution === 'workspace') {
+      const git = join(cwd, '.git')
+      if (optionalExists(git)) mount(git)
+    }
     args.push('--chdir', cwd, '--', executable)
-    if (provider.kind === 'claude' && provider.gateway) reserveClaudeMounts(cwd,owned)
+    if (execution === 'workspace' && provider.kind === 'claude' && provider.gateway) reserveClaudeMounts(cwd,owned)
     return {binary: bwrap, args, cwd, env, cleanup}
   } catch {
     cleanup()
