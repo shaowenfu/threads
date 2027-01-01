@@ -12,7 +12,7 @@
   "scripts": {
     "start": "node apps/web/src/index.ts",
     "check": "tsc --noEmit && npm test",
-    "test": "node --test test.mjs"
+    "test": "node --test --test-concurrency=2 \"tests/*.test.mjs\""
   },
   "devDependencies": {
     "@types/node": "24.19.5",

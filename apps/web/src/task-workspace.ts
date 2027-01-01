@@ -418,6 +418,14 @@ export async function inspectWorkspace(task:TaskWorkspace):Promise<WorkspaceChan
   return savePatch(await collect(task))
 }
 
+// A failing control does not prove the member introduced a regression. A
+// missing test in an empty baseline (exit 0) still permits a candidate retry.
+export function projectBlockedOnBoth(result:Pick<WorkspaceVerification,'candidate'|'project'>) {
+  const tests=result.project
+  return !!(tests && tests.baseline.status==='fail' && tests.baseline.exitCode!==0 &&
+    tests.candidate.status==='fail' && (!result.candidate || result.candidate.status==='pass'))
+}
+
 export async function verifyWorkspace(task:TaskWorkspace):Promise<WorkspaceVerification> {
   const collected=await collect(task)
   const changes=await savePatch(collected)
@@ -458,7 +466,9 @@ export async function verifyWorkspace(task:TaskWorkspace):Promise<WorkspaceVerif
       result.reason='无法建立可靠的本地验收隔离。'
     } else if ((result.candidate && result.candidate.status!=='pass') || (result.project && result.project.candidate.status!=='pass')) {
       result.status='failed'
-      result.reason='候选副本的验收测试未通过。'
+      result.reason=projectBlockedOnBoth(result)
+        ? '原始版本和工作副本的项目测试均未通过。请先对照两份结果，未自动返工。'
+        : result.project?.candidate.status==='fail'?'工作副本的项目测试未通过。':'候选副本的验收测试未通过。'
     } else if (result.baseline?.status==='assertion' && result.candidate?.status==='pass') {
       result.status='passed'
       result.passed=true

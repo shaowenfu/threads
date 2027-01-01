@@ -11,7 +11,7 @@ import {acceptanceV1,acceptanceV2,baselineFiles,requirementV1,requirementV2,solu
 function sandbox(t) {
   const root=mkdtempSync(join(tmpdir(),'threads-phase5-fixture-'))
   t.after(()=>rmSync(root,{recursive:true,force:true}))
-  const env={PATH:process.env.PATH,LANG:'C.UTF-8',npm_config_offline:'true',npm_config_audit:'false',
+  const env={HOME:root,PATH:process.env.PATH,LANG:'C.UTF-8',npm_config_offline:'true',npm_config_audit:'false',
     npm_config_fund:'false',npm_config_cache:join(root,'npm-cache'),npm_config_userconfig:join(root,'npm-user'),
     npm_config_globalconfig:join(root,'npm-global')}
   function folder(name,implementation=baselineFiles[targetFile],acceptance) {

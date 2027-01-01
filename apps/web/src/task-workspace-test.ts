@@ -32,12 +32,12 @@ function socketPolicy() {
   return policy
 }
 
-async function execute(sandbox:string[],command:string[],policy:Buffer) {
+async function execute(sandbox:string[],command:string[],policy:Buffer,timeout=90_000) {
   return new Promise<{exitCode?:number;output:string;limit:boolean}>((resolve)=>{
     const child=execFile('/usr/bin/prlimit',[
       '--as=4294967296','--cpu=40','--core=0','--fsize=67108864','--nproc=1024','--',
       '/usr/bin/bwrap',...sandbox,'--seccomp','0','--',...command
-    ],{cwd:'/',env:{},timeout:90_000,killSignal:'SIGKILL',maxBuffer:256*1024},(error,stdout,stderr)=>{
+    ],{cwd:'/',env:{},timeout,killSignal:'SIGKILL',maxBuffer:256*1024},(error,stdout,stderr)=>{
       resolve({exitCode:error?(typeof error.code==='number'?error.code:undefined):0,
         output:[stdout,stderr].filter(Boolean).join('\n'),limit:Boolean(error?.killed || error?.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER')})
     })
@@ -75,19 +75,21 @@ export async function runWorkspaceTest(path:string,check:'acceptance'|'node'|'np
   } else if (check==='npm') {
     const npm=join(dirname(executable),'../lib/node_modules/npm')
     if (await access(join(npm,'bin/npm-cli.js')).then(()=>true,()=>false)) {
-      sandbox.push('--ro-bind',npm,'/runtime/npm')
+      sandbox.push('--ro-bind',npm,'/runtime/npm','--symlink','/runtime/npm/bin/npm-cli.js','/runtime/bin/npm')
       command=[node,'/runtime/npm/bin/npm-cli.js','--offline','--ignore-scripts','--no-audit','--no-fund','test']
     } else if (await access('/usr/share/nodejs/npm/bin/npm-cli.js').then(()=>true,()=>false)) {
-      sandbox.push('--ro-bind','/usr/share/nodejs','/usr/share/nodejs')
+      sandbox.push('--ro-bind','/usr/share/nodejs','/usr/share/nodejs','--symlink','/usr/share/nodejs/npm/bin/npm-cli.js','/runtime/bin/npm')
       command=[node,'/usr/share/nodejs/npm/bin/npm-cli.js','--offline','--ignore-scripts','--no-audit','--no-fund','test']
     } else {
       return {status:'fail',detail:'找不到本机 npm 测试运行时。'}
     }
   }
-  const {exitCode,output,limit}=await execute(sandbox,command,policy)
+  // A full project suite can take longer than a focused acceptance script.
+  // Keep the same per-process CPU, memory, disk, output and network limits.
+  const {exitCode,output,limit}=await execute(sandbox,command,policy,check==='npm'?240_000:90_000)
   if (/^(?:bwrap|prlimit):/u.test(output)) return unavailable
   const detail=limit?'验收超时或输出超过上限。':output.replace(/[^\P{C}\n\t]/gu,'').slice(-8000)
-  if (exitCode===0 && !(check==='node' && /^# tests 0$/mu.test(output))) return {status:'pass',detail,exitCode}
+  if (!limit && exitCode===0 && !(check==='node' && /^# tests 0$/mu.test(output))) return {status:'pass',detail,exitCode}
   const assertion=check==='acceptance' && exitCode===1 && /(?:\bcode: ['"]ERR_ASSERTION['"]|\bAssertionError \[ERR_ASSERTION\])/u.test(output)
   return {status:assertion?'assertion':'fail',detail,exitCode}
 }

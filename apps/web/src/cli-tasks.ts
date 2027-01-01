@@ -1,3 +1,4 @@
+import {projectBlockedOnBoth} from './task-workspace.ts'
 import {researchLookup} from './research-lookup.ts'
 import {researchPrompt} from './research-citations.ts'
 import {WorkspaceIsolationFailure} from '../../../packages/adapters/src/native-workspace.ts'
@@ -479,7 +480,7 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       } else if(ws && !task.direct) {
         progress('tool','正在独立检查工作目录改动')
         const report=await store.jobs.verify(task.messageId,ws,signal)
-        if(report.status==='failed' && report.digest && store.canRepair(task)) {
+        if(report.status==='failed' && report.digest && !projectBlockedOnBoth(report) && store.canRepair(task)) {
           progress('agent','独立检查失败，原成员再修正一次')
           job.resume=true
           // Test output stays with the local evidence. Only the check selected

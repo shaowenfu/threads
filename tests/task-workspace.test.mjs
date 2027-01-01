@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process'
 import {access,chmod,link,mkdir,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises'
 import {createServer} from 'node:net'
 import {join} from 'node:path'
-import {checkResearch,inspectWorkspace,prepareWorkspace,researchHead,verifyWorkspace} from '../apps/web/src/task-workspace.ts'
+import {checkResearch,inspectWorkspace,prepareWorkspace,projectBlockedOnBoth,researchHead,verifyWorkspace} from '../apps/web/src/task-workspace.ts'
 
 const git=(cwd,...args)=>execFileSync('/usr/bin/git',args,{cwd,stdio:['ignore','pipe','pipe']}).toString().trim()
 
@@ -260,4 +260,27 @@ test('a project cannot be a private copy directory, even if it has a commit',asy
   commit(parent)
   await assert.rejects(prepareWorkspace(home,parent,'copy',{research:true}),/重叠/)
   await assert.rejects(prepareWorkspace(home,parent,'copy'),/重叠/)
+})
+
+test('a failing project control blocks blind repair, without accepting the candidate',async t=>{
+  const fail={status:'fail',exitCode:1}, pass={status:'pass',exitCode:0}
+  assert.equal(projectBlockedOnBoth({project:{baseline:fail,candidate:fail}}),true)
+  assert.equal(projectBlockedOnBoth({project:{baseline:pass,candidate:fail}}),false)
+  assert.equal(projectBlockedOnBoth({project:{baseline:{...fail,exitCode:0},candidate:fail}}),false)
+  assert.equal(projectBlockedOnBoth({project:{baseline:fail,candidate:fail},candidate:{status:'assertion'}}),false)
+  const {home,root}=await fixture(t)
+  await writeFile(join(root,'example.test.mjs'),"import assert from 'node:assert/strict'\nassert.fail('fixture')\n")
+  commit(root)
+  const task=await prepareWorkspace(home,root,'broken-control',{projectTest:'node'})
+  await writeFile(join(task.path,'feature.mjs'),'export default 42\n')
+  const result=await verifyWorkspace(task)
+  assert.equal(result.passed,false)
+  if(result.project.baseline.status==='unavailable') {
+    assert.equal(result.status,'unverified')
+    assert.ok(!process.env.THREADS_REQUIRE_ISOLATION)
+    return
+  }
+  assert.equal(result.status,'failed')
+  assert.equal(projectBlockedOnBoth(result),true)
+  assert.match(result.reason,/原始版本和工作副本/)
 })

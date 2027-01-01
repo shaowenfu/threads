@@ -95,7 +95,8 @@ export function managedLeads(home:string,socket:string|undefined,store:Store,cli
               if(!result || result.stale || task.status==='stale') throw new WorkbenchError(409,'当前交付已过期或不可用。')
               const {workspace,usage}=store.cli.jobs.read({coordinatorId:sessionId,messageId})
               return {title:task.title,state:task.status,usage,verification:workspace?.status,reason:workspace?.reason,
-                files:workspace?.paths.slice(0,40),projectTest:workspace?.project?.candidate.status,
+                files:workspace?.paths.slice(0,40),projectTest:workspace?.project?.baseline.status==='unavailable'
+                  ? undefined : workspace?.project?.candidate.status,
                 answer:String(result.reply??result.error??'').slice(0,4000)}
             }
             if(!['archive','restore'].includes(action)) throw new WorkbenchError(400,'未知操作。')

@@ -128,6 +128,9 @@ if (!isMainThread) {
     function contender(projectId) {
       const worker = new Worker(new URL(import.meta.url), {
         workerData:{gate,home,projectId,sessionId,path},
+        // This contention test needs two small isolates. Default V8 code
+        // reservations can exhaust the workspace runner's address space.
+        resourceLimits:{codeRangeSizeMb:32,maxOldGenerationSizeMb:128,maxYoungGenerationSizeMb:8},
       })
       t.after(() => worker.terminate())
       return new Promise((resolve,reject) => {
