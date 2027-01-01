@@ -269,7 +269,7 @@ function openDatabase(home: string) {
   return new DatabaseSync(path, {timeout: 5000})
 }
 
-export function openWorkbench(home: string) {
+export function openWorkbench(home: string, initialProjectPath = repoPath) {
   const db = openDatabase(home)
   function transaction<T>(operation: () => T, begin = 'BEGIN IMMEDIATE'): T {
     db.exec(begin)
@@ -412,7 +412,7 @@ export function openWorkbench(home: string) {
       installLead(db)
       const initialized = db.prepare('INSERT OR IGNORE INTO state (id, version) VALUES (1, 0)').run()
       if (initialized.changes) {
-        db.prepare('INSERT INTO projects VALUES (?, ?, ?, ?)').run(randomUUID(), 'Threads', repoPath, localEnvironment)
+        db.prepare('INSERT INTO projects VALUES (?, ?, ?, ?)').run(randomUUID(), 'Threads', initialProjectPath, localEnvironment)
       }
     })
   } catch (error) {

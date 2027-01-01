@@ -136,7 +136,8 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
 export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
   socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots, run=runClaude,agy?:RunAgy,
   models:typeof createModelAccounts=createModelAccounts) {
-  const store = openWorkbench(home)
+  // An installed desktop bundle is not a project directory.
+  const store = openWorkbench(home, process.env.THREADS_DESKTOP_EMBEDDED==='1'?'':undefined)
   const media = createMedia(socketPath,home)
   const subscribers = new Set<ServerResponse>()
   function notifySubscribers(frame: string) {
@@ -693,6 +694,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       const path = request.url?.split('?', 1)[0] ?? ''
       if (path.startsWith('/api/')) {
         checkOrigin(request, origin)
+      }
+      if(request.method==='GET' && path==='/api/desktop') {
+        return sendJson(response,200,{app:'threads',protocol:1})
       }
       if(path==='/api/lead/accounts') {
         if(request.method==='GET') return sendJson(response,200,modelAccounts().state())

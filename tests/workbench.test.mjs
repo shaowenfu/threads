@@ -215,3 +215,37 @@ test('local HTTP rejects foreign hosts, cross-origin writes, bad bodies and non-
   assert.equal(state.projects.length, 1)
   assert.equal(state.version, 0)
 })
+
+test('desktop discovery validates origin, shares no state and never repoints an existing database', async t=>{
+  const home=tempHome(t)
+  const startEmbedded=async root=>{
+    const prior=process.env.THREADS_DESKTOP_EMBEDDED
+    try {
+      process.env.THREADS_DESKTOP_EMBEDDED='1'
+      return await listen(t,root)
+    } finally {
+      if(prior===undefined) delete process.env.THREADS_DESKTOP_EMBEDDED
+      else process.env.THREADS_DESKTOP_EMBEDDED=prior
+    }
+  }
+  const embedded=await startEmbedded(home)
+  const url=embedded.origin+'/api/desktop'
+  assert.deepEqual(await (await fetch(url)).json(),{app:'threads',protocol:1})
+  assert.equal((await fetch(url,{headers:{origin:'https://example.org'}})).status,403)
+  assert.equal((await fetch(url,{headers:{'sec-fetch-site':'cross-site'}})).status,403)
+  const project=(await embedded.state()).projects[0]
+  assert.equal(project.path,'')
+  await embedded.stop()
+  const restored=await listen(t,home)
+  const reopened=(await restored.state()).projects[0]
+  assert.equal(reopened.id,project.id)
+  assert.equal(reopened.path,'')
+  const original=tempHome(t)
+  const web=await listen(t,original)
+  const existing=(await web.state()).projects[0]
+  await web.stop()
+  const win=await startEmbedded(original)
+  const unchanged=(await win.state()).projects[0]
+  assert.equal(unchanged.id,existing.id)
+  assert.equal(unchanged.path,existing.path)
+})
