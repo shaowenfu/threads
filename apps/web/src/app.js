@@ -100,6 +100,22 @@ const textOutboxes = new Map()
 const switchingModes = new Set()
 const settingUpCoordinators = new Set()
 const notesKey = id => 'local-notes:' + id
+const hasLeadFlow = row => row?.coordinationVersion === 5
+const leadHandoff = row => hasLeadFlow(row) ? row.lead?.handoff : undefined
+const handoffLabel = handoff => handoff.role==='coordinator' ? '回到自建 Coordinator' : '临时恢复原 Codex'
+function stagesLeadDraft(row) {
+  if (!hasLeadFlow(row) || row.coordinator || row.lead || sessionStorage.getItem(notesKey(row.id))) return false
+  return !!sessionStorage.getItem(draftKey('setup')) || (!sessionStorage.getItem(draftKey()) &&
+    !row.messages.some(message=>!message.threadId && message.kind==='message' && !message.source))
+}
+function moveSetupDraft(destination) {
+  const source = draftKey('setup')
+  const saved = sessionStorage.getItem(source)
+  if (saved && !sessionStorage.getItem(destination)) {
+    sessionStorage.setItem(destination,saved)
+    sessionStorage.removeItem(source)
+  }
+}
 const draftImages = new Map()
 function showPictures(form) {
   const list = form.querySelector('.draft-images')
@@ -187,7 +203,8 @@ async function refresh() {
       t.lifecycle !== state.projects[i]?.threads[j]?.lifecycle ||
       t.lifecycleReason !== state.projects[i]?.threads[j]?.lifecycleReason))
     const briefChanged = next.projects.some((p, i) => p.brief?.seq !== state.projects[i]?.brief?.seq)
-    const modeChanged = next.projects.some((p, i) => projectMode(p) !== projectMode(state.projects[i]))
+    const modeChanged = next.projects.some((p, i) => projectMode(p) !== projectMode(state.projects[i]) ||
+      hasLeadFlow(p)!==hasLeadFlow(state.projects[i]) || p.historyNotice!==state.projects[i]?.historyNotice || p.handoffCheck?.stamp!==state.projects[i]?.handoffCheck?.stamp)
     if (!statusChanged && !briefChanged && !modeChanged && next.leadRevision===state.leadRevision && next.antigravityConnected === state.antigravityConnected) return
   }
   appliedRefresh = Math.max(appliedRefresh, sequence)
@@ -337,7 +354,7 @@ function render() {
   if(leadUI) entries=leadUI.centerRows(project,entries,earlier.has(projectId))
   // Inviting a member creates an audit entry, not a main conversation.
   // Leave onboarding available when the user added the team first.
-  const setup = !project.coordinator && entries.every(m=>m.threadId && Object.hasOwn(verbs,m.kind)) &&
+  const setup = !hasLeadFlow(project) && !project.coordinator && entries.every(m=>m.threadId && Object.hasOwn(verbs,m.kind)) &&
     !sessionStorage.getItem(notesKey(projectId)) && !sessionStorage.getItem(draftKey())
   $('#center').classList.toggle('empty', setup || !entries.length)
   renderCoordinatorSetup(setup)
@@ -387,8 +404,13 @@ function renderProjectMode() {
   const mode = projectMode(project)
   const busy = switchingModes.has(projectId)
   bar.dataset.mode = mode
+  bar.classList.toggle('continuous-coordinator',hasLeadFlow(project))
   bar.querySelectorAll('[data-action="project-mode"]').forEach(button => {
-    if(button.dataset.id==='create' && leadUI) {
+    if (hasLeadFlow(project)) {
+      const work = button.dataset.id==='work'
+      button.lastChild.textContent = work ? '持续工作' : '创造'
+      button.title = projectModeHints[work?'work':'create']
+    } else if(button.dataset.id==='create' && leadUI) {
       const direct=project.coordinator && !project.lead
       button.lastChild.textContent=direct?'直连':'创造'
       button.title=direct?'继续使用原来的 Codex 会话。可单独设置自建 Coordinator。':'高频沟通，用户定方向，成员并行探索'
@@ -399,9 +421,15 @@ function renderProjectMode() {
   })
   const hint = $('#project-mode-hint')
   const lead=project.lead
-  const caption=lead?.active ? (lead.policy==='confirm'?'派单前确认':'文本任务自动派发')+' · 最多 '+lead.maxParallel+' 项并行'
+  const handoff = leadHandoff(project)
+  const policy = lead?.policy==='confirm' ? '派单前确认' : '文本任务自动派发'
+  const caption=handoff?.role==='coordinator' ? '原 Codex 临时担任主会话' : lead?.active
+    ? (hasLeadFlow(project) ? (mode==='work' ? '下一轮按计划和验收推进' : '下一轮按创造模式推进')+' · ' : '')+
+      policy+' · 最多 '+lead.maxParallel+' 项并行'
     : leadUI && project.coordinator && mode==='create' ? 'Codex 直连 · 沿用原会话' : projectModeHints[mode]
-  if (hint.textContent!==caption) hint.textContent=caption
+  const info = project.historyNotice || caption
+  if (hint.textContent!==info) hint.textContent=info
+  hint.title = info
   if(leadUI) {
     let box=bar.querySelector('.lead-bar')
     if(!box) {
@@ -409,7 +437,21 @@ function renderProjectMode() {
       box.className='lead-bar'
       bar.querySelector('.project-mode-inner').append(box)
     }
+    box.hidden = stagesLeadDraft(project) || handoff?.role==='coordinator'
     leadUI.leadBar(box,project,earlier.has(projectId))
+    let handoffButton = bar.querySelector('.lead-handoff')
+    if (handoff && !handoffButton) {
+      handoffButton = document.createElement('button')
+      handoffButton.type = 'button'
+      handoffButton.className = 'secondary lead-handoff'
+      handoffButton.dataset.action = 'coordinator-handoff'
+      handoffButton.setAttribute('aria-haspopup','dialog')
+      box.after(handoffButton)
+    }
+    if (handoffButton) {
+      handoffButton.hidden = !handoff
+      if (handoff) handoffButton.textContent = handoffLabel(handoff)
+    }
   }
 }
 const activityLabels = {running: '执行中', unconfirmed: '等待确认结果', interrupted: '已中断', failed: '执行失败'}
@@ -861,32 +903,40 @@ function composer(el, id = '') {
   const provider = externalProvider(thread)
   const managed = isCli(thread)
   const providerName = cliProviders[provider] || childProviders[provider]
-  const key = lead ? draftKey('lead:'+lead.conversation) : main && project.coordinator
+  const handoff = leadHandoff(project)
+  const originalDelivery = coordinator && handoff?.role==='coordinator' ||
+    thread && handoff?.role==='member' && handoff.threadId===id
+  const setupDraft = main && !dest && stagesLeadDraft(project)
+  const key = setupDraft ? draftKey('setup') : lead ? draftKey('lead:'+lead.conversation) : main && project.coordinator
     ? draftKey(dest ? 'target:' + dest.id : 'coordinator:' + coordinator.id)
     : draftKey(managed ? id + ':' + provider : sessionId ? id + ':' + provider + ':' + sessionId : id)
   if (el.dataset.key !== key) {
+    if (lead && hasLeadFlow(project)) moveSetupDraft(key)
     el.dataset.key = key
     el.innerHTML = `
       <form class="composer" data-thread="${id}">
         <div class="target"></div>
         ${main ? '' : '<div class="draft-images"></div>'}
         <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
+        ${setupDraft ? '<p class="setup-draft-status" id="setup-draft-status">草稿保存在此标签页。设置后可手动发送。</p>' : ''}
         ${lead || managed ? '<div data-outbox-note hidden><div class="delivery"><span role="status"></span><span hidden><button type="button">取回草稿</button></span></div></div>' : ''}
         <div class="tools">
-          ${main ? button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
-          ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
+          ${main && !setupDraft ? button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
+          ${setupDraft ? `<button type="button" class="primary" data-action="lead-setup" aria-haspopup="dialog">设置自建 Coordinator</button>
+            <button type="button" class="setup-notes" data-action="local-notes">仅记笔记</button>`
+          : main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
             : managed ? `<button type="button" class="mode" data-action="cli-settings" aria-label="设置成员模型" aria-haspopup="dialog"></button>
                <button type="button" class="send-option member-stop" data-action="stop-member" hidden>停止</button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
           ${coordinator ? `<button class="send-option steer" type="submit" value="steer" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>
             <button class="send-option explicit-queue" type="submit" value="queue" title="按序排队，等当前轮结束再发送">排队</button>` : ''}
-          <button class="send${lead || coordinator || sessionId ? ' queue' : ''}" type="submit" value="queue">${lead || coordinator || sessionId ? '<span>排队</span>' : ''}${icon('arrow')}</button>
+          <button ${setupDraft ? 'hidden' : ''} class="send${lead || coordinator || sessionId ? ' queue' : ''}" type="submit" value="queue">${lead || coordinator || sessionId ? '<span>排队</span>' : ''}${icon('arrow')}</button>
         </div>
       </form>`
     el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
   }
   const area = el.querySelector('textarea')
-  area.placeholder = lead ? (lead.modelMissing?'请先更换模型或等级，消息将在本机排队…':!lead.connected?'原账号未连接，发送后将在本机排队…':
+  area.placeholder = setupDraft ? '先写下项目目标或想法…' : lead ? (lead.modelMissing?'请先更换模型或等级，消息将在本机排队…':!lead.connected?'原账号未连接，发送后将在本机排队…':
     lead.hold?'队列暂停中，消息将在本机排队…':'告诉 Coordinator 目标，或继续讨论正在进行的任务…') : main && coordinator ? coordinator.managed
     ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
     : '发给 Codex Desktop，输入 @ 指定本地子会话…'
@@ -896,10 +946,13 @@ function composer(el, id = '') {
   const form = area.form
   const newDraft = form.dataset.draft !== key
   form.dataset.draft = key
+  form.toggleAttribute('data-setup-draft', setupDraft)
+  if (setupDraft) area.setAttribute('aria-describedby','setup-draft-status')
   if (newDraft) showPictures(form)
   form.dataset.lead=lead?.conversation || ''
   form.dataset.leadVersion = lead?.version ?? ''
   form.dataset.coordinator = coordinator?.id || ''
+  form.dataset.roleVersion = originalDelivery ? String(project.lead.version) : ''
   form.dataset.externalSession = sessionId || ''
   form.dataset.externalProvider = provider
   if (lead || managed) bindTextOutbox(form,lead,thread)
@@ -933,8 +986,11 @@ function composer(el, id = '') {
   send.setAttribute('aria-label', lead ? '发送给 Coordinator' : coordinator ? (automatic ? '发送给 ' : '排队发给 ') + coordinatorLabel
     : managed ? '直接发给 ' + providerName : sessionId ? '排队发给 ' + providerName : '保存消息')
   updateSendButton(area)
+  if (setupDraft) return
   const mode = form.querySelector('.mode')
-  if(main) mode.dataset.action=lead?'lead-setup':'coordinators'
+  if (main) mode.dataset.action = handoff?.role==='coordinator' ? 'coordinator-handoff'
+    : lead || hasLeadFlow(project) && !coordinator && !dest ? 'lead-setup' : 'coordinators'
+  if (!main) mode.disabled = handoff?.threadId===id
   const label = lead ? leadUI.leadName(lead) : coordinator ? coordinatorName(coordinator)
     : managed ? providerName + ' · ' + cliChoice(thread) : sessionId ? providerName + ' · ' + (thread.sessionName || sessionId.slice(-8)) : '本地记录'
   if (mode.title !== label) {
@@ -950,7 +1006,7 @@ function updateSendButton(area) {
   const {draft, coordinator, externalSession: sessionId, externalProvider: provider, thread} = form.dataset
   const status = sessionId ? childConnection(project.threads.find(t => t.id === thread)) : null
   const send = form.querySelector('.send')
-  send.disabled = (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
+  send.disabled = form.hasAttribute('data-setup-draft') || (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
   form.querySelectorAll('.send-option[type=submit]').forEach(button => {button.disabled = send.disabled})
   send.title = form.dataset.lead ? 'Enter 发送，忙时按顺序排队。Shift + Enter 换行' : isCli({provider}) ? '直接对话，忙时按序排队。设置在下一轮生效。' : status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
     : send.value === 'auto' ? 'Enter 优先插话，当前轮无法接收时排队。Ctrl + Enter 只插话，Shift + Enter 换行'
@@ -1264,6 +1320,9 @@ function renderWorkers(preserveScroll = false) {
     return
   }
   const key = JSON.stringify([projectId, active.id])
+  const handoff = leadHandoff(project)
+  const original = handoff?.threadId===active.id
+  const actingAsLead = original && handoff.role==='coordinator'
   const done = active.status === 'done'
   const managed = isCli(active)
   const execution = active.execution || (managed && active.provider !== 'codex-cli' ? 'review' : '')
@@ -1293,20 +1352,20 @@ function renderWorkers(preserveScroll = false) {
   }
   briefText(pane,'.detail-head h2',active.title)
   const controls = pane.querySelector('.member-controls')
-  const controlsKey = JSON.stringify([active.status,active.provider,active.model,active.effort,active.lastDelivery === 'running'])
+  const controlsKey = JSON.stringify([active.status,active.provider,active.model,active.effort,active.lastDelivery === 'running',original])
   if (controls.dataset.key !== controlsKey) {
     const focused = controls.contains(document.activeElement)
     controls.dataset.key = controlsKey
-    controls.innerHTML = managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
+    controls.innerHTML = original ? '' : managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
       title="${esc(cliChoice(active))}" ${done?'disabled':''}>
       ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>`
       : `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`
-    if (focused) controls.querySelector('button').focus({preventScroll:true})
+    if (focused) controls.querySelector('button')?.focus({preventScroll:true})
   }
   const executionLabel = pane.querySelector('.cli-execution')
   executionLabel.hidden = !managed || !Object.hasOwn(cliExecutionLabels, execution)
   if (!executionLabel.hidden) briefText(pane,'.cli-execution',cliExecutionLabels[execution])
-  pane.querySelector('.edit-thread-binding').hidden = !done || managed
+  pane.querySelector('.edit-thread-binding').hidden = original || !done || managed
   const lifecycle = memberState(active)
   const member = pane.querySelector('.member-state')
   if (member.dataset.state !== lifecycle) {
@@ -1314,17 +1373,19 @@ function renderWorkers(preserveScroll = false) {
     member.innerHTML = memberDot(lifecycle) + memberLabels[lifecycle]
   }
   const reason = pane.querySelector('.member-reason')
-  reason.hidden = !active.lifecycleReason
-  if (reason.textContent !== (active.lifecycleReason || '')) reason.textContent = active.lifecycleReason || ''
+  const reasonText = actingAsLead ? '原 Codex 正临时担任主会话。请在中栏继续对话。'
+    : original ? '原 Codex 保留为常驻成员。可直接对话，派单需另行授权。' : active.lifecycleReason || ''
+  reason.hidden = !reasonText
+  if (reason.textContent !== reasonText) reason.textContent = reasonText
   const write = pane.querySelector('.child-write')
-  if (!done) composer(write, active.id)
+  if (!done && !actingAsLead) composer(write, active.id)
   else {
     if (write.dataset.key) {
       write.replaceChildren()
       delete write.dataset.key
     }
-    if (managed && !write.firstElementChild) write.innerHTML = '<p class="cli-note"></p>'
-    if (managed) briefText(write,'.cli-note','归档记录，由 Coordinator 恢复')
+    if (managed && !actingAsLead && !write.firstElementChild) write.innerHTML = '<p class="cli-note"></p>'
+    if (managed && !actingAsLead) briefText(write,'.cli-note','归档记录，由 Coordinator 恢复')
   }
   const details = pane.querySelector('.managed-details')
   if (managed) renderManagedDetails(details, active)
@@ -1733,6 +1794,7 @@ function focusCoordinator(selectedProjectId) {
     sessionStorage.removeItem('target:' + projectId)
   } else {
     sessionStorage.setItem(notesKey(projectId), 'yes')
+    if (hasLeadFlow(project)) moveSetupDraft(draftKey())
   }
   render()
   $('#write textarea').focus()
@@ -1806,6 +1868,7 @@ async function bindThread(options, threadId, provider, sessionId) {
   }
 }
 async function threadSessions(id) {
+  if (leadHandoff(project)?.threadId===id) return
   const thread = project.threads.find(t => t.id === id)
   if (!thread) return
   const selectedProjectId = projectId
@@ -1900,12 +1963,46 @@ async function loadCodexCapabilities(form) {
     if (form.isConnected && modal.open) statusLine.textContent = '暂时无法读取 Codex 模型与额度。'
   }
 }
+async function coordinatorHandoff() {
+  const p = project
+  const handoff = leadHandoff(p)
+  if (!handoff) return
+  const review = p.handoffCheck ? (await import('/lead-setup.js')).handoffReview(p) : null
+  if (projectId!==p.id) return
+  const role = handoff.role==='coordinator' ? 'member' : 'coordinator'
+  const label = handoffLabel(handoff)
+  const reason = role==='coordinator'
+    ? '原 Codex 将在原会话继续，并重新获得本项目的主会话权限，可查阅简报和已发布资料。自建主对话与历史会保留。'+
+      (handoff.managed ? '' : '对这个常驻成员的现有派单授权将撤销。')
+    : (handoff.managed ? '原托管 Codex 会保留原会话并交回主会话权限。'
+      : '原 Codex 将回到右栏并交回主会话权限。再次派单需要重新授权。')+
+      '自建 Coordinator 会继续原来的主对话。原账号未连接时，消息会留在本机排队。'
+  dialog(label,`<p><strong>${esc(handoff.name)}</strong></p><p>${reason}</p>
+    <p>还有执行中、排队或待核对的工作时，请先在原会话和任务回执中处理。</p>`,label,async ()=>{
+    if (projectId!==p.id) throw Error('项目已切换，请重新核对。')
+    if (review && !review.input.checked) throw Error('请先在原会话核对结果未知的记录。')
+    if (review) review.input.disabled = true
+    try {
+      await leadAction(p,'handoff',{role,confirm:true,...(review ? {handoffStamp:review.stamp} : {})})
+    } finally {
+      if (review) review.input.disabled = false
+    }
+  })
+  if (review) {
+    const form = modal.querySelector('form')
+    const submit = form.querySelector('[type=submit]')
+    form.querySelector('.error').before(review.fieldset)
+    submit.disabled = true
+    review.input.onchange = () => { submit.disabled = !review.input.checked }
+  }
+}
 function settings() {
   if (!project) return dialog('工作台设置', `<div class="setting"><span>外观</span><button class="secondary" data-action="theme">切换外观</button></div>`)
   dialog('工作台设置', `<div class="setting"><span>本地服务</span><span><i class="connection"></i>${connected ? '已连接' : '重新连接中'}</span></div>
     <div class="setting"><span>外观</span><button class="secondary" data-action="theme">${theme() === 'dark' ? '切换到浅色' : '切换到深色'}</button></div>
     <div class="setting"><span>Coordinator</span><button class="secondary" data-action="coordinators">${text(project.lead?.active?leadUI.leadName(project.lead):project.coordinator ? coordinatorName(project.coordinator) : '本地记录')}${icon('down')}</button></div>
-    <p>${project.lead?.active?'创造模式使用选定的独立模型。成员对话留在各自会话中。':coordinatorScope+' '+coordinatorInstructions(project.coordinator)}</p>
+    ${leadHandoff(project)?`<div class="setting"><span>原 Codex</span><button class="secondary" data-action="coordinator-handoff">${handoffLabel(leadHandoff(project))}</button></div>`:''}
+    <p>${project.lead?.active?'Coordinator 使用选定的独立模型。成员对话留在各自会话中。':coordinatorScope+' '+coordinatorInstructions(project.coordinator)}</p>
     <p>Enter 发送或保存消息，Shift + Enter 换行，Ctrl + K 搜索。点击 @ 可以指定子会话。</p>`)
 }
 function toggleWorkers() {
@@ -1937,7 +2034,12 @@ async function handle(action, el) {
       break
     case 'cancel': modal.close(); break
     case 'settings': settings(); break
-    case 'coordinators': if(project.lead?.active) setupLead(project);else await coordinators(); break
+    case 'coordinator-handoff': await coordinatorHandoff(); break
+    case 'coordinators':
+      if (project.lead?.active || hasLeadFlow(project) && !project.coordinator) setupLead(project)
+      else if (leadHandoff(project)?.role==='coordinator') await coordinatorHandoff()
+      else await coordinators()
+      break
     case 'thread-sessions': await threadSessions(id); break
     case 'bind-thread': await bindThread(el.closest('.thread-session-options'), child, el.dataset.provider, id); break
     case 'local-notes': focusCoordinator(projectId); break
@@ -2154,7 +2256,7 @@ document.addEventListener('keydown', e => {
     search()
   } else if (e.key === 'Escape' && !modal.open) {
     app.classList.remove('show-nav','show-workers','expanded')
-  } else if (e.target.matches('.composer textarea') && e.key === 'Enter' && !e.shiftKey) {
+  } else if (e.target.matches('.composer:not([data-setup-draft]) textarea') && e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     const form = e.target.form
     const submitter = (e.ctrlKey || e.metaKey) && form.querySelector('.steer') || form.querySelector('.send')
@@ -2163,7 +2265,8 @@ document.addEventListener('keydown', e => {
 })
 app.addEventListener('input', e => {
   if (!e.target.matches('.composer textarea')) return
-  if (!e.isComposing && e.target.value === '@' && !e.target.form.dataset.thread) {
+  if (!e.isComposing && e.target.value === '@' && !e.target.form.dataset.thread &&
+      !e.target.form.hasAttribute('data-setup-draft')) {
     e.target.value = ''
     mention()
   }
@@ -2176,13 +2279,19 @@ app.addEventListener('submit', async e => {
     await submitCoordinatorSetup(form, e.submitter?.value || 'create')
     return
   }
-  if (!form.matches('.composer')) return
+  if (!form.matches('.composer:not([data-setup-draft])')) return
   const area = form.querySelector('textarea')
   const {draft: key, coordinator, externalSession: sessionId, externalProvider: provider, thread: rightThread} = form.dataset
+  const roleProof = form.dataset.roleVersion ? {roleVersion:Number(form.dataset.roleVersion)} : {}
   const images = draftImages.get(key)
   if ((!area.value.trim() && !images?.length) || sendingDrafts.has(key)) return
   const child = rightThread || target
   const childThread = project.threads.find(t => t.id === child)
+  const handoff = leadHandoff(project)
+  if (child && handoff?.threadId===child && handoff.role==='coordinator') {
+    notify('原 Codex 正临时担任主会话，请在中栏继续。草稿已保留。')
+    return
+  }
   if (childThread?.status === 'done') {
     notify('子会话已完成。请先重新打开，或取消指定。')
     return
@@ -2211,12 +2320,12 @@ app.addEventListener('submit', async e => {
   sendingDrafts.add(key)
   updateComposer(area)
   try {
-    if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value, mode})
+    if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value, mode,...roleProof})
     else {
       const pictures = images?.length ? await Promise.all(images.map(encodeImage)) : undefined
       const details = {threadId: child, text: value, pictures}
       await change(sessionId ? 'sendThread' : 'message',
-        sessionId ? {...details,provider,sessionId,mode} : details, savedProject,images?.map(i=>i.url))
+        sessionId ? {...details,provider,sessionId,mode,...roleProof} : details, savedProject,images?.map(i=>i.url))
       if (images) {
         for (const {url} of images) URL.revokeObjectURL(url)
         draftImages.delete(key)

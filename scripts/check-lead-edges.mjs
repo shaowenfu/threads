@@ -180,7 +180,7 @@ try {
   }
 
   await page.goto(origin)
-  await click('#coordinator-setup [value=lead]')
+  await click('#write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible')
   await connect('sk-or-only-fixture-one')
   await saveAccount(1)
   bindDesktopFixture()

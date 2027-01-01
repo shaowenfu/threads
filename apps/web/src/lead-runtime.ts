@@ -1,4 +1,5 @@
 import {coordinate} from '../../../packages/coordinator/src/index.ts'
+import type {IdleProof} from './lead-control.ts'
 import {errorMessages,failure,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
 import {readId,readRequest,readText,WorkbenchError,type openWorkbench} from './workbench-store.ts'
 import {retrySpec} from './project-brief.ts'
@@ -54,7 +55,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     const valid=()=>!closed && active.get(key)===task
     try {
       const result=await coordinate({
-        ...data.context(lead,row),profileId:lead.profileId,model:lead.model,effort:lead.effort,
+        ...data.context(lead,row),mode:store.brief.plans.mode(key),profileId:lead.profileId,model:lead.model,effort:lead.effort,
         conversationId:lead.conversation,provider,signal:task.stop.signal,agents:orders.agents(lead),
         trace:t=>{if(valid()) data.trace(row.id,t)},
         execute:commands=>{
@@ -120,10 +121,11 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     }
     if(dirty) notify()
   }
-  function act(p:Input) {
+  function act(p:Input,proof?:IdleProof) {
     if(!started || closed) throw new WorkbenchError(503,'等待工作台取得运行权限。')
     const requestId=readId(p.requestId,'请求编号')
     const project=readId(p.projectId,'项目编号')
+    if(p.type==='handoff') return data.transact(requestId,p,()=>data.handoff(project,p,proof))
     if(p.type==='configure') {
       const cfg=readConfig(p.config)
       if(!available(cfg)) return conflict('请先授权，并从该账号的可用清单选择模型和推理等级。')
@@ -131,7 +133,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         const old=p.queueStamp!==undefined && data.get(project)
         const current=old?available(old):undefined
         const canMove=!!old && (!current || !!data.pause(old.conversation) || !!quotaHold(old,current))
-        return data.configure(project,p,cfg,canMove)
+        return data.configure(project,p,cfg,canMove,proof)
       })
     }
     const lead=check(project,p)
@@ -216,9 +218,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       started=true
       kick()
     },
-    action(input:unknown) {
+    action(input:unknown,proof?:IdleProof) {
       if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查请求。')
-      const result=act(input as Input)
+      const result=act(input as Input,proof)
       notify()
       kick()
       return result

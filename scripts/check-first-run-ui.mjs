@@ -16,6 +16,10 @@ try {
   const calls = []
   const errors = []
   let capabilitiesAvailable = true
+  let phase5 = false
+  let modelReady = false
+  let handoffBlocked = false
+  const previousLeads = new Map()
   const state = {version:1, projects:['empty','existing','conflict','stale','notes','error'].map(id => ({
     id, name:id, environment:'Demo', path:['existing','stale'].includes(id) ? '/fixture/' + id : '', threads:[], messages:[]
   }))}
@@ -28,6 +32,45 @@ try {
     const json = (obj, status=200) => route.fulfill({status,json:obj})
     if (pathname === '/api/state') return json(state)
     if (pathname === '/api/events') return route.fulfill({contentType:'text/event-stream',body:': fixture\n\n'})
+    if (pathname === '/api/lead/accounts') return json({accounts:modelReady ? [
+      {provider:'codex-subscription',profileId:'fixture-account',canInfer:true,status:'ready',models:[{id:'fixture-model',label:'Fixture model'}]},
+    ] : []})
+    if (pathname === '/api/lead') {
+      const action = route.request().postDataJSON()
+      calls.push({pathname,...action})
+      const project = state.projects.find(p=>p.id===action.projectId)
+      assert.equal(project.coordinationVersion,5)
+      if (project.handoffCheck && (action.adopt || action.type==='handoff') &&
+          action.handoffStamp!==project.handoffCheck.stamp) return json({error:'请核对待确认记录。'},409)
+      if (action.type==='configure') {
+        const previous = project.coordinator
+        if (previous && !previous.managed && action.adopt!==true) return json({error:'请先确认原会话转为成员。'},409)
+        if (previous && handoffBlocked) return json({error:'原会话正在执行，请先核对。'},409)
+        if (previous) previousLeads.set(project.id,previous)
+        const handoff = previous ? {threadId:previous.managed?null:'original-member',
+          name:previous.name,managed:!!previous.managed,role:'member'} : undefined
+        if (handoff?.threadId) project.threads.push({id:handoff.threadId,title:previous.name,sessionName:previous.name,
+          sessionId:previous.id,provider:'codex-desktop',status:'open',sessionStatus:'idle',createdAt:Date.now()})
+        project.coordinator = {id:'lead-'+project.id,name:'Threads Coordinator'}
+        project.lead = {...action.config,version:1,conversation:'conversation-'+project.id,active:true,connected:true,handoff}
+        project.coordination = {orders:[],turns:[],proposals:[]}
+      } else if (action.type==='send') {
+        project.coordination.turns.push({id:'turn-'+state.version,conversation:project.lead.conversation,origin:'user',
+          input:action.text,status:'running',created:Date.now(),updated:Date.now(),events:[],traces:[]})
+      } else if (action.type==='handoff') {
+        if (handoffBlocked) return json({error:'先处理在途工作。'},409)
+        assert.equal(action.version,project.lead.version)
+        assert.equal(action.confirm,true)
+        project.lead.handoff.role = action.role
+        project.lead.active = action.role==='member'
+        project.lead.connected = false
+        project.coordinator = action.role==='member' ? {id:'lead-'+project.id,name:'Threads Coordinator'}
+          : previousLeads.get(project.id)
+        project.lead.version++
+      } else throw Error('Unexpected lead action '+action.type)
+      state.version++
+      return json({id:'receipt-'+state.version,configured:true})
+    }
     if (pathname === '/api/coordinators') return json({sessions:[{id:'fixture-desktop',name:'Existing Desktop fixture',status:'idle'}]})
     if (pathname === '/api/codex-capabilities') {
       if (!capabilitiesAvailable) return json({error:'fixture unavailable'},503)
@@ -41,9 +84,11 @@ try {
       assert.match(action.requestId,/^[\da-f-]{36}$/)
       calls.push({pathname,...action})
       if (action.type === 'createProject') {
-        state.projects.push({id:'new',name:action.name,environment:'Demo',path:action.path,threads:[],messages:[]})
+        const id = phase5 ? 'phase-start' : 'new'
+        state.projects.push({id,name:action.name,environment:'Demo',path:action.path,threads:[],messages:[],
+          ...(phase5?{coordinationVersion:5}:{})})
         state.version++
-        return json({id:'new'})
+        return json({id})
       }
       const project = state.projects.find(p => p.id === action.projectId)
       assert.ok(project)
@@ -57,6 +102,7 @@ try {
       }
       if (action.type === 'createCoordinator' && project.id === 'error') return json({error:'目录不存在，请重新选择。'},409)
       if (action.type === 'editProject') project.path = action.path
+      else if (action.type === 'setMode') project.mode = action.mode
       else if (action.type === 'createCoordinator') {
         project.coordinator = {managed:true, id:'codex-' + project.id, name:'Codex fixture'}
         if (!project.path) project.path = '/fixture/automatic'
@@ -81,6 +127,13 @@ try {
         assert.equal(action.threadId,'child')
         project.messages.push({id:'direct-'+state.version,kind:'prompt',threadId:action.threadId,provider:'codex-cli',
           source:'member-chat',delivery:'scheduled',createdAt:Date.now(),text:action.text})
+      }
+      else if (action.type === 'sendThread') {
+        assert.equal(action.sessionId,'original-desktop')
+        assert.equal(action.threadId,project.lead.handoff.threadId)
+        assert.equal(action.roleVersion,project.lead.version)
+        project.messages.push({id:'direct-'+state.version,kind:'prompt',threadId:action.threadId,provider:'codex-desktop',
+          delivery:'scheduled',createdAt:Date.now(),text:action.text})
       }
       else if (action.type === 'cliSettings') Object.assign(project.threads[0],{model:action.model,effort:action.effort})
       else if (action.type === 'message' || action.type === 'sendCoordinator') {
@@ -122,6 +175,7 @@ try {
   assert.equal(calls.at(-1).pathname,'/api/send')
   assert.equal(calls.at(-1).type,'sendCoordinator')
   assert.equal(calls.at(-1).sessionId,'codex-new')
+  assert.equal(Object.hasOwn(calls.at(-1),'roleVersion'),false)
   await page.getByRole('button',{name:/实现.*Codex CLI/}).click()
   const managed = page.locator('#workers')
   await managed.getByText('工作区交付', {exact:true}).waitFor()
@@ -257,8 +311,202 @@ try {
       && [...el.querySelectorAll('button,input')].every(item => item.getBoundingClientRect().right <= innerWidth))
     assert.equal(fit,true,'setup overflow at ' + width)
   }
+  await page.setViewportSize({width:1280,height:800})
+  phase5 = true
+  state.leadRevision = 1
+  state.projects.push({id:'phase-notes',name:'第五阶段笔记',environment:'Demo',path:'',coordinationVersion:5,
+    threads:[],messages:[]})
+  const unknownAt=Date.UTC(2026,0,2,9,15)
+  state.projects.push({id:'phase-adopt',name:'第五阶段已有项目',environment:'Demo',path:'/fixture/desktop',
+    coordinationVersion:5,residentDispatch:true,coordinator:{id:'original-desktop',name:'原有 Desktop'},
+    handoffCheck:{stamp:'fixture-handoff-history',items:[
+      {id:'original-history',threadId:null,createdAt:unknownAt},{id:'unavailable-history',threadId:null,createdAt:unknownAt-1},
+    ]},
+    threads:[],messages:[{id:'original-history',kind:'message',text:'原项目历史仍留在本机。',createdAt:unknownAt}]})
+  state.projects.push({id:'phase-managed',name:'第五阶段托管项目',environment:'Demo',path:'/fixture/managed',
+    coordinationVersion:5,residentDispatch:true,coordinator:{id:'managed-codex',name:'已托管 Codex',managed:true},
+    threads:[],messages:[]})
+  state.version++
+  await page.reload()
+  const createProject = page.getByRole('button',{name:'新建项目'})
+  await createProject.click()
+  await page.getByRole('dialog').getByLabel('项目名称').fill('第五阶段新项目')
+  await page.getByRole('button',{name:'创建项目',exact:true}).click()
+  await page.locator('#projects .selected [data-id=phase-start]').first().waitFor()
+  const draftForm = page.locator('#write form[data-setup-draft]')
+  await draftForm.waitFor()
+  const draftSetup = draftForm.getByRole('button',{name:'设置自建 Coordinator',exact:true})
+  const modelDialog = page.getByRole('dialog',{name:'自建 Coordinator'})
+  const configure = modelDialog.getByRole('button',{name:'保存设置'})
+  const chooseModel = async ()=>{
+    await modelDialog.getByLabel('账号',{exact:true}).selectOption('fixture-account')
+    await modelDialog.getByLabel('模型',{exact:true}).selectOption('fixture-model')
+  }
+  const consent = modelDialog.locator('[name=consent]')
+  assert.equal(await page.getByRole('button',{name:'创建 Codex Coordinator',exact:true}).count(),0)
+  await page.setViewportSize({width:320,height:548})
+  assert.equal(await draftForm.evaluate(el=>el.scrollWidth<=el.clientWidth),true)
+  await page.setViewportSize({width:1280,height:800})
+  const draftOnly = calls.length
+  await composer.fill('待讨论的目标')
+  await composer.press('Enter')
+  await composer.press('Control+Enter')
+  assert.match(await composer.inputValue(),/^待讨论的目标\n/u)
+  const draft = await composer.inputValue()
+  await draftForm.evaluate(form=>form.requestSubmit())
+  await draftSetup.click()
+  await modelDialog.getByText('先授权一个账号，再选择模型。').waitFor()
+  assert.equal(await configure.isDisabled(),true)
+  await modelDialog.getByRole('button',{name:'取消',exact:true}).click()
+  assert.equal(await composer.inputValue(),draft)
+  assert.equal(calls.length,draftOnly)
+
+  await select('phase-notes')
+  assert.equal(await composer.inputValue(),'')
+  await composer.fill('这段转为本地笔记')
+  await draftForm.getByRole('button',{name:'仅记笔记'}).click()
+  assert.equal(await composer.inputValue(),'这段转为本地笔记')
+  assert.equal(calls.length,draftOnly)
+  await composer.press('Enter')
+  await page.getByText('这段转为本地笔记',{exact:true}).waitFor()
+  assert.deepEqual(calls.slice(draftOnly).map(a=>[a.type,a.projectId]),[['message','phase-notes']])
+  await page.evaluate(()=>sessionStorage.removeItem('local-notes:phase-notes'))
+  await page.reload()
+  await page.getByText('这段转为本地笔记',{exact:true}).waitFor()
+  assert.equal(await draftForm.count(),0)
+  assert.equal(await composer.isVisible(),true)
+
+  await select('phase-start')
+  await page.reload()
+  await draftSetup.waitFor()
+  assert.equal(await composer.inputValue(),draft)
+  modelReady = true
+  await draftSetup.click()
+  await chooseModel()
+  await consent.check()
+  await configure.click()
+  await modelDialog.waitFor({state:'hidden'})
+  await page.locator('#write form[data-lead="conversation-phase-start"]').waitFor()
+  assert.equal(await composer.inputValue(),draft)
+  assert.equal(Object.hasOwn(calls.at(-1),'adopt'),false)
+  assert.deepEqual(calls.slice(draftOnly).map(a=>a.type),['message','configure'])
+  await composer.press('Enter')
+  await page.locator('#timeline').getByText('待讨论的目标',{exact:true}).waitFor()
+  const phaseStart = state.projects.find(p=>p.id==='phase-start')
+  const leadName = await page.locator('#write .mode').textContent()
+  const modeWork = page.getByRole('button',{name:'持续工作',exact:true})
+  await modeWork.click()
+  await page.getByText(/下一轮按计划和验收推进/u).waitFor()
+  assert.equal(await modeWork.getAttribute('aria-pressed'),'true')
+  assert.equal(phaseStart.coordination.turns[0].status,'running')
+  assert.equal(phaseStart.lead.conversation,'conversation-phase-start')
+  assert.equal(await page.locator('#write .mode').textContent(),leadName)
+  await composer.fill('在持续工作模式接着问')
+  await composer.press('Enter')
+  await page.locator('#timeline').getByText('在持续工作模式接着问',{exact:true}).waitFor()
+  assert.equal(calls.at(-1).pathname,'/api/lead')
+  assert.equal(await page.getByRole('button',{name:'临时恢复原 Codex'}).count(),0)
+
+  await select('phase-adopt')
+  await page.getByRole('button',{name:'自建 Coordinator',exact:true}).click()
+  await chooseModel()
+  await consent.check()
+  const adoption = modelDialog.getByLabel('确认把原 Codex 主会话改为常驻成员')
+  assert.equal(await adoption.isChecked(),false)
+  assert.equal(await configure.isDisabled(),true)
+  await adoption.check()
+  assert.equal(await configure.isDisabled(),true)
+  const receipts = modelDialog.getByRole('group',{name:'结果待核对 · 2 条'})
+  await receipts.getByText('原项目历史仍留在本机。',{exact:true}).waitFor()
+  assert.equal(await receipts.locator('time').first().getAttribute('datetime'),new Date(unknownAt).toISOString())
+  assert.equal(await receipts.locator('li > span').count(),1)
+  const reviewed = modelDialog.getByRole('checkbox',{name:/我已在原会话核对这些记录，允许交接/u})
+  assert.equal(await reviewed.isChecked(),false)
+  await reviewed.check()
+  handoffBlocked = true
+  await configure.click()
+  await modelDialog.getByText('原会话正在执行，请先核对。',{exact:true}).waitFor()
+  assert.equal(calls.at(-1).expectedOwner,'original-desktop')
+  assert.equal(calls.at(-1).adopt,true)
+  assert.equal(calls.at(-1).handoffStamp,'fixture-handoff-history')
+  assert.equal(Object.hasOwn(calls.at(-1).config,'adopt'),false)
+  assert.equal(Object.hasOwn(calls.at(-1).config,'handoffStamp'),false)
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)),/原项目历史仍留在本机/u)
+  handoffBlocked = false
+  await configure.click()
+  await modelDialog.waitFor({state:'hidden'})
+  await page.getByRole('button',{name:'全部历史',exact:true}).click()
+  await page.getByText('原项目历史仍留在本机。',{exact:true}).waitFor()
+  const originalMember = managed.locator('.thread-row[data-id=original-member]')
+  await originalMember.click()
+  await managed.getByText(/原 Codex 保留为常驻成员/u).waitFor()
+  assert.equal(await direct.isVisible(),true)
+  await direct.fill('在右栏直接问原 Codex')
+  await direct.press('Enter')
+  await managed.getByText('在右栏直接问原 Codex',{exact:true}).waitFor()
+  assert.equal(calls.at(-1).type,'sendThread')
+  assert.equal(calls.at(-1).roleVersion,1)
+  assert.equal(await managed.getByRole('button',{name:/Codex Desktop · 原有 Desktop/u}).isDisabled(),true)
+  await page.locator('#projects .selected').getByRole('button',{name:'项目设置',exact:true}).click()
+  const settingsDialog = page.getByRole('dialog',{name:'项目设置'})
+  assert.equal(await settingsDialog.getByRole('button',{name:'解除',exact:true}).isDisabled(),true)
+  await settingsDialog.getByRole('button',{name:'关闭',exact:true}).click()
+
+  const restore = page.locator('.lead-handoff')
+  await page.setViewportSize({width:320,height:548})
+  assert.equal(await restore.evaluate(el=>el.getBoundingClientRect().right<=innerWidth),true)
+  assert.ok(await page.locator('#project-mode-hint').isVisible())
+  await page.setViewportSize({width:1280,height:800})
+  await restore.click()
+  handoffBlocked = true
+  const handoffDialog = page.getByRole('dialog')
+  const confirmRestore = handoffDialog.getByRole('button',{name:'临时恢复原 Codex',exact:true})
+  const handoffReviewed = handoffDialog.getByRole('checkbox',{name:/我已在原会话核对这些记录，允许交接/u})
+  assert.equal(await confirmRestore.isDisabled(),true)
+  assert.equal(await handoffReviewed.isChecked(),false)
+  await handoffDialog.getByRole('group',{name:'结果待核对 · 2 条'}).getByText('原项目历史仍留在本机。',{exact:true}).waitFor()
+  await handoffReviewed.check()
+  await confirmRestore.click()
+  await page.getByText('先处理在途工作。',{exact:true}).waitFor()
+  assert.equal(await direct.isVisible(),true)
+  handoffBlocked = false
+  await confirmRestore.click()
+  await page.getByText('原 Codex 临时担任主会话',{exact:true}).waitFor()
+  assert.equal(await direct.isVisible(),false)
+  assert.equal(calls.at(-1).role,'coordinator')
+  assert.equal(calls.at(-1).handoffStamp,'fixture-handoff-history')
+  await composer.fill('临时用原主会话继续')
+  await composer.press('Enter')
+  await page.locator('#timeline').getByText('临时用原主会话继续',{exact:true}).waitFor()
+  assert.equal(calls.at(-1).type,'sendCoordinator')
+  assert.equal(calls.at(-1).roleVersion,2)
+  await restore.click()
+  const giveBack = handoffDialog.getByRole('button',{name:'回到自建 Coordinator',exact:true})
+  assert.equal(await giveBack.isDisabled(),true)
+  await handoffReviewed.check()
+  await giveBack.click()
+  await page.locator('#write form[data-lead="conversation-phase-adopt"]').waitFor()
+  assert.equal(calls.at(-1).role,'member')
+  assert.match(await composer.getAttribute('placeholder'),/原账号未连接/u)
+  assert.equal(await direct.isVisible(),true)
+
+  await select('phase-managed')
+  await page.getByRole('button',{name:'自建 Coordinator',exact:true}).click()
+  await modelDialog.getByText('保留原托管 Codex',{exact:true}).waitFor()
+  assert.equal(await adoption.count(),0)
+  await chooseModel()
+  await consent.check()
+  await configure.click()
+  await modelDialog.waitFor({state:'hidden'})
+  assert.equal(Object.hasOwn(calls.at(-1),'adopt'),false)
+  await restore.click()
+  await page.getByRole('dialog').getByRole('button',{name:'临时恢复原 Codex',exact:true}).click()
+  await page.getByText('原 Codex 临时担任主会话',{exact:true}).waitFor()
+  assert.equal(await managed.locator('.thread-row').count(),0)
+  assert.match(await page.locator('#write .mode').textContent(),/Codex Coordinator.*已托管 Codex/u)
+
   assert.deepEqual(errors,[])
-  console.log('The offline project setup, Desktop binding, local notes, CLI settings and 9 viewport checks passed.')
+  console.log('Offline project setup, local drafts, legacy Codex, Phase 5 handoff and mode checks passed.')
 } finally {
   await browser.close()
 }

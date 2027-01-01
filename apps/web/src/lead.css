@@ -31,9 +31,11 @@
 .lead-task-head { justify-content:space-between; font-size:14px }
 .lead-task-head strong { font-weight:590; text-align:start; min-width:0; flex:1 }
 .lead-task-head span { font-size:12px; font-weight:500; color:var(--low) }
+.lead-task-status { display:inline-flex; align-items:baseline; flex-wrap:wrap; justify-content:flex-end; gap:4px 6px }
 .lead-task-head :is([data-status=suggested],[data-status=running]) { color:var(--accent) }
-.lead-task-head :is([data-status=unknown],[data-status=failed],[data-status=review],[data-status=blocked]) { color:var(--brief-alert) }
+.lead-task-head :is([data-status=unknown],[data-status=failed],[data-status=review],[data-status=blocked],[data-status=stale]) { color:var(--brief-alert) }
 .lead-task-head [data-status=accepted] { color:var(--brief-complete) }
+.lead-task-head .lead-task-verdict { padding:1px 5px; border-radius:4px; background:var(--soft); color:var(--low) }
 .lead-task-meta,.lead-reason,.lead-suggestion { color:var(--low); font-size:12px; margin-block-start:4px }
 .lead-task-actions { margin-top:7px; row-gap:8px }
 .lead-task-actions details { min-width:0; margin-right:auto }

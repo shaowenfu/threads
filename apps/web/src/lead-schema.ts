@@ -13,6 +13,24 @@ export function installLead(db:DatabaseSync) {
     CREATE TABLE IF NOT EXISTS lead_versions (
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, version INTEGER NOT NULL
     ) STRICT;
+    -- Keep the ledger owner stable. In particular, do not replace coordinators:
+    -- its children include the user's Desktop timeline and managed native ID.
+    CREATE TABLE IF NOT EXISTS lead_control (
+      project_id TEXT PRIMARY KEY REFERENCES coordinators(project_id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK(role IN ('member','coordinator')),
+      kind TEXT NOT NULL CHECK(kind IN ('legacy','local','managed','desktop')),
+      thread_id TEXT UNIQUE, resume_after TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS lead_handoff_checks (
+      message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id) ON DELETE CASCADE,
+      checked_at INTEGER NOT NULL
+    ) STRICT;
+    -- Freeze the pre-upgrade route once. Changing the work style must never
+    -- cause a login, an implicit demotion, or a switch of recipient.
+    INSERT OR IGNORE INTO lead_control(project_id,role,kind)
+      SELECT s.project_id, CASE WHEN m.mode='work' THEN 'coordinator' ELSE 'member' END, 'legacy'
+      FROM lead_settings s JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
+      LEFT JOIN project_modes m ON m.project_id=s.project_id;
     CREATE TABLE IF NOT EXISTS lead_pauses (
       project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
       conversation TEXT UNIQUE NOT NULL, reason TEXT NOT NULL

@@ -93,17 +93,21 @@ export async function connectDesktop<T>(socketPath:string | undefined, work:(rpc
 
 export async function sessions(rpc:Call, cwd:string) {
   if (!cwd) throw new WorkbenchError(400, '请先在项目设置中填写本机目录。')
-  const result = []
-  const seen=new Set<string>(), cursors=new Set<string>()
+  const result = new Map<string,{id:string;name:string;status:string}>()
+  const cursors=new Set<string>()
   let cursor:string | null | undefined
   do {
     const page:Page<Session> = await rpc('thread/list', {cwd, archived:false, limit:50, cursor})
     for (const t of page.data) {
       // No previews, transcript, file names or client configuration in the browser.
-      if (t.source !== 'vscode' || !t.cwd || resolve(t.cwd) !== cwd || seen.has(t.id)) continue
-      seen.add(t.id)
+      if (t.source !== 'vscode' || !t.cwd || resolve(t.cwd) !== cwd || !t.id) continue
       const status = t.status?.type
-      result.push({
+      const prior=result.get(t.id)
+      if(prior) {
+        if(prior.status!==status) prior.status='unknown'
+        continue
+      }
+      result.set(t.id,{
         id:t.id, name:t.name?.trim().slice(0,200) || 'Codex · ' + t.id.slice(-8),
         status:status === 'active' || status === 'idle' || status === 'notLoaded' ? status : 'unknown'
       })
@@ -112,7 +116,7 @@ export async function sessions(rpc:Call, cwd:string) {
     if (cursor && cursors.has(cursor)) break
     if (cursor) cursors.add(cursor)
   } while (cursor)
-  return result
+  return [...result.values()]
 }
 
 // Desktop may own the live turn in a different process. In that case
@@ -191,7 +195,7 @@ async function deliveryTurn(rpc:Call, d:Delivery) {
   }
 }
 
-export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpdate | undefined> {
+export async function inspectDelivery(rpc:Call, d:Delivery, idle?:()=>Promise<boolean>): Promise<DeliveryUpdate | undefined> {
   if (!d.turnId) {
     const queuedId = await queued(rpc, d)
     if (queuedId) return {delivery:'queued', queueId:queuedId}
@@ -217,6 +221,11 @@ export async function inspectDelivery(rpc:Call, d:Delivery): Promise<DeliveryUpd
       if (resident && !expired) return
       return {delivery:'unknown', turnId, error:'原会话已结束，但未能确认最终回复。请在 Desktop 查看。'}
     }
+  }
+  // The known main turn may be older than the bounded history search.
+  // A failed read or an active Desktop never proves the turn is missing.
+  if(!turn && expired && !d.threadId && d.turnId && await idle?.()) {
+    return {delivery:'unknown',turnId:d.turnId,error:'原会话已空闲，最近记录中未找到该轮，请在原会话核对。'}
   }
   if (expired && (!d.turnId || resident)) {
     if (d.turnId) return {delivery:'unknown', error:'未找到已确认的 Codex 轮次，请在原会话核对结果。'}

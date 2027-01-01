@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import {test} from 'node:test'
 import {setImmediate as tick} from 'node:timers/promises'
 import {createCliRunner} from '../apps/web/src/cli-tasks.ts'
@@ -123,7 +124,7 @@ function fixture(t,options={}) {
   }
   const accept=row=>action('review',{...ids(row),verdict:'accept',text:'Finding verified.'})
   configure()
-  return {action,configure,direct,send,settle,delivered,accept,workers,calls,profileId,other,view,
+  return {action,configure,direct,send,settle,delivered,accept,workers,calls,profileId,other,view,home,
     get store(){return store},get projectId(){return projectId},
     claim(d){return store.claim(d,runtime.readyToDispatch)},
     lead:()=>runtime.view(projectId).lead,
@@ -133,10 +134,10 @@ function fixture(t,options={}) {
     hold(text){const gate=Promise.withResolvers();gates.set(text,gate);return gate.resolve}}
 }
 
-function resident(f,provider='antigravity',sessionId=randomUUID()) {
+function resident(f,provider='antigravity',sessionId=randomUUID(),name='Original member') {
   const path=f.store.location(f.projectId)
   const id=f.store.action(readRequest({type:'inviteMember',requestId:randomUUID(),projectId:f.projectId,provider,sessionId}),
-    {path,session:{id:sessionId,name:'Original member'}}).id
+    {path,session:{id:sessionId,name}}).id
   const grant={threadId:id,provider,sessionId}
   return {grant,sessionId,
     job:key=>({...job(key,id),agent:provider,mode:'desktop'}),
@@ -179,6 +180,68 @@ test('desktop grants are per binding and reject implicit scope, CLI privileges a
   assert.ok(!wire.includes(m.sessionId)&&!wire.includes(foreign.sessionId)&&!wire.includes(foreign.grant.threadId))
 })
 
+test('resident identity aliases and formal report redaction stay separate from local consent data',async t=>{
+  const f=fixture(t), title='合成项目的原始会话标题', otherTitle='Another private desktop title'
+  const m=resident(f,'codex-desktop',randomUUID(),title)
+  const another=resident(f,'antigravity',randomUUID(),otherTitle)
+  const unnamed=resident(f,'antigravity',randomUUID(),'一个')
+  f.configure({residents:[m.grant,unnamed.grant],shareDetails:true,shareReports:true})
+  const alias=`Codex Desktop · ${m.grant.threadId.slice(-8)}`
+  const privateValues=[title,m.sessionId,otherTitle,another.sessionId]
+  function privateFree(value) {
+    const json=JSON.stringify(value)
+    for(const hidden of privateValues) assert.ok(!json.includes(hidden),`model data contains ${hidden}`)
+  }
+
+  const {orders:access}=f.store.lead
+  const lead=()=>f.store.lead.get(f.projectId)
+  const listing=access.inspect(lead(),undefined,undefined,'members')
+  assert.equal(listing.members.find(x=>x.id===m.grant.threadId).title,alias)
+  assert.equal(listing.members.some(x=>x.id===another.grant.threadId),false)
+  assert.equal(access.modelText(lead(),'发现一个差异'), '发现一个差异')
+  privateFree(listing)
+
+  const nativeText=`${title} (${m.sessionId}) / ${otherTitle} (${another.sessionId})`
+  const proposal={...m.job('identity'),title,goal:nativeText}
+  f.send('检查身份展示',[proposal])
+  const row=(await f.settle()).orders.at(-1)
+  assert.equal(row.targetName,title)
+  assert.equal(row.targetSession,m.sessionId)
+  assert.match(row.dispatchText,/合成项目的原始会话标题/u)
+  f.action('approve',{ids:[row.id]})
+  const sent=(await f.settle()).orders.at(-1)
+  const report='x'.repeat(1485)+' '+m.sessionId.toUpperCase()+' '+nativeText+'；发现一个差异。'
+  assert.equal(f.store.update(f.claim(m.pending()),{delivery:'answered',reply:report}),true)
+  await f.settle()
+
+  const privateAnswer='仅供另一成员和用户私聊的内容'
+  another.chat('Private question')
+  assert.equal(f.store.update(f.claim(another.pending()),{delivery:'answered',reply:privateAnswer}),true)
+  const notice=`主动报告来自 ${otherTitle} (${another.sessionId})`
+  f.store.report({provider:'antigravity',sessionId:another.sessionId,requestId:randomUUID(),text:notice})
+  await f.settle()
+  const detail=access.inspect(lead(),proposal.key)
+  assert.match(detail.excerpt,/\[桌面会话\]/u)
+  assert.ok(!detail.excerpt.includes(m.sessionId.slice(0,8).toUpperCase()))
+  assert.match(detail.goal,/\[桌面会话\]/u)
+  const full=access.inspect(lead(),proposal.key,undefined,undefined,undefined,'report')
+  assert.match(full.text,/发现一个差异。/u)
+  assert.match(full.text,/\[桌面会话\]/u)
+  assert.ok(!full.text.includes(m.sessionId.toUpperCase()))
+  privateFree([detail,full,access.snapshot(lead()),f.calls])
+  assert.ok(!JSON.stringify(f.calls).includes(privateAnswer))
+  assert.ok(JSON.stringify(f.calls).includes(alias))
+  assert.ok(JSON.stringify(f.calls).includes(`Antigravity Desktop · ${another.grant.threadId.slice(-8)}`))
+  assert.equal(f.store.state().projects[0].messages.find(x=>x.id===f.view().orders.find(x=>x.id===sent.id).replyId).text,report)
+
+  const previouslyActive=lead()
+  const copy=new DatabaseSync(join(f.home,'workbench.sqlite'))
+  try {
+    copy.prepare("UPDATE lead_control SET role='coordinator' WHERE project_id=?").run(f.projectId)
+    assert.equal(access.inspect(previouslyActive,proposal.key,undefined,undefined,undefined,'report').status,'withheld')
+  } finally {copy.close()}
+})
+
 test('revoking a queued resident order preserves user chat and never resurrects the old grant',async t=>{
   const f=fixture(t),m=resident(f)
   f.configure({residents:[m.grant]})
@@ -208,7 +271,8 @@ test('disconnect, restart, a late answer and review route only the original appr
   conflict(()=>f.action('cancel',{...ids(o),confirm:true}))
   conflict(()=>f.action('archive',{...ids(o),confirm:true}))
   conflict(()=>f.configure({profileId:f.other}))
-  conflict(()=>f.direct('setMode',{mode:'work'}))
+  f.direct('setMode',{mode:'work'})
+  assert.equal(f.lead().active,true)
   f.restart()
   const pending=m.pending()
   assert.equal(pending.delivery,'sending')
@@ -325,11 +389,11 @@ test('a bounded historical request survives restart without carrying old grants 
   assert.ok(!JSON.stringify(f.calls.at(-1).messages).includes('Original goal'))
 })
 
-test('detaching and rebinding cannot make an old tab valid for a different account',async t=>{
+test('a mode change and account change cannot make an old tab valid for a different account',async t=>{
   const f=fixture(t)
   const {version}=f.lead()
   f.direct('setMode',{mode:'work'})
-  f.direct('bindCoordinator',{sessionId:null})
+  conflict(()=>f.direct('bindCoordinator',{sessionId:null}))
   f.restart()
   const updated=f.configure({profileId:f.other})
   conflict(()=>f.action('send',{version,text:'Only for the first account.'}))

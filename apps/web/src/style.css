@@ -118,6 +118,19 @@ h1 { font-size: clamp(25px, 2.1vw, 34px); line-height: 1.45; font-weight: 620; l
 .coordinator-setup-actions button:disabled { opacity: .65 }
 .coordinator-setup-actions svg { width: 16px; height: 16px }
 .setup-notes { color: var(--low); font-size: 13px }
+.setup-draft-status { margin: 0 4px 10px; color: var(--low); font-size: 12px }
+.handoff-check { margin: 8px 0 0; padding: 8px 10px 10px; min-width: 0; border: 1px solid var(--edge); border-radius: 8px }
+.handoff-check legend { font-size: 13px; font-weight: 600 }
+.handoff-check ul { margin: 0 0 8px; padding: 0; list-style: none; max-height: 132px; overflow-y: auto }
+.handoff-check li { display: grid; gap: 2px; padding-block: 4px; font-size: 12px; overflow-wrap: anywhere }
+.handoff-check time { color: var(--low) }
+.handoff-check label { display: flex; gap: 7px; align-items: flex-start; margin: 0 }
+.handoff-check input[type=checkbox] { flex: none; width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--blue) }
+.lead-setup .lead-adopt .handoff-check { margin-top: 2px; padding: 5px 9px 8px; border: 1px solid var(--edge) }
+.lead-setup .lead-adopt .handoff-check label { display: flex; padding: 3px 0 0; border: 0 }
+.composer[data-setup-draft] .tools { flex-wrap: wrap; gap: 8px }
+.composer[data-setup-draft] .send, .project-mode-inner :is(.lead-bar,.lead-handoff)[hidden] { display: none }
+.project-mode-inner .lead-handoff { padding: 3px 8px; color: var(--low); max-width: 100%; font-size: 12px }
 .setup-error:not(:empty) { margin-top: 8px; color: var(--brief-alert); font-size: 13px; overflow-wrap: anywhere }
 @media (max-width: 540px) {
   .coordinator-setup-form { padding: 14px }
@@ -479,6 +492,8 @@ dialog .error { color: #df5955 }
   .project-brief > header, .brief-scroll { padding-inline: 15px }
   .brief-nav { padding-inline: 9px }
   .project-mode-inner { gap: 9px }
+  .continuous-coordinator .project-mode-inner { flex-wrap: wrap; gap: 6px }
+  .project-mode-bar.continuous-coordinator .project-mode-inner #project-mode-hint { display: block; flex-basis: 100%; min-height: 0; order: 1 }
   .project-mode-switch button { min-height: 32px; padding-inline: 7px }
   #project-mode-hint { display: flex; align-items: center; min-height: 2.8em }
   .brief-grid { grid-template-columns: minmax(0, 1fr); gap: 16px }

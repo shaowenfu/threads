@@ -30,9 +30,51 @@ function modelLabel({id,label}) {
   return id.startsWith('~') ? name+'（可变别名）' : name
 }
 
+export function handoffReview(project) {
+  const check = project.handoffCheck
+  if (!check?.stamp || !check.items?.length) return
+  const fieldset = document.createElement('fieldset')
+  fieldset.className = 'handoff-check'
+  const heading = document.createElement('legend')
+  heading.textContent = '结果待核对 · '+check.items.length+' 条'
+  const list = document.createElement('ul')
+  const messages = new Map((project.messages ?? []).map(message=>[message.id,message]))
+  const dates = new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'short'})
+  for (const {id,threadId,createdAt} of check.items) {
+    const row = document.createElement('li')
+    const time = document.createElement('time')
+    const date = new Date(createdAt)
+    if (Number.isFinite(date.getTime())) {
+      time.dateTime = date.toISOString()
+      time.textContent = dates.format(date)
+    } else time.textContent = '时间未知'
+    row.append(time)
+    const message = messages.get(id)
+    if (message && (message.threadId ?? null)===threadId && message.text?.trim()) {
+      const snippet = document.createElement('span')
+      const text = Array.from(message.text.replace(/\s+/gu,' ').trim())
+      snippet.textContent = text.slice(0,120).join('')+(text.length>120?'…':'')
+      row.append(snippet)
+    }
+    list.append(row)
+  }
+  const label = document.createElement('label')
+  const input = document.createElement('input')
+  input.type = 'checkbox'
+  input.name = 'handoffReviewed'
+  input.required = true
+  label.append(input,'我已在原会话核对这些记录，允许交接。保留结果未知，不重发、不计作成功')
+  fieldset.append(heading,list,label)
+  return {fieldset,input,stamp:check.stamp}
+}
+
 export function openLeadSetup({project,onSaved}) {
   if (activeDialog?.open) return activeDialog
   const restoreFocus = document.activeElement
+  const currentFlow = project.coordinationVersion===5
+  const adopt = currentFlow && project.coordinator && !project.coordinator.managed &&
+    !project.lead?.local && !project.lead?.handoff
+  const retainedCodex = currentFlow && !project.lead?.handoff && (project.coordinator?.managed || project.lead?.local)
   const members = (project.threads ?? []).filter(thread=>project.residentDispatch && thread.status==='open' && thread.sessionId &&
     Object.hasOwn(residentProviders,thread.provider))
   const dialog = document.createElement('dialog')
@@ -45,6 +87,15 @@ export function openLeadSetup({project,onSaved}) {
         <button type="button" class="lead-close" aria-label="关闭" autofocus>×</button>
       </header>
       <div class="lead-setup-body">
+        ${adopt ? `<section class="lead-adopt" aria-labelledby="lead-adopt-title">
+          <h3 id="lead-adopt-title">原 Codex 改为常驻成员</h3>
+          <p><strong class="lead-adopt-name"></strong> 将移到右栏，交回此项目的主会话权限。原会话和已有历史保留在本机。仍可直接对话，默认不会授权派单。需要时可手动临时恢复原 Codex。</p>
+          <p>请先处理原主会话正在执行、排队或待核对的工作。</p>
+          <label class="lead-checkbox"><input type="checkbox" name="adopt">确认把原 Codex 主会话改为常驻成员</label>
+        </section>` : retainedCodex ? `<section class="lead-adopt" aria-labelledby="lead-adopt-title">
+          <h3 id="lead-adopt-title">保留原托管 Codex</h3>
+          <p>原会话和已有历史会保留。已有原生会话时，可从主栏临时恢复原 Codex。</p>
+        </section>` : ''}
         <section aria-labelledby="lead-account-title">
           <h3 id="lead-account-title">账号与模型</h3>
           <div class="lead-grid">
@@ -101,7 +152,7 @@ export function openLeadSetup({project,onSaved}) {
           </fieldset>
           ${members.length ? `<fieldset class="lead-residents">
             <legend>可派发的常驻成员</legend>
-            <p>所选模型可见勾选成员的名称、Threads 编号、状态和派单回报。成员沿用原软件的权限与会话上下文。每次派发都需确认。</p>
+            <p>${currentFlow?'所选模型可见勾选成员的代号、Threads 编号、状态和派单回报。':'所选模型可见勾选成员的名称、Threads 编号、状态和派单回报。'}成员沿用原软件的权限与会话上下文，回报可能引用旧对话。每次派发都需确认。</p>
             <div class="lead-resident-list"></div>
           </fieldset>` : ''}
         </section>
@@ -109,7 +160,7 @@ export function openLeadSetup({project,onSaved}) {
           <h3 id="lead-sharing-title">发送范围</h3>
           <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
           <label class="lead-checkbox"><input type="checkbox" name="shareDetails">允许按需查阅本次协调中已派任务的完整要求和回报</label>
-          <label class="lead-checkbox"><input type="checkbox" name="shareMembers">纳入本项目原有 CLI 成员名单及已发布资料的名称和版本</label>
+          <label class="lead-checkbox"><input type="checkbox" name="shareMembers">纳入本项目原有 CLI 成员${currentFlow?'代号':'名单'}及已发布资料的名称和版本</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareReports">纳入已绑定 Desktop 成员主动来信的摘录</label>
           <label class="lead-checkbox lead-consent"><input type="checkbox" name="consent">我同意发送上述内容，允许所选模型在后台处理已授权的回报</label>
         </section>
@@ -121,8 +172,12 @@ export function openLeadSetup({project,onSaved}) {
       </footer>
     </form>`
   dialog.querySelector('.lead-project').textContent = project.name || ''
+  if (adopt) dialog.querySelector('.lead-adopt-name').textContent = project.coordinator.name || '原 Codex'
   const form = dialog.querySelector('form')
   const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,shareDetails,consent,carryQueue} = form.elements
+  const acceptAdoption = form.elements.adopt
+  const review = adopt ? handoffReview(project) : null
+  if (review) form.querySelector('.lead-adopt').append(review.fieldset)
   const keyBox = dialog.querySelector('.lead-key')
   const keyField = keyBox.querySelector('input')
   const modelFilter = dialog.querySelector('.lead-model-filter')
@@ -275,6 +330,8 @@ export function openLeadSetup({project,onSaved}) {
     provider.disabled = busy
     permissions.forEach(input=>{input.disabled=saving || (input.name==='resident' && (busy || !selected?.canInfer))})
     consent.disabled = saving
+    if (acceptAdoption) acceptAdoption.disabled = saving
+    if (review) review.input.disabled = saving
     status.textContent = loadFailed ? '暂时无法读取账号，请刷新。' :
       !isOpenRouter() && login?.status==='pending' ? '请在登录窗口完成授权。这里会自动更新。' :
       selected?.status==='loading' ? '正在加载账号的模型…' :
@@ -282,6 +339,7 @@ export function openLeadSetup({project,onSaved}) {
       (reading && accounts.length===0 ? '正在读取已授权的账号…' :
         selected?.canInfer ? '账号已授权' : accountRows.length ? '选择账号后可查看模型。' : '先授权一个账号，再选择模型。')
     save.disabled = busy || loadFailed || !modelInfo || effortMissing || !consent.checked ||
+      Boolean(acceptAdoption && !acceptAdoption.checked || review && !review.input.checked) ||
       (queueSwitch && (!carryQueue.checked || conflict))
     save.textContent = saving ? '正在保存…' : '保存设置'
   }
@@ -357,6 +415,8 @@ export function openLeadSetup({project,onSaved}) {
 
   const resetSharing = () => {
     shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
+    if (acceptAdoption) acceptAdoption.checked = false
+    if (review) review.input.checked = false
     residents.forEach(({input})=>{input.checked=false})
   }
   provider.onchange = () => {
@@ -392,6 +452,8 @@ export function openLeadSetup({project,onSaved}) {
   modelSearch.onkeydown = event => { if (event.key==='Enter') event.preventDefault() }
   consent.onchange = render
   carryQueue.onchange = render
+  if (acceptAdoption) acceptAdoption.onchange = render
+  if (review) review.input.onchange = render
   for (const control of permissions) control.addEventListener(control===maxParallel?'input':'change',()=>{
     consent.checked = carryQueue.checked = false
     render()
@@ -424,7 +486,8 @@ export function openLeadSetup({project,onSaved}) {
       agents:queueStamp.queueStamp ? oldAgents : selectedAgents(),
       shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked,
       ...(residentGrants.length ? {residents:residentGrants} : {})}
-    const signature = JSON.stringify({config,...queueStamp})
+    const handoffStamp = review?.input.checked ? {handoffStamp:review.stamp} : {}
+    const signature = JSON.stringify({config,...queueStamp,...handoffStamp})
     if (attempt?.signature!==signature) attempt = {signature,requestId:crypto.randomUUID()}
     busy = saving = true
     error()
@@ -432,7 +495,8 @@ export function openLeadSetup({project,onSaved}) {
     let result
     try {
       result = await request('/api/lead',stop.signal,{type:'configure',requestId:attempt.requestId,
-        projectId:project.id,expectedOwner:owner,version,config,consent:true,...queueStamp})
+        projectId:project.id,expectedOwner:owner,version,config,consent:true,...queueStamp,...handoffStamp,
+        ...(acceptAdoption?.checked ? {adopt:true} : {})})
     } catch (issue) {
       if (!closed) {
         busy = saving = false

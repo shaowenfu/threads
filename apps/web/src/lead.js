@@ -4,7 +4,9 @@ const desktopAgents={'codex-desktop':'Codex Desktop',antigravity:'Antigravity De
 const agents={'claude-cli':'Claude Code','codex-cli':'Codex','agy-cli':'Antigravity',...desktopAgents}
 const states={suggested:'待确认',queued:'排队中',starting:'正在派发',running:'执行中',review:'待验收',withdrawn:'已撤回',
   scheduled:'等待投递',sending:'正在投递','native-queued':'原会话已排队',
-  cancelled:'已取消',cancelling:'停止中',unknown:'待核对',failed:'失败',accepted:'已验收',returned:'已退回',stale:'已过期',completed:'已完成'}
+  cancelled:'已取消',cancelling:'停止中',unknown:'待核对',failed:'失败',accepted:'已验收',returned:'已退回',stale:'已过期',
+  historical:'历史记录',completed:'已完成'}
+const historicalVerdicts={accepted:'历史验收通过',returned:'历史验收退回'}
 const stateOf=r=>states[r.status]||'待核对'
 const html=value=>String(value??'').replace(/[&<>"']/gu,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])
 const control=(cmd,title,id='',primary=false)=>`<button type="button" class="lead-command${primary?' focus':''}" data-action="lead-${cmd}" data-id="${html(id)}">${html(title)}</button>`
@@ -124,7 +126,7 @@ function evidence(project,e) {
 
 const detailPairs=items=>`<dl>${items.filter(([,v])=>v).map(([k,v])=>`<dt>${k}</dt><dd>${html(v)}</dd>`).join('')}</dl>`
 
-function details(project,r) {
+function details(project,r,historicalVerdict) {
   const j=r.job
   const desktop=desktopOrder(r)
   const task=briefTask(project,r)
@@ -140,17 +142,25 @@ function details(project,r) {
   const originalText=revised && sent?`<details class="lead-task-reference" data-record="sent-${html(r.id)}">
     <summary>原派单正文${versionLabel(r.version)}</summary>
     ${desktop?dispatchPreview(sent):`<div class="lead-original">${html(sent)}</div>`}</details>`:''
+  const originalReply=historicalVerdict?`<details class="lead-task-reference" data-record="reply-${html(r.id)}">
+    <summary>原始回报${versionLabel(r.version)}</summary>
+    <div class="lead-original">${html(desktopReply(project,r)?.text || '当前记录未提供这次派单的原始回报。')}</div></details>`:''
+  // The brief's current requirement can move ahead while its attempt still
+  // points to the original receipt and its historical review note.
+  const matchingVersion=task?.version===r.version || (historicalVerdict && task?.version===r.currentVersion &&
+    r.currentVersion>r.version)
   const matchesReview=task?.evidence && r.messageId && r.version && r.attempt &&
-    task.version===r.version && task.runVersion===r.version && task.messageId===r.messageId && task.attempt===r.attempt
+    matchingVersion && task.runVersion===r.version && task.messageId===r.messageId && task.attempt===r.attempt
   const review=matchesReview?`<details class="lead-task-reference" data-record="review-${html(r.id)}">
-    <summary>验收依据</summary><div class="lead-original">${html(task.evidence)}</div></details>`:''
+    <summary>${historicalVerdict?'历史验收依据'+versionLabel(r.version):'验收依据'}</summary>
+    <div class="lead-original">${html(task.evidence)}</div></details>`:''
   const items=[['依赖',j.after.join(' · ')],['资料',j.context && j.context.name+' v'+j.context.version],
     [revised?'原派单补充说明':'补充说明',r.supplement],
     ['成员设置',desktop?desktopPermissions:j.member?'沿用原会话设置':(j.model || (j.agent==='claude-cli'?'sonnet':'默认模型'))+' · '+(j.effort || (j.agent==='claude-cli'?'medium':'默认等级'))],
     ['启动设置',!desktop && r.launchedModel && r.launchedModel+' · '+r.launchedEffort],['项目回放',projectCheck(j)],
     ['本次派发',r.messageId],['任务编号',r.taskId],['回执',r.id]]
   return `<section class="lead-task-requirements"><p class="lead-detail-heading">${title}${versionLabel(version)}</p>${currentText}</section>
-    ${originalText}${review}${detailPairs(items)}`
+    ${originalText}${originalReply}${review}${detailPairs(items)}`
 }
 function orderBlock(r,project) {
   const j=r.job
@@ -158,6 +168,8 @@ function orderBlock(r,project) {
   const member=desktop?desktopMember(r,project):project.threads.find(t=>t.id===r.threadId)
   const state=r.status
   const delivery=desktop?desktopDelivery(r):state
+  const historicalVerdict=desktop && delivery==='answered' && Object.hasOwn(historicalVerdicts,r.verdict) &&
+    (r.stale || state==='stale' || !r.current || !member) ? r.verdict : null
   const desktopActive=desktop && r.messageId && ['sending','queued','native-queued','running'].includes(delivery)
   const ops=[]
   if(r.current) {
@@ -183,10 +195,15 @@ function orderBlock(r,project) {
       }
     }
   }
-  const stateLabel=!desktop && r.archived?'已归档':stateOf(r)
+  const displayState=historicalVerdict?r.stale || state==='stale'?'stale':'historical':state
+  const stateLabel=!desktop && r.archived?'已归档':stateOf({status:displayState})
   return `<section class="lead-task" data-order="${html(r.id)}">
     <div class="lead-task-head">
-      <strong>${html(j.title)}</strong><span data-status="${html(state)}">${stateLabel}</span>
+      <strong>${html(j.title)}</strong><div class="lead-task-status">
+        <span data-status="${html(displayState)}">${stateLabel}</span>
+        ${historicalVerdict?`<span class="lead-task-verdict" data-verdict="${historicalVerdict}">
+          ${historicalVerdicts[historicalVerdict]}${versionLabel(r.version)}</span>`:''}
+      </div>
     </div>
     <div class="lead-task-meta">
       ${html(agents[j.agent])} · ${desktop?'原桌面会话':j.mode==='workspace'?'独立工作副本':'文本评审'}${r.attempt?' · 第 '+r.attempt+' 次':''}
@@ -198,7 +215,7 @@ function orderBlock(r,project) {
     ${desktop && member && state==='suggested' && !r.dispatchText?.trim()?'<p class="lead-reason">派单文字待核对，请刷新。</p>':''}
     ${r.reason||r.error?`<p class="lead-reason">${html(r.error||r.reason)}</p>`:''}
     <div class="lead-task-actions">
-      <details data-record="${html(r.id)}"><summary>派单详情</summary>${details(project,r)}</details>
+      <details data-record="${html(r.id)}"><summary>派单详情</summary>${details(project,r,historicalVerdict)}</details>
       ${ops.join('')}
     </div>
   </section>`

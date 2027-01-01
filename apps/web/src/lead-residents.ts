@@ -3,9 +3,18 @@ import {isResidentAgent,type ResidentAgentId} from '../../../packages/coordinato
 import type {Lead,LeadConfig,Input} from './lead-store.ts'
 import {readId,WorkbenchError} from './workbench-store.ts'
 
-/** Only the local consent dialog and dispatcher use native session IDs.
- * The model sees a Threads member id, display name and availability. */
+/** The model sees a Threads member id, alias and availability. */
 export type ResidentGrant={threadId:string;provider:ResidentAgentId;sessionId:string}
+
+export function residentAlias(provider:ResidentAgentId,threadId:string) {
+  return `${provider==='codex-desktop'?'Codex Desktop':'Antigravity Desktop'} · ${threadId.slice(-8)}`
+}
+
+export function residentBinding(db:DatabaseSync) {
+  const binding=db.prepare(`SELECT b.session_name AS name FROM child_bindings b JOIN threads t ON t.id=b.thread_id
+    WHERE t.project_id=? AND t.status='open' AND b.thread_id=? AND b.provider=? AND b.session_id=?`)
+  return (project:string,g:ResidentGrant)=>binding.get(project,g.threadId,g.provider,g.sessionId)
+}
 
 export function readResidents(value:unknown) {
   if(value===undefined) return []
@@ -26,9 +35,7 @@ export const sameGrant=(a:ResidentGrant,b:ResidentGrant)=>a.provider===b.provide
   a.threadId===b.threadId && a.sessionId===b.sessionId
 
 export function residentPermissions(db:DatabaseSync) {
-  const binding=db.prepare(`SELECT b.session_name AS name FROM child_bindings b JOIN threads t ON t.id=b.thread_id
-    WHERE t.project_id=? AND t.status='open' AND b.thread_id=? AND b.provider=? AND b.session_id=?`)
-  const attached=(project:string,g:ResidentGrant)=>binding.get(project,g.threadId,g.provider,g.sessionId)
+  const attached=residentBinding(db)
   function check(project:string,config:LeadConfig) {
     if(config.residents?.some(g=>!attached(project,g))) throw new WorkbenchError(409,'桌面成员已改变，请重新核对授权。')
   }

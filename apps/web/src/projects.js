@@ -193,12 +193,14 @@ export function inviteDialog(project,options) {
 function residentMembers(form,project,{change,select,modal,esc,notify},standalone=false) {
   const names={'codex-desktop':'Codex Desktop',antigravity:'Antigravity'}
   const members=project.threads.filter(t=>t.sessionId && Object.hasOwn(names,t.provider))
+  const original=project.coordinationVersion===5 ? project.lead?.handoff : undefined
   const panel=document.createElement('section')
   panel.className='project-extra resident-members'
   panel.innerHTML=`<strong>常驻成员</strong>
     <p>保留原会话上下文，重启后自动重连。邀请和解除立即生效。</p>
+    ${original?`<p>原 Codex「${esc(original.name)}」${original.role==='coordinator'?'正临时担任主会话':original.managed?'保留原托管会话':'保留为常驻成员'}。请从主栏切换其角色。</p>`:''}
     ${members.map(t=>`<div class="line"><span class="truncate" title="${esc(t.sessionId)}">${names[t.provider]} · ${esc(t.sessionName)} · ${esc(t.sessionId.slice(-8))}</span>
-      <button type="button" class="secondary" data-release>解除</button></div>`).join('')}
+      <button type="button" class="secondary" data-release ${t.id===original?.threadId?'disabled title="此成员用于保留原 Codex 会话"':''}>解除</button></div>`).join('')}
     <details><summary>邀请已有会话</summary>
       <div class="line">${Object.entries(names).map(([key,name])=>`<button type="button" class="secondary" data-service="${key}">${name}</button>`).join('')}</div>
       <input type="search" placeholder="搜索会话名称或 UUID" aria-label="搜索会话名称或 UUID" autocomplete="off" spellcheck="false">
@@ -219,7 +221,7 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
   const submit=standalone?null:form.querySelector('[type=submit]')
   let serial=0,busy=false,provider='',data
   async function commit(provider,sessionId,member) {
-    if (busy || submit?.disabled) return
+    if (busy || submit?.disabled || member && member.id===original?.threadId) return
     if (!standalone && ['path','name','environment'].some(k=>form.elements[k].value!==form.elements[k].defaultValue)) {
       error.textContent='请先保存项目设置，再管理成员。'
       return

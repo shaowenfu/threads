@@ -13,6 +13,7 @@ import {createWorkbenchServer} from '../apps/web/src/index.ts'
 import {createModelAccounts} from '../apps/web/src/model-accounts.ts'
 import {runWorkspaceTest} from '../apps/web/src/task-workspace-test.ts'
 import {runClaude} from '../packages/adapters/src/claude-cli.ts'
+import {DatabaseSync} from 'node:sqlite'
 import {callBridgeRpc} from '../packages/adapters/src/antigravity-session.ts'
 
 const {values}=parseArgs({options:{'live-members':{type:'boolean'},'project-test':{type:'boolean'}}})
@@ -252,7 +253,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.ok(edited.ok)
   browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
   await openPage()
-  await click('#coordinator-setup [value=lead]')
+  await click('#write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible')
   await connect()
   await settings().locator('#lead-profile').selectOption({index:1})
   await settings().locator('#lead-model').selectOption(model)
@@ -283,9 +284,18 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.deepEqual(member.workspace?.paths,[implementationPath])
   assert.equal(member.workspace?.messageId,order.messageId)
   assert.equal(member.workspace?.status,'unverified')
-  const readDelivery=()=>callBridgeRpc(app.antigravitySocketPath,'threads/evidence',{
+  // The logical owner id no longer grants a native coordinator's tools.
+  // Verify the exact persisted run in this disposable fixture independently.
+  await assert.rejects(callBridgeRpc(app.antigravitySocketPath,'threads/evidence',{
     coordinatorId:delivered.coordinator.id,messageId:order.messageId,
-  })
+  }),/没有主会话权限/u)
+  const readDelivery=()=>{
+    const db=new DatabaseSync(join(home,'workbench.sqlite'),{readOnly:true})
+    try {
+      const row=db.prepare('SELECT verification FROM run_evidence WHERE message_id=?').get(order.messageId)
+      return {workspace:JSON.parse(row.verification)}
+    } finally {db.close()}
+  }
   let projectEvidence
   if(projectTest) {
     const {workspace}=await readDelivery()

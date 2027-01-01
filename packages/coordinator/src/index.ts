@@ -9,6 +9,7 @@ export type ExchangeTrace={
   tools?:{name:string;callId:string}[];inputCharacters:number;startedAt:number;finishedAt?:number;failure?:ModelFailure
 }
 export type Turn={
+  mode?:'create'|'work'
   provider:ModelProvider;profileId:string;conversationId:string;model:string;effort?:string
   history:{role:'user'|'assistant';text:string}[];snapshot:unknown;agents?:AgentId[]
   input:{origin:'user';text:string}|{origin:'reports';reports:unknown[]}
@@ -106,6 +107,8 @@ export function turnMessages(turn:Turn):ModelMessage[] {
 
 export async function coordinate(turn:Turn):Promise<{text:string;model:string}|{error:ModelFailure}> {
   const readOnly=turn.input.origin==='reports'
+  const mode=turn.mode==='work'?'\n持续工作模式。按已确认的目标、约束和验收条件推进。用依赖拆解长任务。先查已有进展和实际回执，交付与核验分开；暂停或有疑问时解释所需决定。':
+    '\n创造模式。先回应当前想法，主动辨别讨论和执行要求。取得已授权任务的编号后继续交流，不等待成员。'
   const tools=coordinatorTools(readOnly,turn.agents)
   const seen=new Set<string>()
   let trace:ExchangeTrace|undefined
@@ -124,7 +127,7 @@ export async function coordinate(turn:Turn):Promise<{text:string;model:string}|{
       for await (const event of turn.provider.streamTurn({
         profileId:turn.profileId,model:turn.model,effort:turn.effort,requestId,conversationId:turn.conversationId,
         signal:turn.signal,messages,tools:step<5?tools:[],
-        instructions:instructions+(readOnly?'\n当前是成员报告。只归纳证据，必要时只读查询，不代成员提出新要求。':'')+
+        instructions:instructions+mode+(readOnly?'\n当前是成员报告。只归纳证据，必要时只读查询，不代成员提出新要求。':'')+
           (step===5?'\n停止调用工具，总结已确认的结果。':'')
       })) {
         assertActive(turn.signal)

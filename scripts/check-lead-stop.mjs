@@ -184,7 +184,7 @@ try {
   assert.ok(edited.ok)
   browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
   await openPage()
-  await click('#coordinator-setup [value=lead]')
+  await click('#write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible')
   await connectAccount()
   await settings().locator('#lead-profile').selectOption({index:1})
   await settings().locator('#lead-model').selectOption(model)

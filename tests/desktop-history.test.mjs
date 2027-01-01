@@ -4,7 +4,7 @@ import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:f
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {test} from 'node:test'
-import {history} from '../apps/web/src/desktop-history.ts'
+import {history,idleBoundary} from '../apps/web/src/desktop-history.ts'
 import {createMedia} from '../apps/web/src/media.ts'
 import {openWorkbench,readRequest} from '../apps/web/src/workbench-store.ts'
 
@@ -16,6 +16,278 @@ function temp(t) {
 
 const prompt = {type:'userMessage',id:'prompt',content:[{type:'text',text:'同一个问题'}]}
 const reply = {type:'agentMessage',id:'reply',phase:'final_answer',text:'**完成**'}
+
+test('role changes require a known idle Desktop and a stable metadata-only boundary',async()=>{
+  const cwd=join(tmpdir(),'synthetic'),id=randomUUID()
+  const session={id,cwd,source:'vscode',name:'Same name',status:{type:'idle'}}
+  const last={id:'last',status:'completed'}
+  const probe=({member=session,again=member,turn=last,next=turn,queue=[],later=queue}={})=>{
+    let reads=0,identities=0,queues=0
+    return idleBoundary(async(method,p)=>{
+      if(method==='thread/list') return {data:[{...session,id:randomUUID()},identities++ ? again : member]}
+      assert.equal(p.threadId,id)
+      assert.equal(p.limit,1)
+      if(method==='thread/queue/list') return {data:queues++ ? later : queue}
+      assert.equal(method,'thread/turns/list')
+      assert.equal(p.itemsView,'notLoaded')
+      const item=reads++ ? next : turn
+      return {data:item?[item]:[]}
+    },cwd,id)
+  }
+  const unloaded={...session,status:{type:'notLoaded'}}
+  assert.deepEqual(await probe(),{lastTurn:last.id})
+  assert.deepEqual(await probe({member:unloaded}),{lastTurn:last.id})
+  assert.deepEqual(await probe({turn:null}),{lastTurn:null})
+  for(const options of [
+    {member:{...session,id:randomUUID()},turn:null},{member:{...session,cwd:'/foreign'}},
+    {member:{...session,status:{type:'active'}}},{member:unloaded,turn:null},
+    {member:unloaded,turn:{...last,status:'interrupted',completedAt:null}},
+    {turn:{...last,status:'inProgress'}},{turn:{...last,id:''}},{queue:[{id:'waiting'}]},
+    {later:[{id:'queued-without-a-turn'}]},{again:{...session,id:randomUUID()}},
+    {again:{...session,status:{type:'active'}}},{again:{...session,cwd:'/foreign'}},
+    {next:{...last,id:'changed'}},{next:{...last,status:'failed'}},{next:null}
+  ]) assert.equal(await probe(options),undefined)
+})
+
+test('idle proof rechecks deep session lists and fails closed on incomplete identity scans or shutdown',async()=>{
+  const cwd=join(tmpdir(),'synthetic')
+  const target={id:randomUUID(),cwd,name:'Same name',source:'vscode',status:{type:'idle'}}
+  async function run(lastPage,closeAt=Infinity,loop=false) {
+    let pages=0,queues=0,closed=false
+    const proof=await idleBoundary(async(method,p)=>{
+      assert.equal(closed,false,'no request follows shutdown')
+      if(method==='thread/list') {
+        const n=Number(p.cursor??1)
+        pages++
+        const data=n===lastPage ? [target] : Array.from({length:50},(_,i)=>({...target,id:n+'-'+i}))
+        return {data,nextCursor:n===lastPage ? null : loop?'2':String(n+1)}
+      }
+      if(method==='thread/queue/list') closed=++queues===closeAt
+      else assert.equal(method,'thread/turns/list')
+      return {data:[]}
+    },cwd,target.id,()=>closed)
+    return {proof,pages,queues}
+  }
+  assert.deepEqual(await run(100),{proof:{lastTurn:null},pages:200,queues:2})
+  assert.deepEqual(await run(101),{proof:undefined,pages:100,queues:0})
+  assert.deepEqual(await run(4,Infinity,true),{proof:undefined,pages:2,queues:0})
+  assert.deepEqual(await run(5,1),{proof:undefined,pages:5,queues:1})
+  assert.deepEqual(await run(5,2),{proof:undefined,pages:10,queues:2})
+})
+
+test('restoring a leader skips the resident boundary and all older activity across pages',async()=>{
+  const binding={projectId:'p',sessionId:'s',lastTurn:'private',resumeAfter:'private',roleVersion:3}
+  const fresh={id:'fresh',startedAt:1,status:'inProgress',items:[prompt]}
+  const activity=[],cached=[]
+  let pages=0,summaries=0
+  const rpc=async(method,p)=>{
+    assert.equal(p.threadId,binding.sessionId)
+    if(method==='thread/items/list') {
+      activity.push(p.turnId)
+      return {data:[]}
+    }
+    assert.equal(method,'thread/turns/list')
+    if(p.itemsView==='notLoaded') {
+      pages++
+      if(p.cursor) return {data:[{id:'private'},{id:'older-private'}]}
+      return {data:[{id:fresh.id}],nextCursor:'older'}
+    }
+    summaries++
+    assert.equal(p.limit,1)
+    // Even an overlong page cannot reintroduce a private turn.
+    return {data:[fresh,{id:'private',get items(){assert.fail('read resident items')}}]}
+  }
+  const sync=()=>history(rpc,binding,id=>{cached.push(id)})
+  assert.equal(await history(async(_,p)=>{
+    assert.equal(p.itemsView,'notLoaded')
+    return {data:[{id:'private'}]}
+  },binding,()=>assert.fail('read resident activity')),null)
+  const first=await sync()
+  assert.deepEqual(first.turns.map(t=>t.id),[fresh.id])
+  assert.equal(first.turns[0].activity.status,'running')
+  assert.equal(pages,2)
+  binding.lastTurn=first.latest
+  Object.assign(fresh,{status:'completed',completedAt:3,items:[prompt,reply]})
+  const second=await sync()
+  assert.equal(second.turns[0].entries.at(-1).text,reply.text)
+  assert.equal(pages,3,'latest cursor suffices even after many leader turns')
+  assert.equal(summaries,2)
+  assert.deepEqual(cached,['fresh','fresh'])
+  assert.deepEqual(activity,cached)
+})
+
+test('missing or changing resume cursors never fall back to an import',async()=>{
+  const binding={projectId:'p',sessionId:'s',lastTurn:'saved',resumeAfter:'private'}
+  for(const data of [[{id:'unknown'}],[{id:'private'},{id:'saved'}]]) {
+    let reads=0
+    const result=await history(async(_,p)=>{
+      assert.equal(p.itemsView,'notLoaded')
+      assert.ok(++reads<=2)
+      return {data,nextCursor:'repeated'}
+    },binding)
+    assert.equal(result,null)
+  }
+  const moved=await history(async(_,p)=>p.itemsView==='notLoaded'
+    ?{data:[{id:'saved'}]}:{data:[{id:'private',items:[prompt,reply]}]},binding,
+    ()=>assert.fail('read mismatched activity'))
+  assert.equal(moved,null)
+})
+
+test('an expired boundary or paging token cannot promote private turns into a resumed timeline',async()=>{
+  const binding={projectId:'p',sessionId:'s',lastTurn:'expired',resumeAfter:'expired'}
+  for(const truncated of [false,true]) {
+    let reads=0
+    const snapshot=await history(async(method,p)=>{
+      assert.equal(method,'thread/turns/list')
+      assert.equal(p.itemsView,'notLoaded')
+      assert.ok(++reads<=10)
+      return {data:[{id:'older-private-'+reads}],nextCursor:truncated ? String(reads) : null}
+    },{...binding,projectId:randomUUID()})
+    assert.equal(snapshot,null)
+  }
+  // A cursor can expire between metadata verification and the summary read.
+  const rpc=async(method,p)=>{
+    assert.equal(method,'thread/turns/list')
+    if (!p.cursor) return {data:[{id:'new'}],nextCursor:'checked-page'}
+    assert.equal(p.cursor,'checked-page')
+    if (p.itemsView==='notLoaded') return {data:[{id:'safe'},{id:'expired'}]}
+    return {data:[{id:'older-private',get items(){assert.fail('read private body')}}]}
+  }
+  assert.equal(await history(rpc,binding,()=>assert.fail('read private activity')),null)
+})
+
+test('long offline gaps resume across polls and RPC connections without caching private bodies',async()=>{
+  for(const [count,resumeAfter] of [[2037,'resident'],[1100,null]]) {
+    const binding={projectId:randomUUID(),sessionId:'s',path:'/project',roleVersion:4,lastTurn:resumeAfter,resumeAfter}
+    const ids=Array.from({length:count},(_,i)=>'leader-'+i)
+    const rows=ids.toReversed()
+    if(resumeAfter) rows.push(resumeAfter,'older-private')
+    const imported=[],notices=[]
+    let scans=0
+    for(let i=0;i<80 && binding.lastTurn!==ids.at(-1);i++){
+      let pages=0,summaries=0
+      const snapshot=await history(async(method,p)=>{
+        assert.equal(method,'thread/turns/list')
+        assert.equal(p.sortDirection,'desc')
+        const start=Number(p.cursor??0),end=start+p.limit
+        const selected=rows.slice(start,end)
+        if(p.itemsView==='notLoaded') {
+          assert.ok(++pages<=12,'bounded lookup with at most two extra adjacency checks')
+        } else {
+          summaries++
+          assert.ok(selected.every(id=>id.startsWith('leader-')))
+        }
+        return {data:selected.map(id=>({id,items:[reply]})),nextCursor:end<rows.length?String(end):null}
+      },{...binding},undefined,value=>notices.push(value))
+      if(!snapshot){
+        scans++
+        assert.equal(summaries,0)
+        assert.match(notices.at(-1),/分批核对/)
+        continue
+      }
+      assert.ok(snapshot.turns.length<=101)
+      if(imported.length) assert.equal(snapshot.turns[0].id,imported.at(-1))
+      imported.push(...snapshot.turns.slice(imported.length?1:0).map(t=>t.id))
+      binding.lastTurn=snapshot.latest
+      if(binding.lastTurn!==ids.at(-1)) assert.match(notices.at(-1),/分批同步/)
+    }
+    assert.ok(scans>0)
+    assert.deepEqual(imported,ids)
+    assert.equal(notices.at(-1),null)
+  }
+})
+
+test('a continuation belongs to exactly one identity and is discarded if the overlap changed',async()=>{
+  const notices=[]
+  const observe=(rpc,binding)=>history(rpc,binding,()=>assert.fail('private activity'),v=>notices.push(v))
+  for(const change of [{roleVersion:6},{sessionId:'other'},{path:'/other'},{resumeAfter:'changed'},{lastTurn:'changed'},{}]) {
+    const binding={projectId:randomUUID(),sessionId:'s',path:'/a',roleVersion:3,lastTurn:'resident',resumeAfter:'resident'}
+    assert.equal(await observe(async(_,p)=>{
+      assert.equal(p.itemsView,'notLoaded')
+      return {data:[{id:'leader-'+(p.cursor??0)}],nextCursor:String(Number(p.cursor??0)+1)}
+    },binding),null)
+    assert.match(notices.at(-1),/分批核对/)
+    const same=!Object.keys(change).length
+    assert.equal(await observe(async(_,p)=>{
+      assert.equal(p.itemsView,'notLoaded')
+      assert.equal(p.cursor,same?'9':undefined)
+      return {data:same?[{id:'HIDDEN'},{id:'resident'}]:[{id:'unknown'}]}
+    },{...binding,...change}),null)
+    assert.match(notices.at(-1),same?/变化/:/未找到/)
+    assert.equal(await observe(async(_,p)=>{
+      assert.equal(p.cursor,undefined)
+      assert.equal(p.itemsView,'notLoaded')
+      return {data:[{id:'resident'}]}
+    },binding),null)
+    assert.equal(notices.at(-1),null,'a verified, unchanged boundary clears the notice')
+  }
+  assert.ok(!JSON.stringify(notices).includes('HIDDEN'))
+})
+
+test('metadata must prove adjacency across a page break before importing a prior page',async()=>{
+  const binding={projectId:randomUUID(),sessionId:'s',lastTurn:'resident',resumeAfter:'resident'}
+  const notices=[]
+  const read=rpc=>history(rpc,binding,()=>assert.fail('read private activity'),v=>notices.push(v))
+  assert.equal(await read(async(_,p)=>{
+    assert.equal(p.itemsView,'notLoaded')
+    if(!p.cursor) return {data:[{id:'new'}],nextCursor:'stale'}
+    if(p.cursor==='stale') return {data:[{id:'private'}],nextCursor:'bad-jump'}
+    return {data:[{id:'resident'}]}
+  }),null)
+  assert.match(notices.at(-1),/变化/)
+  await assert.rejects(read(async()=>{throw Error('HIDDEN')}))
+  assert.match(notices.at(-1),/重试/)
+  assert.ok(!JSON.stringify(notices).includes('HIDDEN'))
+})
+
+test('long metadata pagination loops report an unsafe cursor and reset the scan',async()=>{
+  const binding={projectId:randomUUID(),sessionId:'s',lastTurn:'resident',resumeAfter:'resident'}
+  const notices=[]
+  const read=rpc=>history(rpc,binding,undefined,v=>notices.push(v))
+  for(let round=0;round<6;round++){
+    const snapshot=await read(async(_,p)=>{
+      assert.equal(p.itemsView,'notLoaded')
+      const n=Number(p.cursor??0)
+      return {data:[{id:'old-'+n}],nextCursor:String((n+1)%13)}
+    })
+    assert.equal(snapshot,null)
+    if(notices.at(-1).includes('变化')) break
+  }
+  assert.match(notices.at(-1),/变化/)
+  assert.equal(await read(async(_,p)=>{
+    assert.equal(p.cursor,undefined)
+    return {data:[{id:'resident'}]}
+  }),null)
+  assert.equal(notices.at(-1),null)
+})
+
+test('resumed history catches up oldest first in bounded batches without skipping over long gaps',async()=>{
+  const binding={projectId:'p',sessionId:'s',lastTurn:'private',resumeAfter:'private'}
+  const rows=Array.from({length:124},(_,i)=>({id:'leader-'+(123-i),items:[prompt,reply]}))
+  rows.push({id:'private'},{id:'older'})
+  const reads=[]
+  const rpc=async(method,p)=>{
+    assert.equal(method,'thread/turns/list')
+    const start=Number(p.cursor??0),end=start+p.limit
+    reads.push([p.itemsView,p.limit])
+    const data=rows.slice(start,end)
+    if(p.itemsView==='summary') assert.ok(data.every(r=>r.id.startsWith('leader-')))
+    return {data,nextCursor:end<rows.length ? String(end) : null}
+  }
+  const first=await history(rpc,binding)
+  assert.equal(first.turns.length,24)
+  assert.equal(first.latest,'leader-23')
+  binding.lastTurn=first.latest
+  const second=await history(rpc,binding)
+  assert.equal(second.turns[0].id,binding.lastTurn)
+  assert.deepEqual([...first.turns,...second.turns.slice(1)].map(t=>t.id),
+    Array.from({length:124},(_,i)=>'leader-'+i))
+  binding.lastTurn=second.latest
+  reads.length=0
+  const next=await history(rpc,binding)
+  assert.deepEqual(next.turns.map(t=>t.id),['leader-123'])
+  assert.deepEqual(reads,[['notLoaded',100],['summary',1]])
+})
 
 test('Desktop sync revisits an active turn and restores its cursor without duplicating messages', async t => {
   const home = temp(t)

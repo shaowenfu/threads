@@ -3,12 +3,12 @@ import type {DatabaseSync} from 'node:sqlite'
 import {mkdirSync,mkdtempSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
 import {cliAgentIds,type AgentId} from '../../../packages/coordinator/src/commands.ts'
-import {readResidents,residentPermissions,sameGrant,type ResidentGrant} from './lead-residents.ts'
+import {residentAlias,readResidents,residentPermissions,sameGrant,type ResidentGrant} from './lead-residents.ts'
 import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
 import {errorMessages,validModelId,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
 import {WorkbenchError,readId,readText} from './workbench-store.ts'
 import {leadOrders} from './lead-orders.ts'
-import type {projectBrief} from './project-brief.ts'
+import {leadControl,type IdleProof,type Handoff} from './lead-control.ts'
 
 export type LeadConfig={
   provider:ProviderId;profileId:string;model:string;effort:string
@@ -18,6 +18,7 @@ export type LeadConfig={
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
   assistantSince?:number
+  handoff?:Handoff
 }
 export type Input=Record<string,unknown>
 export type Tx=<T>(op:()=>T)=>T
@@ -70,16 +71,17 @@ function requestExcerpt(row:Record<string,unknown>|undefined,budget:number) {
   return {turn,excerpt:crop(low),truncated:true}
 }
 
-export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typeof projectBrief>) {
-  const query=db.prepare(`SELECT s.*,m.mode FROM lead_settings s
+export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(project:string,title:string)=>string,
+    nativeBusy:(project:string)=>boolean) {
+  const query=db.prepare(`SELECT s.*,k.role FROM lead_settings s
     JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
-    LEFT JOIN project_modes m ON m.project_id=s.project_id WHERE s.project_id=?
+    JOIN lead_control k ON k.project_id=s.project_id WHERE s.project_id=?
     AND NOT EXISTS(SELECT 1 FROM coordinators other WHERE other.session_id=s.owner AND other.project_id<>s.project_id)`)
   function get(projectId:string):Lead|undefined {
     const row=query.get(projectId)
     if(!row) return
     return {shareDetails:false,...JSON.parse(String(row.config)),projectId,owner:String(row.owner),version:Number(row.version),
-      local:!!row.local,conversation:String(row.conversation),active:row.mode!=='work'}
+      local:!!row.local,conversation:String(row.conversation),active:row.role==='member',handoff:control.describe(projectId)}
   }
   const orders=leadOrders(db,tx)
   const grants=residentPermissions(db)
@@ -98,6 +100,10 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     VALUES (?,?,?,?,?,?,'queued',?,?)`)
   const backlog=(project:string)=>Number(pending.get(project)?.n)
   const busy=(project:string)=>!!(backlog(project)||unclaimed.get(project)||orders.busy(project))
+  const control=leadControl(db,createThread,project=>{
+    const selected=get(project)
+    return nativeBusy(project) || busy(project) || !!(selected && orders.unreviewed(selected))
+  })
   const list=()=>db.prepare('SELECT project_id FROM lead_settings ORDER BY rowid').all()
     .flatMap(row=>get(String(row.project_id))??[])
   function record(lead:Lead,origin:LeadTurn['origin'],input:string|null,now=Date.now()) {
@@ -122,7 +128,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     const stamp=createHash('sha256').update(JSON.stringify([lead.conversation,lead.version,queued,records])).digest('hex')
     return {stamp,users:queued.filter(t=>t.origin==='user').length,reports:records.length}
   }
-  function configure(project:string,p:Input,config:LeadConfig,canMove=false) {
+  function configure(project:string,p:Input,config:LeadConfig,canMove=false,proof?:IdleProof) {
     const row=db.prepare('SELECT p.path,c.session_id FROM projects p LEFT JOIN coordinators c ON c.project_id=p.id WHERE p.id=?').get(project)
     if(!row) throw new WorkbenchError(404,'找不到项目。')
     const old=get(project)
@@ -165,6 +171,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     const version=Math.max(old?.version??0,previous)+1
     db.prepare('INSERT OR REPLACE INTO lead_versions VALUES (?,?)').run(project,version)
     const local=!row.session_id || old?.local
+    control.configure(project,!!local,p,proof)
     const conversation=fresh?randomUUID():old.conversation
     if(!fresh && old.policy==='auto' && config.policy==='confirm') orders.confirmQueued(old)
     if(old) for(const grant of removed) grants.revoke(old,grant)
@@ -177,7 +184,6 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     const assistantSince=fresh?undefined:reduced?version:old.assistantSince
     db.prepare('INSERT OR REPLACE INTO lead_settings VALUES (?,?,?,?,?,?)')
       .run(project,owner,local?1:0,conversation,version,JSON.stringify({...config,assistantSince}))
-    brief.plans.set(project,'create',String(p.requestId))
     return {id:conversation,version}
   }
 
@@ -236,11 +242,14 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
   function reports(lead:Lead,turnId:string) {
     return events(turnId).map(event=>{
       if(event.kind==='notice') {
-        const row=lead.shareReports && db.prepare(`SELECT t.title,m.text FROM child_reports r
+        const row=lead.shareReports && db.prepare(`SELECT b.provider,m.text FROM child_reports r
           JOIN messages m ON m.id=r.message_id JOIN threads t ON t.id=r.thread_id AND t.project_id=m.project_id
           JOIN child_bindings b ON b.thread_id=t.id AND b.provider=r.provider AND b.session_id=r.session_id
           WHERE r.message_id=? AND m.project_id=? AND t.status='open'`).get(event.messageId,lead.projectId)
-        return {...event,...(row?{sender:row.title,excerpt:String(row.text).slice(0,1400)}:{status:'withheld'})}
+        return {...event,...(row?{
+          sender:row.provider==='claude'?'Claude Desktop · '+String(event.threadId).slice(-8)
+            :residentAlias(row.provider==='codex-desktop'?'codex-desktop':'antigravity',String(event.threadId)),
+          excerpt:orders.modelText(lead,String(row.text)).slice(0,1400)}:{status:'withheld'})}
       }
       return {...event,...orders.inspect(lead,String(event.taskKey),String(event.orderId))}
     })
@@ -272,6 +281,21 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
   }
   return {
     get,list,busy,orders,current,receive,enqueue,retryReports,configure,queueChange,finish,detachResident:grants.detach,
+    control,
+    handoff(project:string,p:Input,proof?:IdleProof) {
+      const lead=get(project)
+      if(!lead) return conflict('当前项目没有可交接的原会话。')
+      return control.transfer(lead,p,proof,grants.detach)
+    },
+    probe(input:unknown) {
+      if(!input || typeof input!=='object' || Array.isArray(input)) return
+      const p=input as Input
+      if(p.type!=='configure' && p.type!=='handoff') return
+      if(db.prepare('SELECT 1 FROM lead_receipts WHERE id=?').get(readId(p.requestId,'请求编号'))) return
+      const project=readId(p.projectId,'项目编号')
+      const target=control.target(project,p)
+      if(target) return {project,path:target.path,owner:target.owner,version:target.version??0}
+    },
     pause:(conversation:string)=>db.prepare('SELECT reason FROM lead_pauses WHERE conversation=?').get(conversation)?.reason as string|undefined,
     resume:(conversation:string)=>db.prepare('DELETE FROM lead_pauses WHERE conversation=?').run(conversation),
     transact(requestId:string,raw:Input,fn:()=>object) {
@@ -328,7 +352,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
       const summaries=recent.all(lead.projectId,lead.conversation,row.seq,'reports',4)
       const history=[...users,...summaries].sort((a,b)=>Number(a.seq)-Number(b.seq)).flatMap(item=>[
         ...(item.input?[{role:'user' as const,text:String(item.input)}]:[]),
-        ...(Number(item.revision)>=Number(lead.assistantSince??0)?[{role:'assistant' as const,text:String(item.output)}]:[])])
+        ...(Number(item.revision)>=Number(lead.assistantSince??0)?[{role:'assistant' as const,text:orders.modelText(lead,String(item.output))}]:[])])
       const input=row.origin==='user'?{origin:'user' as const,text:row.input}:{origin:'reports' as const,reports:reports(lead,row.id)}
       const prior=users.at(-1)
       const first=users.length===8 && prior?earliest.get(lead.projectId,lead.conversation,prior.seq,'user'):undefined

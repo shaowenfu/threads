@@ -44,6 +44,15 @@ async function fixture(t,orders,{threads=[codex,gravity],proposals=[],messages=[
     assert.deepEqual(unexpected,[])
   })
   page.on('pageerror',error=>errors.push(error.message))
+  await page.addInitScript(()=>{
+    const NativeEventSource=window.EventSource
+    window.EventSource=class extends NativeEventSource {
+      constructor(...args) {
+        super(...args)
+        window.refreshFixture=()=>this.onmessage?.(new MessageEvent('message',{data:'change'}))
+      }
+    }
+  })
   const turns=[{id:'fixture-turn',seq:1,conversation:'fixture',origin:'user',input:'请准备合成库存核对。',
     output:'已列出待确认任务。',status:'completed',created:at,updated:at,model:'fixture/model',provider:'openrouter',events:[],traces:[]}]
   if(reportEvents.length) turns.push({...turns[0],id:'report-turn',seq:2,origin:'reports',input:null,
@@ -94,7 +103,12 @@ async function fixture(t,orders,{threads=[codex,gravity],proposals=[],messages=[
   await page.goto(origin)
   const card=id=>page.locator('[data-order="'+id+'"]')
   const dialog=page.getByRole('dialog')
-  return {page,card,dialog,actions,submit:async name=>{
+  async function refresh() {
+    state.version++
+    state.leadRevision++
+    await page.evaluate(()=>window.refreshFixture())
+  }
+  return {page,card,dialog,actions,project,refresh,submit:async name=>{
     await dialog.getByRole('button',{name,exact:true}).click()
     await dialog.waitFor({state:'hidden'})
   }}
@@ -111,6 +125,8 @@ test('single and all-desktop approvals show the complete pinned dispatch before 
   await dialog.getByRole('heading',{name:'确认派发'}).waitFor()
   assert.equal(actions.length,0)
   const disclosure=await dialog.textContent()
+  assert.ok(disclosure.includes('合成 Codex 原会话 · 会话尾号 11223344'))
+  assert.ok(!disclosure.includes(codex.sessionId))
   for(const text of ['唤起指定的原会话','原账号额度','回复摘录将交给主模型','原客户端权限','无独立工作副本']) {
     assert.ok(disclosure.includes(text))
   }
@@ -123,6 +139,8 @@ test('single and all-desktop approvals show the complete pinned dispatch before 
   await page.getByRole('button',{name:'全部启动',exact:true}).click()
   await dialog.getByText(/Antigravity Desktop/u).first().waitFor()
   assert.equal(actions.length,1)
+  assert.equal(await dialog.getByText('合成 Antigravity 原会话 · 会话尾号 22334455',{exact:false}).count(),2)
+  assert.ok(!(await dialog.textContent()).includes(gravity.sessionId))
   assert.deepEqual(await dialog.locator('details[open] .lead-original').allTextContents(),[b.dispatchText,c.dispatchText])
   assert.deepEqual(await dialog.locator('details[open] summary').allTextContents(),['完整派单正文','完整派单正文'])
   assert.equal(await dialog.locator('.lead-dispatch-note').count(),2)
@@ -330,5 +348,95 @@ test('accepted dispatch details show only the review note for the exact task ver
     assert.equal(await card(row.id).getByText('验收依据',{exact:true}).count(),0)
     assert.ok(!(await card(row.id).textContent()).includes(borrowed))
   }
+  assert.deepEqual(actions,[])
+})
+
+test('detached and same-name rebound residents keep their historical verdicts and original evidence',async t=>{
+  const accepted={verdict:'accepted',delivery:'answered',version:1,currentVersion:1,attempt:1,currentAttempt:1}
+  const old=[order('old-codex',codex,'accepted',{...accepted,taskId:'old-codex-task',replyId:'old-codex-reply'}),
+    order('old-gravity',gravity,'accepted',{...accepted,taskId:'old-gravity-task',replyId:'old-gravity-reply'})]
+  const rows=[...old]
+  const initialReplies=old.map(row=>({id:row.replyId,threadId:row.threadId,provider:row.job.agent,kind:'reply',
+    text:'保留原始回报：'+row.id+'\n<保持字面原文>',createdAt:at}))
+  const tasks=old.map(row=>briefTask(row,{evidence:'核对原回执：'+row.messageId}))
+  const {card,actions,project,refresh}=await fixture(t,rows,{messages:initialReplies,tasks})
+  for(const row of old) {
+    await card(row.id).getByText('已验收',{exact:true}).waitFor()
+    assert.equal(await card(row.id).locator('[data-status=accepted]').textContent(),'已验收')
+    assert.equal(await card(row.id).locator('[data-verdict]').count(),0)
+  }
+
+  project.threads[0]={id:codex.id,title:codex.title,status:'open',createdAt:at}
+  const rebound={...gravity,sessionId:'fixture-other-gravity-87654321'}
+  project.threads[1].sessionId=rebound.sessionId
+  const current=order('new-gravity',rebound,'review',{taskId:'new-gravity-task',replyId:'new-gravity-reply'})
+  rows.push(current)
+  project.messages.push({id:current.replyId,threadId:current.threadId,provider:rebound.provider,kind:'reply',
+    text:'新会话的新回报，不属于旧派单。',createdAt:at+1})
+  for(const row of old) Object.assign(row,{status:'stale',stale:1,confirmed:0})
+  await refresh()
+
+  for(const [i,row] of old.entries()) {
+    const oldCard=card(row.id)
+    await oldCard.getByText('历史验收通过 · 第 1 版',{exact:true}).waitFor()
+    assert.equal(await oldCard.locator('[data-status=stale]').textContent(),'已过期')
+    assert.equal((await oldCard.locator('[data-verdict=accepted]').textContent()).trim(),'历史验收通过 · 第 1 版')
+    assert.equal(await oldCard.locator('[data-status=accepted],[data-action=thread],[data-action=lead-review]').count(),0)
+    await oldCard.getByText('派单详情',{exact:true}).click()
+    const report=oldCard.locator('.lead-task-reference').filter({hasText:'原始回报'})
+    await report.getByText('原始回报 · 第 1 版',{exact:true}).click()
+    assert.equal(await report.locator('.lead-original').textContent(),initialReplies[i].text)
+    const review=oldCard.locator('.lead-task-reference').filter({hasText:'历史验收依据'})
+    await review.getByText('历史验收依据 · 第 1 版',{exact:true}).click()
+    assert.equal(await review.locator('.lead-original').textContent(),tasks[i].evidence)
+    assert.ok(!(await oldCard.textContent()).includes('新会话的新回报'))
+  }
+  const currentCard=card(current.id)
+  await currentCard.getByRole('button',{name:'核验交付'}).waitFor()
+  assert.equal(await currentCard.locator('[data-status=accepted],[data-verdict]').count(),0)
+  assert.deepEqual(actions,[])
+})
+
+test('revised requirements and inactive coordination distinguish the prior review from a current verdict',async t=>{
+  const previous=order('before-revision',codex,'stale',{verdict:'accepted',delivery:'answered',stale:1,
+    taskId:'versioned-task',version:1,currentVersion:2,attempt:1,currentAttempt:1,replyId:'version-one-reply'})
+  const unchanged=order('same-version',gravity,'accepted',{verdict:'accepted',delivery:'answered',
+    taskId:'completed-task',version:3,currentVersion:3,attempt:2,currentAttempt:2,replyId:'completed-reply'})
+  const rows=[previous,unchanged]
+  const oldEvidence='仅第 1 版的核对依据。'
+  const tasks=[briefTask(previous,{requirement:'当前第 2 版的任务要求。',evidence:oldEvidence}),
+    briefTask(unchanged,{evidence:'退出前的核对依据。'})]
+  const messages=[{id:previous.replyId,threadId:previous.threadId,provider:codex.provider,kind:'reply',text:'原版回报。',createdAt:at},
+    {id:unchanged.replyId,threadId:unchanged.threadId,provider:gravity.provider,kind:'reply',text:'退出前的原回报。',createdAt:at}]
+  const {card,actions,project,refresh}=await fixture(t,rows,{messages,tasks})
+  const revised=card(previous.id)
+  await revised.getByText('历史验收通过 · 第 1 版',{exact:true}).waitFor()
+  assert.equal(await revised.locator('[data-status=stale]').textContent(),'已过期')
+  assert.equal(await revised.locator('[data-status=accepted],[data-action=lead-review]').count(),0)
+  await revised.getByText('派单详情',{exact:true}).click()
+  await revised.locator('.lead-task-requirements').getByText('当前第 2 版的任务要求。',{exact:true}).waitFor()
+  const review=revised.locator('.lead-task-reference').filter({hasText:'历史验收依据'})
+  await review.getByText('历史验收依据 · 第 1 版',{exact:true}).click()
+  assert.equal(await review.locator('.lead-original').textContent(),oldEvidence)
+
+  const current=order('current-version',codex,'review',{key:previous.key,revision:2,taskId:previous.taskId,
+    version:2,currentVersion:2,attempt:2,currentAttempt:2})
+  rows.push(current)
+  tasks[0]=briefTask(current)
+  await refresh()
+  await card(current.id).getByRole('button',{name:'核验交付'}).waitFor()
+  assert.equal(await card(current.id).locator('[data-status=accepted],[data-verdict]').count(),0)
+  assert.equal(await revised.getByText('历史验收依据 · 第 1 版',{exact:true}).count(),0)
+  await revised.getByText('原始回报 · 第 1 版',{exact:true}).click()
+  await revised.getByText('原版回报。',{exact:true}).waitFor()
+
+  project.lead.active=false
+  project.mode='work'
+  await refresh()
+  const exited=card(unchanged.id)
+  await exited.getByText('历史验收通过 · 第 3 版',{exact:true}).waitFor()
+  assert.equal(await exited.locator('[data-status=historical]').textContent(),'历史记录')
+  assert.equal((await exited.locator('[data-verdict=accepted]').textContent()).trim(),'历史验收通过 · 第 3 版')
+  assert.equal(await exited.locator('[data-status=accepted],[data-action=lead-review]').count(),0)
   assert.deepEqual(actions,[])
 })

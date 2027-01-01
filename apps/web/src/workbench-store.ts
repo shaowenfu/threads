@@ -55,11 +55,11 @@ type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;
   | {type:'setMode';projectId:string;mode:'create'|'work'}
   | {type:'createCoordinator';projectId:string}
   | {type: 'bindCoordinator'; projectId:string; sessionId:string|null; expectedSessionId?:string|null}
-  | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'|'auto'; reporter?:Reporter}
+  | {type: 'sendCoordinator'; projectId:string; sessionId:string; text:string; mode?:'queue'|'steer'|'auto'; roleVersion?:number; reporter?:Reporter}
   | {type: 'cancelCoordinator'; projectId:string; messageId:string}
   | {type:'inviteMember'; projectId:string; sessionId:string; provider:'codex-desktop'|'antigravity'}
   | {type:'bindThread'; expectedSessionId?:string|null; expectedProvider?:ChildProvider; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string|null}
-  | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; pictures?:string[];retry?:Retry;context?:ContextRef}
+  | {type:'sendThread'; provider?:ChildProvider; projectId:string; threadId:string; sessionId:string; text:string; mode?:'queue'; roleVersion?:number; pictures?:string[];retry?:Retry;context?:ContextRef}
   | {type: 'editProject'; projectId: string; project: ProjectDetails}
   | {type: 'createThread'; projectId: string; title: string; text: string}
   | {type: 'split'; projectId: string; titles: string[]}
@@ -166,7 +166,8 @@ function readAction(input: Record<string, unknown>): Action {
   if (type === 'bindCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     sessionId:input.sessionId === null ? null : readId(input.sessionId,'Codex 会话编号'),
     expectedSessionId:input.expectedSessionId == null ? input.expectedSessionId : readId(input.expectedSessionId,'原 Codex 会话编号')}
-  if (type === 'sendCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
+  const roleVersion=Number.isSafeInteger(input.roleVersion)?Number(input.roleVersion):undefined
+  if (type === 'sendCoordinator') return {type,roleVersion, projectId:readId(input.projectId,'项目编号'),
     sessionId:readId(input.sessionId,'Codex 会话编号'), text:readText(input.text,'消息',32_000), mode}
   if (type === 'cancelCoordinator') return {type, projectId:readId(input.projectId,'项目编号'),
     messageId:readId(input.messageId,'消息编号')}
@@ -190,7 +191,7 @@ function readAction(input: Record<string, unknown>): Action {
     // Keep the original receipt fingerprint for existing Antigravity requests.
     const provider = desktopProvider(type === 'sendThread' && input.provider === undefined ? 'antigravity' : input.provider)
     const target = {projectId,threadId,sessionId,provider:provider === 'antigravity' ? undefined : provider}
-    if (type === 'sendThread') return {type,...target,text:readText(input.text,'消息',32_000,!!pictures),pictures,mode:mode === 'queue' ? mode : undefined}
+    if (type === 'sendThread') return {type,roleVersion,...target,text:readText(input.text,'消息',32_000,!!pictures),pictures,mode:mode === 'queue' ? mode : undefined}
     return {type,...target,...previous}
   }
   if (type === 'createProject' || type === 'editProject') {
@@ -443,6 +444,11 @@ export function openWorkbench(home: string) {
       WHERE NOT EXISTS (SELECT 1 FROM managed_leads l WHERE l.project_id=c.project_id)`)
   const webTurn = db.prepare(`SELECT d.message_id AS id FROM deliveries d JOIN messages m ON m.id=d.message_id
     WHERE m.thread_id IS NULL AND d.source IS NULL AND m.project_id=? AND d.session_id=? AND (d.turn_id=? OR d.message_id IN (SELECT value FROM json_each(?)))`)
+  // Even if a native turn becomes visible after a role switch, a known
+  // resident delivery and all of its tool activity stay in the right pane.
+  const memberTurn = db.prepare(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+    WHERE m.thread_id IS NOT NULL AND d.provider='codex-desktop' AND m.project_id=? AND d.session_id=?
+      AND (d.turn_id=? OR d.message_id IN (SELECT value FROM json_each(?)))`)
   const matchSteer = db.prepare(`SELECT d.message_id AS id FROM deliveries d JOIN messages m ON m.id=d.message_id
     WHERE d.source='steer' AND d.message_id=? AND d.turn_id=? AND d.session_id=? AND m.project_id=?`)
   const finishSteer = db.prepare(`UPDATE deliveries SET delivery=?,error=? WHERE message_id=? AND source='steer'
@@ -592,14 +598,13 @@ export function openWorkbench(home: string) {
   }
 
   const activeReviews = new Map<string,number>()
-  const verifyDelivery = brief.delivery.verify
-  brief.delivery.verify = async params=>{
-    const owner = ownersOf(readId(params.coordinatorId,'Coordinator'))[0]
-    if (!owner) return verifyDelivery(params)
+  async function whileReviewing<T>(id:string,operation:()=>Promise<T>) {
+    const owner = ownersOf(id)[0]
+    if (!owner) return operation()
     const {projectId} = owner
     activeReviews.set(projectId,(activeReviews.get(projectId) ?? 0)+1)
     try {
-      return await verifyDelivery(params)
+      return await operation()
     } finally {
       const remaining = (activeReviews.get(projectId) ?? 1)-1
       if (remaining) activeReviews.set(projectId,remaining)
@@ -607,8 +612,18 @@ export function openWorkbench(home: string) {
     }
   }
 
+  const verifyDelivery = brief.delivery.verify
+  brief.delivery.verify = params=>whileReviewing(readId(params.coordinatorId,'Coordinator'),()=>verifyDelivery(params))
+  const develop = brief.delivery.develop
+  brief.delivery.develop = (params,send)=>whileReviewing(readId(params.coordinatorId,'Coordinator'),()=>develop(params,send))
   const cli = cliTasks(db,transaction,createThread,record,brief,home)
-  const lead=leadStore(db,transaction,home,brief)
+  const lead=leadStore(db,transaction,home,createThread,projectId=>activeReviews.has(projectId) ||
+    !!projectBusy.get({$project:projectId}))
+  function requireBridgeOwner(id:string) {
+    requireUniqueCoordinator(id)
+    const owner=ownersOf(id)[0]
+    if(owner && lead.get(owner.projectId)?.active) throw new WorkbenchError(403,'此会话没有主会话权限。')
+  }
   const exchanges=exchangeIndex(db)
   const projectMessages = 'SELECT id FROM messages WHERE project_id=$project'
   const projectThreads = 'SELECT id FROM threads WHERE project_id=$project'
@@ -688,23 +703,21 @@ export function openWorkbench(home: string) {
       return {id:projectId,changed:true}
     }
     const selection=lead.get(projectId)
+    const handoff=selection?.handoff
+    if (handoff && 'threadId' in action && action.threadId && action.threadId===handoff.threadId &&
+      (handoff.role!=='member' || action.type!=='sendThread' || !checked?.coordinatorId && action.roleVersion!==selection?.version)) {
+      throw new WorkbenchError(409,'原 Codex 的身份受主会话交接保护，请刷新后核对角色。')
+    }
+    if(action.type==='sendCoordinator' && handoff && !action.reporter && action.roleVersion!==selection?.version) {
+      throw new WorkbenchError(409,'原 Codex 的接收角色已变化，请刷新后确认。')
+    }
     if (action.type==='setMode') {
-      if (selection && (action.mode==='create')!==selection.active) {
-        if(lead.busy(projectId) || pending.all().some(m=>m.projectId===projectId && !m.threadId)) {
-          throw new WorkbenchError(409,'请先处理排队中的主会话消息和成员任务，再切换模式。')
-        }
-        if(selection.local && action.mode==='work') {
-          // Preserve the same owner across modes. Only an explicit switch
-          // enables the independent Codex work conversation on first send.
-          db.prepare('INSERT OR IGNORE INTO managed_leads(project_id,session_id) VALUES (?,?)').run(projectId,selection.owner)
-        }
-      }
       return {id:projectId,changed:brief.plans.set(projectId,action.mode,requestId)}
     }
     if (selection && (action.type==='bindCoordinator' && action.sessionId!==selection.owner ||
         action.type==='editProject' && action.project.path!==pathNow)) {
-      if(lead.busy(projectId) || lead.orders.unreviewed(selection) || selection.active) {
-        throw new WorkbenchError(409,'自建 Coordinator 的待办或验收尚未处理。请先核对并切到工作模式。')
+      if(lead.busy(projectId) || lead.orders.unreviewed(selection) || selection.active || handoff) {
+        throw new WorkbenchError(409,'项目保留自建主会话和原绑定。切换工作方式不会解除绑定。')
       }
       db.prepare('DELETE FROM lead_settings WHERE project_id=?').run(projectId)
     }
@@ -808,7 +821,7 @@ export function openWorkbench(home: string) {
     if (action.type === 'bindThread' || action.type === 'sendThread') {
       const {threadId,sessionId} = action
       const thread = requireThread(projectId,threadId)
-      if (action.type==='sendThread' && checked?.coordinatorId) requireUniqueCoordinator(checked.coordinatorId)
+      if (action.type==='sendThread' && checked?.coordinatorId && action.mode!=='queue') requireBridgeOwner(checked.coordinatorId)
       const bound = findChild.get(threadId)
       const provider = action.provider ?? 'antigravity'
       if (action.type==='bindThread' &&
@@ -940,8 +953,12 @@ export function openWorkbench(home: string) {
     cli,
     location,
     receipt,
-    checkCoordinatorBinding,hasCoordinatorConflict,requireUniqueCoordinator,
-    bindings: () => (bindings.all() as Binding[]).filter(b=>!hasCoordinatorConflict(b.projectId,b.sessionId) && !lead.get(b.projectId)?.active),
+    checkCoordinatorBinding,hasCoordinatorConflict,requireUniqueCoordinator,requireBridgeOwner,
+    bindings: () => (bindings.all() as Binding[]).flatMap(b=>{
+      const route=lead.control.route(b.projectId)
+      if(hasCoordinatorConflict(b.projectId,b.sessionId) || route?.role==='member') return []
+      return route?.kind==='desktop'?[{...b,roleVersion:route.version!,resumeAfter:route.resumeAfter}]:[b]
+    }),
     recoverSteers() {
       transaction(()=>{
         const {changes}=db.prepare(`UPDATE deliveries SET delivery='unknown',error='工作台重启前未收到插话回执，请在原会话核实。'
@@ -977,12 +994,19 @@ export function openWorkbench(home: string) {
       return transaction(() => {
         const {projectId,sessionId} = binding
         if (findCoordinator.get(projectId)?.id !== sessionId || location(projectId) !== binding.path) return false
-        if (hasCoordinatorConflict(projectId,sessionId)) return false
+        const route=lead.control.route(projectId)
+        if (hasCoordinatorConflict(projectId,sessionId) || route?.role==='member') return false
+        if (route?.kind==='desktop' || binding.roleVersion!==undefined) {
+          if(route?.kind!=='desktop' || route.version!==binding.roleVersion || route.resumeAfter!==binding.resumeAfter ||
+            (db.prepare('SELECT last_turn FROM desktop_sync WHERE project_id=?').get(projectId)?.last_turn??null)!==binding.lastTurn) return false
+        }
         let changed = false
         for (const turn of snapshot.turns) {
           // Web submissions already have their own delivery record and reply.
           // Do not compare text: intentionally repeated prompts are distinct.
-          const web = webTurn.get(projectId,sessionId,turn.id,JSON.stringify(turn.clients))
+          const clients=JSON.stringify(turn.clients)
+          if(memberTurn.get(projectId,sessionId,turn.id,clients)) continue
+          const web = webTurn.get(projectId,sessionId,turn.id,clients)
           // Steering adds a prompt to an existing turn. Only its client ID can
           // suppress that prompt. It never takes ownership of the final answer.
           const steers = new Set(turn.clients.filter(id=>matchSteer.get(id,turn.id,sessionId,projectId)))

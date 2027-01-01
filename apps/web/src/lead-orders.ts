@@ -8,6 +8,7 @@ import {contextRef} from './shared-context.ts'
 import {retryInstructions} from './project-brief.ts'
 import {readText,WorkbenchError} from './workbench-store.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
+import {residentAlias,residentBinding} from './lead-residents.ts'
 
 type Order={
   id:string;key:string;turnId:string;conversation:string;projectId:string;owner:string;revision:number
@@ -55,10 +56,12 @@ function status(row:Order) {
   if(row.job.mode==='desktop' && row.delivery==='queued') return 'native-queued'
   return row.delivery==='answered'?'review':row.delivery??row.state
 }
-function summary(row:Order) {
-  return {id:row.id,key:row.key,title:row.job.title,agent:row.job.agent,mode:row.job.mode,
+type ModelText=(text:string)=>string
+function summary(row:Order,modelText:ModelText) {
+  const reason=row.reason??row.error
+  return {id:row.id,key:row.key,title:modelText(row.job.title),agent:row.job.agent,mode:row.job.mode,
     after:row.job.after,priority:row.priority,member:row.threadId??row.job.member,runId:row.messageId,
-    taskId:row.taskId,version:row.version,attempt:row.attempt,status:status(row),reason:row.reason??row.error}
+    taskId:row.taskId,version:row.version,attempt:row.attempt,status:status(row),reason:reason===null?null:modelText(reason)}
 }
 function modelFor(job:Assignment) {
   if(isResidentAgent(job.agent)) return invalid()
@@ -88,9 +91,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     WHERE t.project_id=? AND x.coordinator_id=? AND (? OR EXISTS(
       SELECT 1 FROM lead_orders o JOIN receipts r ON r.request_id=o.id JOIN messages m ON m.id=r.result_id
       WHERE o.conversation=? AND m.thread_id=t.id)) ORDER BY t.rowid DESC`)
-  const residents=db.prepare(`SELECT t.id,
-      CASE WHEN instr(lower(b.session_name),lower(b.session_id))=0 AND trim(b.session_name)<>''
-        THEN b.session_name ELSE '桌面成员' END AS title,t.status,b.provider AS agent,
+  const residents=db.prepare(`SELECT t.id,t.status,b.provider AS agent,
       'desktop' AS mode,1 AS confirmed, 'default' AS model, 'default' AS effort,
       (SELECT d.delivery FROM deliveries d JOIN messages m ON m.id=d.message_id
         JOIN coordinator_requests c ON c.message_id=d.message_id
@@ -108,6 +109,34 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     ...memberRows.all(lead.projectId,lead.owner,lead.shareMembers?1:0,lead.conversation),
     ...(lead.residents?.length?residents.all(lead.conversation,JSON.stringify(lead.residents),lead.projectId):[])
   ]
+  const attached=residentBinding(db)
+  // Existing summaries and approved reports can repeat local metadata. Use
+  // exact, project-scoped names from bindings and historic orders only.
+  const residentIdentities=db.prepare(`SELECT b.session_id AS sessionId,b.session_name AS name,t.title AS threadTitle
+    FROM child_bindings b JOIN threads t ON t.id=b.thread_id
+    WHERE t.project_id=? AND b.provider IN ('codex-desktop','antigravity')
+    UNION
+    SELECT json_extract(o.spec,'$.targetSession'),json_extract(o.spec,'$.targetName'),NULL
+    FROM lead_orders o JOIN lead_turns t ON t.id=o.turn_id
+    WHERE t.project_id=? AND t.owner=? AND json_extract(o.spec,'$.mode')='desktop'`)
+  const escape=(value:string)=>value.replace(/[.*+?^${}()|[\]\\]/gu,'\\$&')
+  function modelFilter(lead:Lead):ModelText {
+    const ids=new Set<string>(), titles=new Set<string>()
+    for(const row of residentIdentities.all(lead.projectId,lead.projectId,lead.owner)) {
+      if(typeof row.sessionId==='string' && row.sessionId) ids.add(row.sessionId)
+      for(const name of [row.name,row.threadTitle]) {
+        if(typeof name==='string' && [...name.trim()].length>=6) titles.add(name.trim())
+      }
+    }
+    const anchors=[...ids].map(value=>({value,pattern:escape(value)}))
+    for(const value of titles) if(!ids.has(value)) {
+      anchors.push({value,pattern:`(?<![A-Za-z0-9])${escape(value)}(?![A-Za-z0-9])`})
+    }
+    if(!anchors.length) return value=>value
+    const privateName=new RegExp(anchors.sort((a,b)=>b.value.length-a.value.length).map(x=>x.pattern).join('|'),'giu')
+    return value=>value.replace(privateName,'[桌面会话]')
+  }
+  const modelText=(lead:Lead,value:string)=>modelFilter(lead)(value)
   const agents=(lead:Lead)=>[...new Set([...lead.agents,...(lead.residents??[]).map(r=>r.provider)])]
   const grant=(lead:Lead,job:Assignment)=>lead.residents?.find(g=>g.threadId===job.member && g.provider===job.agent)
   const allowed=(lead:Lead,job:Assignment,sessionId?:string)=>job.mode==='desktop'
@@ -128,12 +157,15 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     // requirements version, and use only the latest explicitly approved note.
     const target=prior?.taskId?{taskId:prior.taskId,version:prior.currentVersion}:prior?.retry
     const retry=note?JSON.stringify({...(replace?{}:target),text:note}):null
-    let spec=job
+    let spec:Assignment&{targetSession?:string;targetName?:string}=job
     if(job.mode==='desktop') {
       const binding=grant(lead,job)
-      const member=members(lead).find(m=>m.id===job.member && m.agent===job.agent)
-      if(!binding || !member || (prior && binding.sessionId!==prior.targetSession)) return invalid()
-      spec=Object.assign({},job,{targetSession:binding.sessionId,targetName:member.title})
+      if(!binding || (prior && binding.sessionId!==prior.targetSession)) return invalid()
+      const local=attached(lead.projectId,binding)
+      if(!local) return invalid()
+      const name=String(local.name).trim()
+      const targetName=name && !name.toLowerCase().includes(binding.sessionId)?name:'桌面成员'
+      spec={...job,targetSession:binding.sessionId,targetName}
     }
     add.run(id,turnId,lead.conversation,job.key,(prior?.revision??0)+1,JSON.stringify(spec),prior?.priority??job.priority,
       auto && job.mode!=='desktop'?'queued':'suggested',retry,now,now)
@@ -152,11 +184,14 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       if(!contexts(lead).some(c=>c.name===ref.name && c.version===ref.version)) invalid()
     }
   }
-  const poolFor=(lead:Lead)=>members(lead).filter(r=>r.status==='open' && (r.mode==='desktop'||lead.agents.includes(r.agent as AgentId)))
+  const poolFor=(lead:Lead,redact:ModelText)=>members(lead)
+    .filter(r=>r.status==='open' && (r.mode==='desktop'||lead.agents.includes(r.agent as AgentId)))
+    .map(r=>({...r,title:isResidentAgent(r.agent)?residentAlias(r.agent,String(r.id)):redact(String(r.title))}))
   function inspect(lead:Lead,key?:string,expectedId?:string,scope:'tasks'|'members'='tasks',before?:string,
       field?:InspectField,offset=0) {
+    const redact=modelFilter(lead)
     if(!key) {
-      const rows=scope==='tasks'?latestOrders.all(lead.conversation).map(r=>summary(unpack(r))):poolFor(lead)
+      const rows=scope==='tasks'?latestOrders.all(lead.conversation).map(r=>summary(unpack(r),redact)):poolFor(lead,redact)
       const cursor=(row:Record<string,unknown>)=>String(scope==='tasks'?row.key:row.id)
       const start=before?rows.findIndex(r=>cursor(r)===before)+1:0
       if(before && !start) return {status:'missing'}
@@ -169,14 +204,14 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     const row=byKey(lead,key)
     if(!row || row.projectId!==lead.projectId || row.owner!==lead.owner) return {key,status:'missing'}
     if(expectedId && row.id!==expectedId) return {key,status:'superseded'}
-    if(row.stale) return field?{key,status:'stale'}:summary(row)
+    if(row.stale) return field?{key,status:'stale'}:summary(row,redact)
     if(!allowed(lead,row.job,row.targetSession) || (row.job.context && !lead.shareMembers)) {
-      return field?{key,status:'withheld'}:summary(row)
+      return field?{key,status:'withheld'}:summary(row,redact)
     }
     if(field && (!lead.shareDetails || !lead.active || !row.confirmed || !row.messageId || !db.prepare(`SELECT 1 FROM lead_settings s
       JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
-      LEFT JOIN project_modes pm ON pm.project_id=s.project_id
-      WHERE pm.mode IS NOT 'work' AND s.project_id=? AND s.owner=? AND s.conversation=? AND s.version=?
+      LEFT JOIN lead_control lc ON lc.project_id=s.project_id
+      WHERE lc.role='member' AND s.project_id=? AND s.owner=? AND s.conversation=? AND s.version=?
       AND json_extract(s.config,'$.profileId')=? AND json_extract(s.config,'$.provider')=?
       AND json_extract(s.config,'$.shareDetails')=1`)
       .get(lead.projectId,lead.owner,lead.conversation,lead.version,lead.profileId,lead.provider))) {
@@ -185,7 +220,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     // Only this dispatch's answer is eligible. Never substitute a later
     // member chat or infer revised requirements from the original job.
     const data=row.messageId?db.prepare(`SELECT
-        CASE WHEN ? THEN m.text ELSE substr(m.text,1,1501) END AS report,
+        m.text AS report,
         CASE WHEN a.version>1 THEN q.text END AS revised,
         json_extract(e.verification,'$.status') AS verification, json_extract(e.usage,'$.model') AS model,
         json_extract(e.verification,'$.project.baseline.status') AS baselineTest,
@@ -196,14 +231,15 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
         LEFT JOIN messages m ON m.id=d.reply_id AND d.delivery='answered' AND m.project_id=p.project_id AND m.thread_id=p.thread_id
         LEFT JOIN run_evidence e ON e.message_id=d.message_id
         WHERE d.message_id=? AND p.project_id=? AND p.coordinator_id=? AND p.thread_id=?`)
-      .get(field==='report'?1:0,row.messageId,lead.projectId,lead.owner,row.threadId):undefined
-    if((row.messageId && !data) || (!row.messageId && row.retry?.taskId)) return field?{key,status:'withheld'}:summary(row)
+      .get(row.messageId,lead.projectId,lead.owner,row.threadId):undefined
+    if((row.messageId && !data) || (!row.messageId && row.retry?.taskId)) return field?{key,status:'withheld'}:summary(row,redact)
     const {report,revised,...evidence}=data??{}
     const amended=typeof revised==='string'
     const goal=amended?revised:row.job.goal
     if(field) {
-      const source=field==='report'?report:field==='goal'?goal:amended?undefined:row.job[field]
-      if(typeof source!=='string') return {key,status:'unavailable',revised:amended}
+      const value=field==='report'?report:field==='goal'?goal:amended?undefined:row.job[field]
+      if(typeof value!=='string') return {key,status:'unavailable',revised:amended}
+      const source=redact(value)
       const head={key,field,offset,status:status(row),version:row.version,attempt:row.attempt,runId:row.messageId,revised:amended}
       // Reserve the entire JSON envelope including the longest possible
       // cursor, then count escaped code points. Never slice a surrogate pair.
@@ -219,12 +255,12 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       if(!text) invalid()
       return {...head,text,truncated:false}
     }
-    const base={...summary(row),...evidence,...(expectedId?{}:{context:row.job.context,projectTest:row.job.projectTest})}
+    const base={...summary(row,redact),...evidence,...(expectedId?{}:{context:row.job.context,projectTest:row.job.projectTest})}
     const truncatedFields:InspectField[]=[]
     let remaining=5800-JSON.stringify(base).length
     const excerpt=(name:InspectField,value:string,limit:number)=>{
       let text=''
-      for(const point of value) {
+      for(const point of redact(value)) {
         const cost=JSON.stringify(point).length-2
         if(!limit-- || cost>remaining) {truncatedFields.push(name);break}
         text+=point
@@ -264,13 +300,14 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
         seen.add(key)
       }
       for(const key of pending.keys()) visit(key,new Set())
+      const redact=modelFilter(lead)
       const result=batch.map(({command:c})=>{
         if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before,c.field,c.offset)
         if(c.type==='dispatch') {
           const job=c.job
           const auto=lead.policy==='auto' && job.mode==='review' && !job.context && !job.requireApproval
           const row=byKey(lead,job.key)??create(lead,turn,job,auto)
-          return summary(row)
+          return summary(row,redact)
         }
         const row=byKey(lead,c.key)??invalid()
         if(row.job.mode==='desktop' && (c.type==='archive' ||
@@ -285,7 +322,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
   }
   function snapshot(lead:Lead) {
     const tasks=latestOrders.all(lead.conversation).map(unpack)
-    const pool=poolFor(lead)
+    const redact=modelFilter(lead)
+    const pool=poolFor(lead,redact)
     const counts:Record<string,number>={}
     for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
     const result={
@@ -295,7 +333,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
         (lead.shareDetails?'可按需用 field 分页核对当前派单的要求与回报原文。':'只允许使用摘录，不可用 field 读取原文。'),
-      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.job.title.slice(0,80),status:status(r),member:r.threadId,after:r.job.after})),
+      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:redact(r.job.title).slice(0,80),status:status(r),member:r.threadId,after:r.job.after})),
       members:pool.slice(0,32).map(m=>({...m,title:String(m.title).slice(0,64)}))
     }
     // Preserve valid JSON, field names, totals and permission boundaries when
@@ -447,7 +485,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     })
   }
   return {
-    execute,inspect,snapshot,take,settled,expecting,approve,retry,agents,canDeliver,
+    execute,inspect,snapshot,take,settled,expecting,approve,retry,agents,canDeliver,modelText,
     closeResident(row:Order,resolve:boolean) {
       if(row.job.mode!=='desktop' || !row.messageId) return conflict('请核对原桌面派发。')
       // Delivery may have left the local queue after the dialog opened.

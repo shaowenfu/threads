@@ -16,7 +16,7 @@ import {homedir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {WorkbenchError, openWorkbench, readRequest, type Delivery} from './workbench-store.ts'
 import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
-import {history} from './desktop-history.ts'
+import {history,idleBoundary} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
 import {createChildActivityReader, type ActivityRoots} from '../../../packages/adapters/src/child-activity.ts'
@@ -197,7 +197,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     // A Coordinator can address its own bound child and retrieve only the
     // answer to a message it sent. No implicit project or conversation fallback.
     const coordinatorId = String(params.coordinatorId ?? '')
-    if (method !== 'threads/capabilities') store.requireUniqueCoordinator(coordinatorId)
+    if (method !== 'threads/capabilities') store.requireBridgeOwner(coordinatorId)
     if (method==='threads/context') return store.brief.context(params)
     if (method==='team/publish' || method==='team/plan') {
       const result=method==='team/plan'?store.brief.plan(params):store.brief.publish(params)
@@ -389,6 +389,14 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       if (d.delivery === 'scheduled') void drainChild(d).catch(()=>{})
     }
   }
+  const mirrorWarnings=new Map<string,{owner:string;version:number;notice:string}>()
+  function historyNotice(project:string) {
+    const item=mirrorWarnings.get(project)
+    if(!item) return
+    const route=store.lead.control.route(project)
+    if(route?.owner===item.owner && route.role==='coordinator' && route.version===item.version) return item.notice
+    mirrorWarnings.delete(project)
+  }
   let lastRead = 0
   async function reconcile() {
     if (closed) return
@@ -461,7 +469,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
             if(store.update(d,{delivery:'unknown',error:'主会话启动中断，未自动重发。'})) changed()
             continue
           }
-          let update = await inspectDelivery(rpc,native?{...d,sessionId:native}:d).catch(()=>undefined)
+          let update = await inspectDelivery(rpc,native?{...d,sessionId:native}:d,
+            async()=>!closed && !native && !!await idleBoundary(rpc,store.location(d.projectId),d.sessionId,()=>closed)).catch(()=>undefined)
           if (!closed && !update && store.coordinatorFor(d.projectId)?.id!==d.sessionId) {
             update = {delivery:'unknown',error:'原 Coordinator 已解绑，投递结果待核对。'}
           }
@@ -471,7 +480,15 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         for (const binding of bindings) {
           if (closed) return
           try {
-            const snapshot = await history(rpc,binding,id => closed ? undefined : store.activity(binding,id))
+            const snapshot = await history(rpc,binding,id => closed ? undefined : store.activity(binding,id),notice=>{
+              if(closed || binding.roleVersion===undefined || (historyNotice(binding.projectId)??null)===notice) return
+              const route=store.lead.control.route(binding.projectId)
+              if(route?.owner!==binding.sessionId || route.version!==binding.roleVersion ||
+                route.role!=='coordinator' || route.resumeAfter!==binding.resumeAfter || route.path!==binding.path) return
+              if(notice) mirrorWarnings.set(binding.projectId,{owner:binding.sessionId,version:binding.roleVersion,notice})
+              else mirrorWarnings.delete(binding.projectId)
+              notifySubscribers('data: change\n\n')
+            })
             if (!closed && snapshot && store.sync(binding,snapshot)) changed()
           } catch {
             // One unavailable conversation must not stop the remaining projects.
@@ -682,7 +699,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       }
       if(request.method==='POST' && path==='/api/lead') {
         const input=await readJson(request,response)
-        return sendJson(response,200,runtime.action(input))
+        const target=store.lead.probe(input)
+        const boundary=target && await connectDesktop(socketPath,rpc=>idleBoundary(rpc,target.path,target.owner,()=>closed)).catch(()=>undefined)
+        return sendJson(response,200,runtime.action(input,target && boundary && {...target,...boundary}))
       }
       if (request.method==='GET' && path==='/api/directories') {
         const folder=new URL(request.url!,origin).searchParams.get('path')
@@ -735,7 +754,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         }
         const visible=media.present(state)
         sendJson(response, 200, {...visible,leadRevision:runtime.revision()+accountRevision,
-          projects:visible.projects.map(p=>({...p,residentDispatch:true,...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
+          projects:visible.projects.map(p=>({...p,coordinationVersion:5,residentDispatch:true,
+            historyNotice:historyNotice(p.id),handoffCheck:store.lead.control.pendingCheck(p.id),...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
         return
       }
       if (request.method === 'GET' && /^\/api\/media\/[0-9a-f]{64}$/u.test(path)) {

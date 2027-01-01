@@ -369,7 +369,7 @@ test('the Coordinator dispatches an approved Antigravity assignment across a sid
   await f.inviteButton(original.id).click()
   await f.waitComposer(original.id)
   target=(await f.project(project)).threads.find(row=>row.sessionId===original.id).id
-  await page.locator('#coordinator-setup [value="lead"]').click()
+  await page.locator('#write [data-action=lead-setup]:visible, #write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible:visible').click()
   await page.locator('#lead-profile').selectOption(profileId)
   await page.locator('#lead-model').selectOption(model)
   await page.locator('#lead-policy').selectOption('auto')

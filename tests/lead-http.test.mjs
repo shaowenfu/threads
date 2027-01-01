@@ -40,7 +40,7 @@ async function fixture(t) {
     desktopCalls.push(method)
     if (id===undefined) return
     const result=method==='thread/list' ? {data:[{id:desktopId,cwd:path,name:'Fixture Desktop',
-      source:'vscode',status:{type:'notLoaded'}}]} :
+      source:'vscode',status:{type:'idle'}}]} :
       method==='thread/turns/list' || method==='thread/queue/list' ? {data:[]} : {}
     peer.send(JSON.stringify({id,result}))
   }))
@@ -255,7 +255,8 @@ test('only confirmed dispatch runs, member mail is read-only, and direct chat st
   const f=await fixture(t)
   await f.accounts()
   await f.bindDesktop()
-  await f.configure({expectedOwner:f.desktopId,config:{...f.config,shareReports:true}})
+  await f.configure({expectedOwner:f.desktopId},409)
+  await f.configure({expectedOwner:f.desktopId,adopt:true,config:{...f.config,shareReports:true}})
   await f.http('/api/send',{type:'sendCoordinator',projectId:f.projectId,sessionId:f.desktopId,text:'Old Desktop route.',
     mode:'queue',requestId:randomUUID()},409)
   const {id:other}=await f.direct({type:'createProject',name:'Independent example'})
@@ -286,7 +287,8 @@ test('only confirmed dispatch runs, member mail is read-only, and direct chat st
   await f.lead({type:'review',id:first.id,messageId:first.messageId,taskVersion:first.version,
     verdict:'accept',text:'Review attempted too early.'},409)
   await f.lead({type:'archive',id:first.id,messageId:first.messageId,confirm:true},409)
-  await f.direct({type:'setMode',mode:'work'},409)
+  await f.direct({type:'setMode',mode:'work'})
+  assert.equal((await f.project()).lead.active,true)
   const parallel=await f.send('Continue our conversation while the members work.')
   const whileRunning=await f.until('Coordinator answers before the member gates open',
     p=>p.coordination.turns.some(row=>row.id===parallel.id && row.status==='completed'))
