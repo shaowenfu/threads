@@ -72,3 +72,22 @@ test('per-file and total byte limits are explicit and unscanned files are not la
   const result=check([...files.keys()].map(path=>path+':1 | '+literal),files)
   assert.deepEqual(result,{matched:['a','b','c','d'].map(path=>({path,line:1})),mismatched:0,truncated:true})
 })
+
+test('an exact duplicate counts once, while a distinct quote at that location must match',()=>{
+  const correct='src/access.ts:1 | '+literal
+  const incorrect='src/access.ts:1 | const denied = rejectGrant(id)'
+  const duplicates=Array(40).fill(correct)
+  assert.deepEqual(check(duplicates),{matched:[{path:'src/access.ts',line:1}],mismatched:0,truncated:false})
+  for(const rows of [[correct,incorrect,incorrect],[incorrect,correct,correct]]) {
+    assert.deepEqual(check(rows),{matched:[{path:'src/access.ts',line:1}],mismatched:1,truncated:false})
+  }
+})
+
+test('the reference limit counts distinct quotes even when all cite one file position',()=>{
+  const quotes=Array.from({length:33},(_,index)=>'synthetic evidence number '+String(index).padStart(2,'0'))
+  const files=new Map([['sample.js',file(quotes.join(' '))]])
+  const rows=quotes.map(quote=>'sample.js:1 | '+quote)
+  const first=rows.slice(0,32)
+  assert.deepEqual(check([...first,rows[0]],files),{matched:[{path:'sample.js',line:1}],mismatched:0,truncated:false})
+  assert.deepEqual(check(rows,files),{matched:[{path:'sample.js',line:1}],mismatched:0,truncated:true})
+})

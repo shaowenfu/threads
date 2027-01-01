@@ -21,8 +21,8 @@ function decode(contents:Buffer) {
   } catch { /* Binary or invalid UTF-8 cannot substantiate a text citation. */ }
 }
 
-// One "path:line | literal excerpt" per line. The first reference to a
-// location counts once. This checks text at a location, never the claim.
+// One "path:line | literal excerpt" per line. Check each distinct quote and
+// count each matching location once. This verifies source text at a location.
 export function researchCitations(report:string,files:ReadonlyMap<string,{contents:Buffer}>) {
   let truncated=report.length>reportLimit,mismatched=0
   const seen=new Set<string>(),citations:Citation[]=[]
@@ -36,11 +36,11 @@ export function researchCitations(report:string,files:ReadonlyMap<string,{conten
     const location=unwrap(row.slice(0,separator).trim()),colon=location.lastIndexOf(':')
     if(colon<0) continue
     const path=unwrap(location.slice(0,colon)),number=location.slice(colon+1)
-    const key=path+':'+number
+    const quote=unwrap(row.slice(separator+1).trim())
+    const key=JSON.stringify([path,number,quote])
     if(seen.has(key)) continue
     if(seen.size>=referenceLimit) {truncated=true;break}
     seen.add(key)
-    const quote=unwrap(row.slice(separator+1).trim())
     if(!relativePath(path) || !/^[1-9]\d{0,8}$/u.test(number) || !distinctive(quote)) {
       mismatched++
       continue
@@ -70,8 +70,13 @@ export function researchCitations(report:string,files:ReadonlyMap<string,{conten
       else mismatched++
     }
   }
-  const matched=citations.filter(c=>hits.has(c)).map(({path,line})=>({path,line}))
-  return {matched,mismatched,truncated}
+  const locations=new Map<string,{path:string;line:number}>()
+  for(const citation of citations) {
+    if(!hits.has(citation)) continue
+    const {path,line}=citation
+    locations.set(path+':'+line,{path,line})
+  }
+  return {matched:[...locations.values()],mismatched,truncated}
 }
 
 export function researchPrompt(base:string,text:string) {
