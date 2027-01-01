@@ -35,6 +35,8 @@ npm start
 
 ### 自建 Coordinator
 
+[第五阶段设计与验收](docs/phase5.zh-CN.md) 说明何时复用原成员、改需求后怎样重新核对，以及实机与模拟各自验证了什么。运行 `node scripts/phase5-comparison.mjs` 离线比较三种分工，运行 `node scripts/phase5-soak.mjs` 加速回放持续工作与恢复。
+
 [第四阶段设计与验收](docs/phase4.zh-CN.md) 记录了单、双成员对照、恢复检查和未验证项。运行 `node scripts/phase4-member-benchmark.mjs` 可在本地离线回放合成题。可选的 `--live` 会使用选定成员的真实账号和额度。两种方式都使用预设分工，不调用订阅主模型。
 
 1. 选择「自建 Coordinator」，连接 OpenRouter 或在本机单独登录 ChatGPT。授权、返回的模型目录和实际可调用能力分别核对。不要在聊天里粘贴密钥或授权回调。

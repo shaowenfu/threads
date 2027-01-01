@@ -35,6 +35,8 @@ For a connected desktop member, paste images in the right-hand input, with or wi
 
 ### Built-in Coordinator
 
+The [Phase 5 report (Chinese)](docs/phase5.zh-CN.md) explains when to reuse a member, how approval survives a change of requirements, and what was measured with real and simulated agents. For an offline comparison, run `node scripts/phase5-comparison.mjs`. Use `node scripts/phase5-soak.mjs` for the accelerated recovery check.
+
 See the [Phase 4 design and verification report (Chinese)](docs/phase4.zh-CN.md) for the two-member comparison, recovery checks and outstanding limits. Run `node scripts/phase4-member-benchmark.mjs` for a synthetic offline replay. The optional `--live` flag uses the selected member's real account and quota. Both paths use fixed assignments and skip subscription Coordinator inference.
 
 1. Choose **自建 Coordinator**, then connect OpenRouter or sign in to ChatGPT separately on this machine. Check authorization, the returned catalog and inference separately. Keep secrets and callback URLs out of chat.
