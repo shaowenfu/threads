@@ -200,3 +200,29 @@ test('Antigravity group Stop sends a limit receipt without a reply preview or pa
   writeFileSync(full,JSON.stringify({...final,step_index:9,content:complete}))
   assert.deepEqual(await stop([input,preview]),[{...receipt,reply:complete,terminationReason:'NO_TOOL_CALL',error:undefined}])
 })
+
+test('only the same native input can own a clock wrapper and its adjacent context event',async t=>{
+  const {stop,input,final,receipt,full}=groupStop(t)
+  const time='2026-12-30T12:00:00Z'
+  const explicit={...input,source:'USER_EXPLICIT',status:'DONE',step_index:8,created_at:time,
+    content:'<USER_REQUEST>\n'+input.content+'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n'+
+      'The current local time is: 2026-12-30T20:00:00+08:00.\n</ADDITIONAL_METADATA>'}
+  const metadata={type:'SYSTEM_MESSAGE',source:'SYSTEM',status:'DONE',step_index:9,created_at:time,
+    content:'Automatic <SYSTEM_MESSAGE> context\n\n<SYSTEM_MESSAGE>\nclient metadata\n</SYSTEM_MESSAGE>'}
+  const success=[{...receipt,reply:final.content,terminationReason:'NO_TOOL_CALL',error:undefined}]
+  const mixed=[{...receipt,discussionError:'mixed'}]
+  assert.deepEqual(await stop([explicit,metadata,final]),success)
+  assert.deepEqual(await stop([explicit,final]),success)
+  for(const changed of [{created_at:'other'},{source:'USER_EXPLICIT'},{step_index:10},{type:'USER_INPUT'},
+    {content:'private'},{content:metadata.content.replace('client metadata','<USER_REQUEST>private')},
+    {truncated_fields:['content']}]) {
+    assert.deepEqual(await stop([explicit,{...metadata,...changed},final]),mixed)
+  }
+  assert.deepEqual(await stop([explicit,metadata,metadata,final]),mixed)
+  assert.deepEqual(await stop([{...explicit,content:explicit.content.replace('The current','Extra. The current')},metadata,final]),mixed)
+  const partial={...explicit,content:explicit.content.split('group question')[0],truncated_fields:['content']}
+  writeFileSync(full,JSON.stringify(explicit))
+  assert.deepEqual(await stop([partial,metadata,final]),success)
+  writeFileSync(full,JSON.stringify({...explicit,content:explicit.content+' private'}))
+  assert.deepEqual(await stop([partial,metadata,final]),mixed)
+})

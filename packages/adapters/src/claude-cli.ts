@@ -42,7 +42,7 @@ export type NativeUsage = {model?:string;input?:number;output?:number;cached?:nu
 export type ClaudeRun = {
   sessionId:string; resume:boolean; model:string; effort:string; path:string; text:string
   execution?:'workspace'|'review'|'research'; onUsage?:(usage:NativeUsage)=>void
-  memberInstructions?:string
+  memberInstructions?:string; textOnly?:boolean
   userSettings?:boolean; projectPath?:string
   onStopped?:()=>void
 }

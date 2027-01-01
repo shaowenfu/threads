@@ -10,7 +10,8 @@ const database='workbench.sqlite'
 const core=['projects','threads','messages','coordinators','child_bindings','deliveries']
 const records=[...core,'managed_leads','cli_members','desktop_items','coordinator_requests','child_reports',
   'pasted_images','receipts','project_tasks','task_requirements','task_attempts','lead_control','lead_settings',
-  'lead_turns','lead_turn_images','lead_orders','lead_inbox','lead_assessments','lead_inputs','lead_receipts']
+  'lead_turns','lead_turn_images','lead_orders','lead_inbox','lead_assessments','lead_inputs','lead_receipts',
+  'antigravity_directories','antigravity_destinations','discussions','discussion_entries','discussion_steps','discussion_checks']
 class GuardError extends Error {
   constructor(code,details={}) {super(code);this.details=details}
 }
@@ -58,12 +59,28 @@ function inspect(db,schema='main') {
   const integrity=db.prepare('PRAGMA '+schema+'.integrity_check').get()
   requireSafe(integrity.integrity_check==='ok' && !db.prepare('PRAGMA '+schema+'.foreign_key_check').get(),'integrity_failed')
   const counts=Object.fromEntries(records.filter(name=>tables.has(name)).map(name=>[name,count(name)]))
+  // A completed cancellation can still be filed in the built-in lead's
+  // inbox after a desktop handoff. Retain the original receipt and verify
+  // it after the upgrade. Only an inactive owner and its terminal delivery
+  // together prove that there is no report to run during startup.
+  const inactiveCancellations=['lead_inbox','lead_control','lead_settings'].every(t=>tables.has(t))
+    ? count('lead_inbox',`turn_id IS NULL AND kind='cancelled' AND EXISTS (
+      SELECT 1 FROM ${schema}.lead_control k
+      JOIN ${schema}.lead_settings s ON s.project_id=k.project_id
+      JOIN ${schema}.coordinators c ON c.project_id=k.project_id AND s.owner=c.session_id
+      JOIN ${schema}.messages m ON m.project_id=k.project_id
+      JOIN ${schema}.deliveries d ON d.message_id=m.id
+      WHERE k.project_id=lead_inbox.project_id AND s.conversation=lead_inbox.conversation
+        AND k.role='coordinator' AND k.kind='desktop' AND s.local=0
+        AND d.message_id=lead_inbox.message_id AND d.delivery='cancelled')`)
+    : 0
   const pending={
     deliveries:count('deliveries',"delivery NOT IN ('withdrawn','steered','native','answered','cancelled','failed','unknown','waiting_user')"),
     children:count('child_activity',"status='running'"),
     turns:count('lead_turns',"status IN ('queued','running')"),
     orders:count('lead_orders',"state IN ('queued','starting')"),
-    reports:count('lead_inbox',"turn_id IS NULL AND kind<>'local'")
+    reports:count('lead_inbox',"turn_id IS NULL AND kind<>'local'")-inactiveCancellations,
+    assistantChecks:count('discussion_checks',"state IN ('pending','running')")
   }
   const unknown={
     deliveries:count('deliveries',"delivery='unknown'"),
@@ -73,7 +90,7 @@ function inspect(db,schema='main') {
   // Desktop owns its native turns. The workbench only mirrors activity and
   // advances desktop_sync.last_turn. Web dispatches still have deliveries.
   const externalDesktopRunning=count('desktop_activity',"json_extract(data,'$.status')='running'")
-  return {counts,pending,unknown,externalDesktopRunning}
+  return {counts,pending,unknown,externalDesktopRunning,inactiveCancellations}
 }
 function idle(snapshot) {
   requireSafe(Object.values(snapshot.pending).every(n=>n===0),'pending_work',snapshot)

@@ -1,4 +1,5 @@
 import {antigravityGroupPromptDigest,formatThreadsPrompt} from '../../../packages/protocol/src/antigravity.ts'
+import {discussionChecks} from './discussion-checks.ts'
 import {desktopLookup} from './desktop-lookup.ts'
 import {managedLeads} from './managed-lead.ts'
 import {createLeadRuntime} from './lead-runtime.ts'
@@ -19,7 +20,7 @@ import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {WorkbenchError, lockWorkbenchServer, openWorkbench, prepareWorkbenchHome, readRequest, type Delivery} from './workbench-store.ts'
-import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, inspectDiscussionReply, projectSession, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
+import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, inspectDiscussionReply, wakeQueuedDiscussion, projectSession, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history,idleBoundary} from './desktop-history.ts'
 import {createMedia} from './media.ts'
 import {createAntigravityBridge} from './antigravity-bridge.ts'
@@ -228,7 +229,9 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
   let accountRevision=0
   const clearResources=()=>{store.lead.resources.invalidate();if(!closed) changed()}
   const modelAccounts=()=>accounts??=models(home,{changed:()=>{accountRevision++;clearResources()}})
-  const cli = createCliRunner(store.cli,run,changed,agy,codexRunner(socketPath,connectDesktop,clearResources))
+  const codex=codexRunner(socketPath,connectDesktop,clearResources)
+  const cli = createCliRunner(store.cli,run,changed,agy,codex)
+  const checks=discussionChecks(store.discussion,codex,()=>{changed();wakeDiscussion()})
   const runtime=coordinator=createLeadRuntime(store,cli,{
     state:()=>accounts?.state()??{accounts:[]},provider:(id,profile)=>accounts?.provider(id,profile)
   },changed)
@@ -355,6 +358,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     agyStatus.clear()
     changed()
   },()=>{
+    store.discussion.recoverChecks()
     store.cli.recover()
     store.recoverSteers()
     if (store.lead.list().some(l=>l.active)) {
@@ -522,15 +526,19 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       void reconcile().catch(()=>{})
     },ms).unref()
   }
+  const wakeAttempts=new Set<string>()
+  let lastLateCheck=0
   let lastRead = 0
   async function reconcile() {
     if (closed) return
     if (subscribers.size) claude.refreshStatus()
     void probeMembers().catch(()=>{})
     void probeAntigravity().catch(()=>{})
+    checks.drain()
     drainChildren()
     if (checking) return
     const all = store.pending()
+    for (const id of wakeAttempts) if (!all.some(d=>d.messageId===id && d.delivery==='queued')) wakeAttempts.delete(id)
     // Only probe Desktop for the first report of an otherwise empty session.
     // The store orders user input first and checks the head again at submission.
     const seen = new Set<string>()
@@ -541,6 +549,12 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
       seen.add(d.sessionId)
       return !inFlight.has(d.messageId) && !leads.has(d.messageId)
     })
+    // A native queue entry can disappear before its turn becomes visible.
+    // Reconcile only a still-pinned, uncertain public step. Never resubmit it.
+    if (Date.now()-lastLateCheck>30_000) {
+      lastLateCheck=Date.now()
+      pending.push(...store.unconfirmedDiscussions())
+    }
     const overdue = all.filter(d=>d.threadId && d.provider!=='codex-desktop' && !inFlight.has(d.messageId) && !isCliProvider(d.provider) && d.delivery !== 'scheduled' && Date.now()-d.createdAt>180_000)
     const bindings = subscribers.size || Date.now()-lastRead > 30000 ? store.bindings() : []
     if (!pending.length && !bindings.length && !overdue.length) return
@@ -595,6 +609,13 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
             continue
           }
           if (store.discussion.step(d.messageId)) {
+            if (d.delivery==='queued' && !d.turnId && !wakeAttempts.has(d.messageId)) {
+              wakeAttempts.add(d.messageId)
+              const awake=await wakeQueuedDiscussion(rpc,store.location(d.projectId),d,
+                ()=>!closed && store.discussion.active(d)).catch(()=>false)
+              if (closed) return
+              if (awake) wakeDiscussion(600)
+            }
             const expectedText=store.outgoing(d.messageId)
             const result=await inspectDiscussionReply(rpc,{...d,expectedText,marker:expectedText.split('\n',1)[0]}).catch(()=>undefined)
             if (closed || !result) continue
@@ -608,7 +629,8 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
               }
             } else if(result.status==='ambiguous' || result.status==='failed') {
               if(store.update(d,result.status==='ambiguous'?{delivery:'unknown',turnId,discussionReason:'mixed'}:{delivery:'failed',turnId})) changed()
-            } else if(Date.now()-d.createdAt>120_000 && await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId).catch(()=>false)) {
+            } else if(d.delivery==='unknown') continue
+            else if(Date.now()-d.createdAt>120_000 && await coordinatorIdle(rpc,store.location(d.projectId),d.sessionId).catch(()=>false)) {
               if(!closed && store.update(d,{delivery:'unknown',turnId})) changed()
             } else if(!closed && turnId && d.delivery!=='running' && store.update(d,{delivery:'running',turnId})) changed()
             continue
@@ -1008,6 +1030,7 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
     runtime.close()
     accounts?.close()
     leads.close()
+    checks.close()
     cli.close()
     claude.close()
     antigravity.close()

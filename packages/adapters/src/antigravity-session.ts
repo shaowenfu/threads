@@ -154,6 +154,9 @@ export async function sendAntigravityMessage(
 }
 
 type TranscriptLine = {
+  source?: string
+  status?: string
+  created_at?: string
   step_index?: number
   type?: string
   content?: string
@@ -161,7 +164,8 @@ type TranscriptLine = {
   truncated_fields?: string[]
 }
 
-function readFullTranscriptStep(transcriptPath: string, stepIndex: number, requireComplete = false): string | null {
+function readFullTranscriptStep(transcriptPath: string, stepIndex: number, requireComplete = false,
+    expected:'PLANNER_RESPONSE'|'USER_INPUT'='PLANNER_RESPONSE'): string | null {
   const fullPath = join(dirname(transcriptPath), 'transcript_full.jsonl')
   if (!existsSync(fullPath)) return null
   const lines = readFileSync(fullPath, 'utf8').split('\n')
@@ -170,7 +174,7 @@ function readFullTranscriptStep(transcriptPath: string, stepIndex: number, requi
     if (!raw) continue
     try {
       const parsed = JSON.parse(raw) as TranscriptLine
-      if (parsed.step_index === stepIndex && parsed.type === 'PLANNER_RESPONSE' &&
+      if (parsed.step_index === stepIndex && parsed.type === expected &&
         !parsed.tool_calls?.length && typeof parsed.content === 'string') {
         if (!requireComplete) return parsed.content.trim()
         return parsed.truncated_fields?.includes('content') ? null : parsed.content
@@ -203,6 +207,18 @@ function matchingTurn(path: string, messageId: string): {final?: TranscriptLine}
   return null
 }
 
+// The client can attach an automatic context envelope immediately after
+// an explicit input. Exclude just the event paired to that exact step. The
+// matched input and every other input still have to pass the receipt check.
+function nativeContext(input:TranscriptLine, next?:TranscriptLine) {
+  return input.source==='USER_EXPLICIT' && input.status==='DONE' && typeof input.step_index==='number' &&
+    input.created_at && input.created_at===next?.created_at && next?.step_index===input.step_index+1 &&
+    next.type==='SYSTEM_MESSAGE' && next.source==='SYSTEM' && next.status==='DONE' &&
+    !next.truncated_fields?.includes('content') && typeof next.content==='string' &&
+    !/\[Threads |<USER_REQUEST>|<ADDITIONAL_METADATA>/u.test(next.content) &&
+    /\n\n<SYSTEM_MESSAGE>\n[\s\S]+\n<\/SYSTEM_MESSAGE>$/u.test(next.content.trim())
+}
+
 // A native group turn can contain several input records. Inspect its whole
 // input block, stopping at the preceding completed reply so a later private
 // Stop cannot claim an earlier group request.
@@ -212,12 +228,15 @@ function matchingGroupTurn(path: string, messageId: string, digest: string): {fi
   let inputs = 0
   let found = false
   let changed = false
+  let following:TranscriptLine|undefined
   const lines = readFileSync(path, 'utf8').split('\n')
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!lines[i].trim()) continue
     let entry: TranscriptLine
     try { entry = JSON.parse(lines[i]) }
     catch { return null }
+    const next=following
+    following=entry
     if (entry?.type === 'PLANNER_RESPONSE') {
       if (!inputs) final ??= entry
       else if (!entry.tool_calls?.length && typeof entry.content === 'string' && entry.content.trim()) break
@@ -227,7 +246,12 @@ function matchingGroupTurn(path: string, messageId: string, digest: string): {fi
     inputs++
     if (entry.type !== 'USER_INPUT' || typeof entry.content !== 'string' || threadsMessageId(entry.content) !== messageId) continue
     found = true
-    changed ||= !!entry.truncated_fields?.includes('content') || antigravityGroupPromptDigest(entry.content) !== digest
+    const content=entry.truncated_fields?.includes('content')
+      ? typeof entry.step_index==='number' && readFullTranscriptStep(path,entry.step_index,true,'USER_INPUT')
+      : entry.content
+    if (!content || antigravityGroupPromptDigest(content)!==digest) changed=true
+    else if (content.startsWith('<USER_REQUEST>') && content.endsWith('</ADDITIONAL_METADATA>') &&
+        nativeContext(entry,next)) inputs--
   }
   return found ? {final, mixed: changed || inputs !== 1} : null
 }

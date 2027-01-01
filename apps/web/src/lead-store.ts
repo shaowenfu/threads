@@ -127,10 +127,22 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   const add=db.prepare(`INSERT INTO lead_turns(id,project_id,owner,conversation,origin,input,status,created,updated)
     VALUES (?,?,?,?,?,?,'queued',?,?)`)
   const backlog=(project:string)=>Number(pending.get(project)?.n)
-  const busy=(project:string)=>!!(backlog(project)||unclaimed.get(project)||orders.busy(project))
+  // The built-in lead cannot collect late cancellation receipts while
+  // Desktop hosts the project. Let an explicit handback restore that same
+  // lead to collect them. Never relax account changes or ordinary busy checks.
+  const handoffReports=db.prepare(`SELECT 1 FROM lead_inbox i
+    WHERE i.project_id=? AND i.turn_id IS NULL AND i.kind<>'local' AND NOT EXISTS (
+      SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+      WHERE m.project_id=i.project_id AND d.message_id=i.message_id AND i.conversation=?
+        AND i.kind='cancelled' AND d.delivery='cancelled')`)
+  const busy=(project:string,returningTo?:string)=>!!(backlog(project)||orders.busy(project)||
+    (returningTo?handoffReports.get(project,returningTo):unclaimed.get(project)))
   const control=leadControl(db,createThread,(project,allowReported)=>{
     const selected=get(project)
-    return nativeBusy(project) || busy(project) || !!(selected && orders.unreviewed(selected,allowReported))
+    const handback=selected && !selected.active && !selected.local &&
+      selected.handoff?.role==='coordinator' && !selected.handoff.managed
+    return nativeBusy(project) || busy(project,handback?selected.conversation:undefined) ||
+      !!(selected && orders.unreviewed(selected,allowReported))
   })
   const list=()=>db.prepare('SELECT project_id FROM lead_settings ORDER BY rowid').all()
     .flatMap(row=>get(String(row.project_id))??[])

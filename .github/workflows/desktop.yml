@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  THREADS_DESKTOP_VERSION: '0.6.0'
+  THREADS_DESKTOP_VERSION: '0.7.0'
 
 concurrency:
   group: desktop-${{ github.workflow }}-${{ github.ref }}

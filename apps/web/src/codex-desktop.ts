@@ -216,6 +216,24 @@ export async function submit(rpc:Call, sessionId:string, messageId:string, text:
   return queuedSubmission.id
 }
 
+// The native queue can accept a submission while its conversation is
+// unloaded. Load just that conversation through the connected app server.
+// Never create a session, start another turn, or issue a second submission.
+export async function wakeQueuedDiscussion(rpc:Call,cwd:string,d:Delivery,current:()=>boolean) {
+  if (d.delivery!=='queued' || d.threadId || d.turnId || !d.queueId || !current()) return false
+  const session=await projectSession(rpc,cwd,d.sessionId)
+  if (session?.status!=='notLoaded') return false
+  const {data:[last]}=await rpc<Page<Turn>>('thread/turns/list',{
+    threadId:d.sessionId,itemsView:'notLoaded',limit:1,sortDirection:'desc'
+  })
+  if (!last || isRunning(last) || !['completed','interrupted','failed'].includes(last.status)) return false
+  const queue=await rpc<Page<Submission>>('thread/queue/list',{threadId:d.sessionId,limit:2})
+  if (queue.nextCursor || queue.data.length!==1 || queue.data[0].id!==d.queueId ||
+      queue.data[0].clientUserMessageId!==d.messageId || !current()) return false
+  const {thread}=await rpc<{thread:Session}>('thread/resume',{threadId:d.sessionId,excludeTurns:true})
+  return thread?.id===d.sessionId && canonicalDesktopDirectory(thread.cwd)===canonicalDesktopDirectory(cwd)
+}
+
 async function queued(rpc:Call, d:Delivery) {
   let cursor:string | undefined | null
   do {

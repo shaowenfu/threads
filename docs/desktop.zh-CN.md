@@ -138,7 +138,7 @@ npm test --prefix apps/desktop/build
 npm run package --prefix apps/desktop/build
 ```
 
-输出在 `apps/desktop/dist/`。Linux 上可追加 `npm run package --prefix apps/desktop/build -- win32` 构建 Windows 客户端。默认开发版本为 `0.6.0`，可用 `THREADS_DESKTOP_VERSION` 指定三段数字版本，每段为 0 至 65535，不能带前导零。构建时从官方发行库下载固定版本 Electron，并按 [构建脚本](../apps/desktop/build/package.mjs) 中的 SHA-256 校验。更新 Electron 时须同时核对两个平台的校验和。升级打包工具时，请复核[构建配置](../apps/desktop/build/package.json)中 ASAR 对 glob 的依赖覆盖，并更新独立的构建锁文件。
+输出在 `apps/desktop/dist/`。Linux 上可追加 `npm run package --prefix apps/desktop/build -- win32` 构建 Windows 客户端。默认开发版本为 `0.7.0`，可用 `THREADS_DESKTOP_VERSION` 指定三段数字版本，每段为 0 至 65535，不能带前导零。构建时从官方发行库下载固定版本 Electron，并按 [构建脚本](../apps/desktop/build/package.mjs) 中的 SHA-256 校验。更新 Electron 时须同时核对两个平台的校验和。升级打包工具时，请复核[构建配置](../apps/desktop/build/package.json)中 ASAR 对 glob 的依赖覆盖，并更新独立的构建锁文件。
 
 - Linux 无图形环境运行 `node scripts/check-desktop-headless.mjs`，验证成品入口在没有系统开发工具时可用、重复启动保护、中断和重启恢复。可附加解压后的 `Threads-linux-x64` 目录路径来核对压缩包。
 - 核对原生菜单和标题时，先准备 Xvfb、dbus、at-spi2-core 和 python3-dbus，在隔离测试环境运行 `xvfb-run -a dbus-run-session -- node scripts/check-desktop.mjs --check-native --check-clipboard`。此检查包含重启后的语言偏好。
@@ -150,4 +150,4 @@ npm run package --prefix apps/desktop/build
 
 Desktop 工作流在推送到 main、提交拉取请求或手动运行时构建并检查两个平台。Linux 使用 tar.gz 保留执行权限。两边通过后，Windows 作业核对压缩包的 SHA-256、运行更新测试、生成 `ThreadsSetup.exe`，并用 `--verify-only` 验证包内数据。`desktop-setup` 包含安装程序和 `ThreadsSetup.exe.sha256`。安装程序和两个压缩包均保留七天。[Desktop 工作流](../.github/workflows/desktop.yml)
 
-推送三段数字版本标签（如 `v0.6.0`）后，只有在项目验证、两平台打包和安装程序作业通过时，才会准备发布草稿。草稿作业核对标签对应的提交和文件校验值，附上两个压缩包、`ThreadsSetup.exe`、对应的 `.sha256` 和 `SHA256SUMS`。仅草稿作业取得仓库内容写权限。维护者复核许可、签名及实机验证结果后手动公开发布。[发布草稿](https://cli.github.com/manual/gh_release_create) · [项目许可](../LICENSE)
+推送三段数字版本标签（如 `v0.7.0`）后，只有在项目验证、两平台打包和安装程序作业通过时，才会准备发布草稿。草稿作业核对标签对应的提交和文件校验值，附上两个压缩包、`ThreadsSetup.exe`、对应的 `.sha256` 和 `SHA256SUMS`。仅草稿作业取得仓库内容写权限。维护者复核许可、签名及实机验证结果后手动公开发布。[发布草稿](https://cli.github.com/manual/gh_release_create) · [项目许可](../LICENSE)

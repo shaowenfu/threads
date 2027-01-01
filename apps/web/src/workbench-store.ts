@@ -471,7 +471,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
   }
 
   const directory=sessionDirectory(db,localEnvironment)
-  const discussion=discussions(db)
+  const discussion=discussions(db,transaction)
   const runs=execution(db,home)
   const brief = projectBrief(db,transaction,home)
   const findProject = db.prepare('SELECT path,name FROM projects WHERE id = ?')
@@ -524,6 +524,9 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
   const pending = db.prepare(deliveryQuery + `
     WHERE d.delivery IN ('scheduled','waiting','sending','sent','held','queued','running')
     ORDER BY d.delivery='waiting', d.rowid`)
+  const unconfirmedDesktop = db.prepare(deliveryQuery + `
+    JOIN discussion_steps s ON s.message_id=d.message_id
+    WHERE d.delivery='unknown' AND d.source='discussion' AND m.thread_id IS NULL AND s.detached=0`)
   const projectBusy = db.prepare(`
     SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
     LEFT JOIN child_activity a ON a.message_id=d.message_id
@@ -531,6 +534,8 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       OR (d.delivery='native' AND a.status='running'))
     UNION ALL
     SELECT 1 FROM desktop_activity WHERE project_id=$project AND json_extract(data,'$.status')='running'
+    UNION ALL
+    SELECT 1 FROM discussion_checks WHERE project_id=$project AND state IN ('pending','running')
     LIMIT 1`)
   // Consider only the latest send. A newer completed turn must never expose
   // an earlier unconfirmed delivery to an unrelated Stop event.
@@ -1123,6 +1128,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
       })
     },
     pending: () => pending.all() as Delivery[],
+    unconfirmedDiscussions: () => (unconfirmedDesktop.all() as Delivery[]).filter(discussion.awaitingReply),
     claim(d:Delivery,online?:(lead:Lead)=>boolean) {
       return transaction(() => {
         // Re-check the head and binding under the write lock, after asynchronous availability checks.
@@ -1134,6 +1140,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath, probe
         const tasks = (pending.all() as Delivery[]).filter(row=>row.sessionId===d.sessionId)
         if (tasks[0]?.messageId !== d.messageId || tasks[0].delivery !== 'scheduled' ||
             tasks.some(row=>row.delivery !== 'scheduled' && row.delivery !== 'waiting')) return
+        if (!discussion.scopeStillValid(d)) return
         const assigned=!!d.threadId && !!db.prepare('SELECT 1 FROM coordinator_requests WHERE message_id=?').get(d.messageId)
         if (assigned && !lead.orders.canDeliver(lead.get(d.projectId),d.messageId,online)) return
         const createdAt = Date.now()

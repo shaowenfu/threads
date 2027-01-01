@@ -160,3 +160,21 @@ test('a late reply after stop is retained without advancing the discussion', {ti
   assert.equal(state.discussion.canContinue,false)
   assert.deepEqual([f.codexSends.length,f.gravitySends.length],[1,1])
 })
+
+test('a queued question wakes the original unloaded host once and remains separate from private history', {timeout:22000},async t=>{
+  const f=await openDiscussionFixture({unloaded:true})
+  t.after(()=>f.close())
+  f.privateCodex('PRIVATE-PREVIOUS-QUESTION','PRIVATE-PREVIOUS-ANSWER')
+  await send(f,'say',{text:'New public question'})
+  await saw(f,'Codex',1)
+  await f.until('The approved original thread was not loaded',()=>f.requests.some(r=>r.method==='thread/resume'))
+  f.answerCodex('New public reply')
+  await saw(f,'Antigravity',1)
+  assert.doesNotMatch(f.gravitySends[0].text,/PRIVATE-PREVIOUS/u)
+  await f.answerGravity('Only one public follow-up')
+  await settled(f,1)
+  assert.deepEqual(f.counts(),{codex:1,antigravity:1})
+  assert.deepEqual(f.requests.filter(r=>r.method==='thread/resume').map(r=>r.params),[
+    {threadId:f.ownerId,excludeTurns:true},
+  ])
+})

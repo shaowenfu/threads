@@ -54,7 +54,7 @@ The **Threads Desktop** preview is optional. Linux x64 includes a local workbenc
 
 Open **Invite** in the right pane to find existing sessions across Codex Desktop, Claude Desktop and Antigravity. Results are grouped by working directory. Verify the full ID when names match, and open the owning project for sessions in another directory. [Invite a resident desktop member](docs/guide.md#invite-a-resident-desktop-member)
 
-With Codex Desktop as Coordinator and an invited Antigravity session, choose **Discuss together**. Codex answers first. Antigravity sees your question and that answer, responds once, then waits for you. [How rounds and private chats work](docs/guide.md#discuss-together)
+With Codex Desktop as Coordinator and an invited Antigravity session, choose **Discuss together**. Codex answers first. Antigravity sees your question and that answer, responds once, then waits for you. Click **Discuss one more round** or send **Execute the agreed plan** to split the work, run both parts in parallel and review the results once. [How rounds and private chats work](docs/guide.md#discuss-together)
 
 The built-in Coordinator uses its own model account. Managed Claude Code CLI members can select a MiniMax preset such as `MiniMax-M4` for the next turn when the configured account or gateway supports it. Account access, quotas and model availability are checked in the relevant service. [Model and gateway configuration](docs/guide.md#delegate-a-review-to-claude-code-cli)
 

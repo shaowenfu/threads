@@ -13,7 +13,7 @@ if (process.arch !== 'x64' || !['win32', 'linux'].includes(platform) ||
   throw Error('Use the latest Node.js 24 x64 patch release (minimum 24.2.0). Linux bundles require a Linux host.')
 }
 
-const version = process.env.THREADS_DESKTOP_VERSION ?? '0.6.0'
+const version = process.env.THREADS_DESKTOP_VERSION ?? '0.7.0'
 if (!/^(0|[1-9]\d{0,4})(\.(0|[1-9]\d{0,4})){2}$/u.test(version) ||
     version.split('.').some(part => Number(part) > 65535)) throw Error('Invalid desktop version.')
 const electronVersion = '45.8.3'

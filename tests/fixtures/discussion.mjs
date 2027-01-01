@@ -11,7 +11,7 @@ import {createWorkbenchServer} from '../../apps/web/src/index.ts'
 import {handleAntigravityStopHook, startAntigravitySidecarBridge} from '../../packages/adapters/src/antigravity-session.ts'
 import {threadsMessageId} from '../../packages/protocol/src/antigravity.ts'
 
-export async function openDiscussionFixture() {
+export async function openDiscussionFixture({assistants=false,unloaded=false} = {}) {
   const root = mkdtempSync(join(tmpdir(), 'threads-discussion-'))
   const home = join(root, 'workbench')
   const cwd = join(root, 'project')
@@ -22,6 +22,9 @@ export async function openDiscussionFixture() {
   const nativeProjectId = randomUUID()
   const codexSends = []
   const gravitySends = []
+  const assistantStarts = []
+  const assistantSends = []
+  const assistantPeers = new Map()
   const privateTurns = []
   const requests = []
   const unexpected = []
@@ -31,7 +34,7 @@ export async function openDiscussionFixture() {
   const desktop = new WebSocketServer({server:control})
   const session = {id:ownerId, cwd, name:'Synthetic Codex', source:'vscode', originator:'Codex Desktop'}
   function codexTurns() {
-    return [...codexSends, ...privateTurns]
+    return [...(unloaded?[]:codexSends), ...privateTurns]
       .sort((first, second) => second.sequence - first.sequence)
   }
   function turnView(row, params) {
@@ -39,6 +42,31 @@ export async function openDiscussionFixture() {
     return {id, startedAt, status, ...(status === 'completed' ? {completedAt:Date.now()/1000} : {}),
       ...(params.itemsView === 'summary' ? {items} : {})}
   }
+  function finishAssistant(row, status, text) {
+    assert.equal(row.status,'inProgress','Synthetic assistant has already finished')
+    const peer = assistantPeers.get(row.threadId)
+    assert.equal(peer?.readyState,1,'Synthetic assistant connection closed before its result')
+    const items = [{id:row.userItemId,type:'userMessage',content:row.input}]
+    if (status==='completed') items.push({id:randomUUID(),type:'agentMessage',phase:'final_answer',text})
+    row.status = status
+    peer.send(JSON.stringify({method:'turn/completed',params:{
+      threadId:row.threadId,turnId:row.turnId,turn:{id:row.turnId,status,items},
+    }}))
+    return row
+  }
+
+  function answerAssistant(text,{index=assistantSends.length-1}={}) {
+    const row = assistantSends[index]
+    assert.ok(row,'No synthetic assistant request to answer')
+    return finishAssistant(row,'completed',text)
+  }
+
+  function rejectAssistant({index=assistantSends.length-1}={}) {
+    const row = assistantSends[index]
+    assert.ok(row,'No synthetic assistant request to reject')
+    return finishAssistant(row,'failed')
+  }
+
   let sequence = 0
   desktop.on('connection', peer => peer.on('message', raw => {
     const {id, method, params} = JSON.parse(raw)
@@ -48,7 +76,7 @@ export async function openDiscussionFixture() {
     if (method === 'thread/list') {
       const matches = (!params.cwd || params.cwd === cwd) &&
         (!params.includedThreadIds || params.includedThreadIds.includes(ownerId))
-      result = {data:matches ? [{...session, status:{type:'idle'}}] : []}
+      result = {data:matches ? [{...session, status:{type:unloaded?'notLoaded':'idle'}}] : []}
     } else if (method === 'thread/queue/add' && params.threadId === ownerId) {
       const {clientUserMessageId:messageId, input} = params
       const turnId = randomUUID()
@@ -58,13 +86,41 @@ export async function openDiscussionFixture() {
         items:[{id:randomUUID(),type:'userMessage',clientUserMessageId:messageId,content:input}]})
       result = {queuedSubmission:{id:queueId,clientUserMessageId:messageId}}
     } else if (method === 'thread/queue/list' && params.threadId === ownerId) {
-      result = {data:[]}
+      result = {data:unloaded?codexSends.map(row=>({id:row.queueId,clientUserMessageId:row.messageId})):[]}
+    } else if (method === 'thread/resume' && unloaded && params.threadId===ownerId && params.excludeTurns===true) {
+      unloaded=false
+      result={thread:{...session,turns:[],status:{type:'idle'}}}
     } else if (method === 'thread/turns/list' && params.threadId === ownerId) {
       result = {data:codexTurns().slice(0,params.limit).map(row => turnView(row, params))}
     } else if (method === 'thread/items/list' && params.threadId === ownerId) {
       const row = codexTurns().find(turn => turn.turnId === params.turnId)
       const items = params.sortDirection === 'desc' ? row?.items.toReversed() : row?.items
       result = {data:(items ?? []).slice(0,params.limit).map(item => ({turnId:params.turnId,item}))}
+    } else if (assistants && method==='model/list') {
+      result = {data:[]}
+    } else if (assistants && method==='account/rateLimits/read') {
+      result = {ordinaryUsageAllowed:true}
+    } else if (assistants && method==='thread/start' && params.ephemeral===true) {
+      const threadId = randomUUID()
+      assistantStarts.push({threadId,cwd:params.cwd,params})
+      assistantPeers.set(threadId,peer)
+      result = {
+        thread:{id:threadId,cwd:params.cwd,ephemeral:true},
+        sandbox:{type:'readOnly',networkAccess:false,access:{
+          type:'restricted',includePlatformDefaults:false,readableRoots:[params.cwd],
+        }},
+      }
+    } else if (assistants && method==='mcpServerStatus/list' && (!params.threadId || assistantPeers.get(params.threadId)===peer)) {
+      result = {data:[]}
+    } else if (assistants && method==='turn/start' && assistantPeers.get(params.threadId)===peer) {
+      const {threadId,cwd,input} = params
+      const turnId = randomUUID()
+      const userItemId = randomUUID()
+      assistantSends.push({threadId,cwd,turnId,input,userItemId,question:input[0]?.text,status:'inProgress'})
+      result = {turn:{id:turnId,status:'inProgress',items:[{id:userItemId,type:'userMessage',content:input}]}}
+    } else if (assistants && method==='turn/interrupt' && assistantPeers.get(params.threadId)===peer) {
+      const row = assistantSends.find(item => item.threadId===params.threadId && item.turnId===params.turnId)
+      if (row?.status==='inProgress') finishAssistant(row,'interrupted')
     } else if (method !== 'initialize') {
       unexpected.push(method)
       peer.send(JSON.stringify({id,error:{code:-32601,message:'Unsupported synthetic method'}}))
@@ -222,7 +278,7 @@ export async function openDiscussionFixture() {
     })
     return {get origin(){return origin},home,cwd,projectId,ownerId,threadId,sessionId,nativeProjectId,
       state,project,action,discussion,until,codexSends,gravitySends,requests,answerCodex,privateCodex,answerGravity,
-      connectGravity,disconnectGravity,restart,close,
+      connectGravity,disconnectGravity,restart,close,assistantStarts,assistantSends,answerAssistant,rejectAssistant,
       counts:() => ({codex:codexSends.length,antigravity:gravitySends.length})}
   } catch (error) {
     await close()

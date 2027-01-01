@@ -45,6 +45,9 @@ export function initDiscussion(root,{change,repaint,renderMessage,esc,stamp,noti
   const area=composer.querySelector('textarea')
   const send=composer.querySelector('[type=submit]')
   const shortcuts=root.querySelector('.discussion-shortcuts')
+  const helpers=shortcuts.querySelector('[data-discussion-shortcut=helpers]')
+  const execute=shortcuts.querySelector('[data-discussion-shortcut=execute]')
+  const auto=shortcuts.querySelector('[data-discussion-shortcut=discuss]')
   const selections=new Map()
   const pending=new Set()
   let project, recipient, key, selectedList, blocked
@@ -55,6 +58,8 @@ export function initDiscussion(root,{change,repaint,renderMessage,esc,stamp,noti
 
   function updateInput() {
     send.disabled=area.readOnly || !area.value.trim()
+    const draft=area.value.trim()
+    helpers.hidden=(execute.hidden || draft!==execute.textContent) && draft.split(/\r?\n/u).at(-1)!==auto.textContent
   }
 
   function render(current,feed) {
@@ -92,7 +97,6 @@ export function initDiscussion(root,{change,repaint,renderMessage,esc,stamp,noti
     area.readOnly=busy || !!blocked || !recipient
     area.placeholder=translate(!recipient?"选择会话后输入公开讨论内容…":"输入要公开讨论的新文字…")
     writeText(send,translate(closedPhase(discussion.phase)?"发送讨论":"排到下一轮"))
-    updateInput()
     const sameBinding=boundTo(discussion,recipient) && (!discussion.ownerId || discussion.ownerId===project.coordinator?.id)
     operations.get('continue').hidden=!(discussion.canContinue && sameBinding)
     operations.get('skip').hidden=!(discussion.canSkip && sameBinding)
@@ -106,6 +110,8 @@ export function initDiscussion(root,{change,repaint,renderMessage,esc,stamp,noti
       !closedPhase(discussion.phase) && stages[discussion.stage]?translate(stages[discussion.stage]):'',
       discussion.next && !closedPhase(discussion.phase) && participants[discussion.next]
         ? translate("下一位 {0}",translate(participants[discussion.next])):'',
+      discussion.checks?translate("助手已核对 {0}/{1}",discussion.checks.answered,discussion.checks.total):'',
+      discussion.checks?.failed?translate("助手不可用，原成员自行核对。"):'',
       discussion.queued?translate("{0} 条补充排队",discussion.queued):'',
       discussion.reason?translate(reasons[discussion.reason]||'请核对原会话或查看讨论记录。'):'',
       blocked?translate(blocked.reason):'',
@@ -120,7 +126,10 @@ export function initDiscussion(root,{change,repaint,renderMessage,esc,stamp,noti
       writeText(recovery,translate(blocked.label))
     }
     writeText(error,errors.get(project.id)||'')
-    shortcuts.hidden=project.mode!=='work' || !discussion.executionEnabled
+    execute.hidden=!sameBinding || !discussion.canContinue
+    auto.hidden=project.mode!=='work'
+    shortcuts.hidden=!discussion.executionEnabled || activeRound || !!blocked || !recipient || (auto.hidden && execute.hidden)
+    updateInput()
     shortcuts.querySelectorAll('button').forEach(button=>{button.disabled=area.readOnly})
     empty.hidden=discussion.entries.length!==0
     feed(timeline,discussion.entries.map(entry=>({...entry,detail:[entry.round,entry.late,entry.queued,entry.unsent,entry.stage]})),false,'',
@@ -223,7 +232,15 @@ export function initDiscussion(root,{change,repaint,renderMessage,esc,stamp,noti
     button.onclick=()=>{
       if (area.readOnly) return
       const phrase=button.textContent
-      if (button.dataset.discussionShortcut==='execute' && area.value.trim() && area.value.trim()!==phrase) {
+      if (button===helpers) {
+        if (!helpers.hidden) {
+          area.value=area.value.trimEnd()+(document.documentElement.lang.startsWith('en')?', ':'，')+phrase
+          area.dispatchEvent(new Event('input'))
+        }
+        area.focus()
+        return
+      }
+      if (button===execute && area.value.trim() && area.value.trim()!==phrase) {
         writeText(error,translate("请单独发送「{0}」。当前草稿已保留。",phrase))
         return
       }

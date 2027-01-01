@@ -392,3 +392,35 @@ test('legacy Desktop recovery does not offer an idle probe for local, managed, o
     conflict(()=>f.call(request,f.boundary()))
   }
 })
+
+test('an explicit return from Desktop can collect dormant cancellations without dropping a pending report',t=>{
+  const f=fixture(t)
+  f.configure()
+  f.call(f.confirm('coordinator'),f.boundary())
+  f.offline()
+  const {conversation}=f.lead()
+  f.restart(db=>{
+    for(const kind of ['cancelled','failed']) {
+      const id=randomUUID()
+      db.prepare("INSERT INTO messages VALUES (?, ?, NULL, 'message','Synthetic receipt', 100)").run(id,f.projectId)
+      db.prepare("INSERT INTO deliveries(message_id,session_id,session_name,delivery) VALUES (?,?,'Test',?)")
+        .run(id,f.owner,kind)
+      db.prepare(`INSERT INTO lead_inbox(event_id,project_id,conversation,message_id,kind,created)
+        VALUES (?,?,?,?,?,100)`).run(randomUUID(),f.projectId,conversation,id,kind)
+    }
+  })
+  const giveBack=()=>f.call(f.confirm('member'),f.boundary())
+  conflict(giveBack)
+  f.restart(db=>db.exec("UPDATE lead_inbox SET kind='cancelled'"))
+  conflict(giveBack)
+  f.restart(db=>db.exec("UPDATE deliveries SET delivery='cancelled'"))
+  conflict(()=>f.call({...f.confirm('member'),confirm:false},f.boundary()))
+  giveBack()
+  assert.equal(f.lead().active,true)
+  assert.equal(f.lead().conversation,conversation)
+  assert.equal(f.store.pending().length,0)
+  f.restart(db=>{
+    assert.equal(db.prepare("SELECT count(*) n FROM lead_inbox WHERE kind='cancelled' AND conversation=?").get(conversation).n,2)
+    assert.equal(db.prepare("SELECT count(*) n FROM deliveries WHERE delivery='cancelled'").get().n,2)
+  })
+})

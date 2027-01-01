@@ -52,7 +52,9 @@ export function formatThreadsPrompt(messageId: string, sender: string, text: str
 }
 
 export function antigravityGroupPromptDigest(prompt: string): string {
-  const body = prompt.trim().replace(/^<USER_REQUEST>\s*([\s\S]*)\s*<\/USER_REQUEST>$/u, '$1')
+  // Some native clients append a clock record to the wrapped user input.
+  // Match the entire suffix. Never discard a free-form block after an input.
+  const body = prompt.trim().replace(/^<USER_REQUEST>\s*([\s\S]*)\s*<\/USER_REQUEST>(?:\r?\n<ADDITIONAL_METADATA>\r?\nThe current local time is: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)\.\r?\n<\/ADDITIONAL_METADATA>)?$/u, '$1')
   return createHash('sha256').update(body.replace(/\r\n/gu, '\n').trim()).digest('hex')
 }
 
