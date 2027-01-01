@@ -15,7 +15,7 @@ npm start
 
 Open [localhost:4317](http://localhost:4317) or [127.0.0.1:4317](http://127.0.0.1:4317). One process serves the page, local API and live updates. It listens only on IPv4 loopback. Keep it running while you work, or run the same command under your user service manager. Set `PORT` to change the port.
 
-Choose **新建项目** in the left pane. Start empty, browse local directories (or enter an absolute path), or import from GitHub. Empty projects get a private directory when you create the Coordinator. Select **创建 Codex Coordinator** in the center pane, then send a goal and acceptance criteria. Setup checks the running Desktop App Server and saves the project binding. The first message starts the native Codex conversation. Assigned members appear on the right. **Ctrl+K** searches local records. Environment labels group projects.
+Choose **新建项目** on the left. Start empty, browse local directories, or import from GitHub. Empty projects get a private directory when you create the Coordinator. **设置自建 Coordinator** connects a model directly. **创建 Codex Coordinator** checks the Desktop App Server and starts a native session on first send. You can also bind an existing Codex Desktop conversation. Assigned members appear on the right. **Ctrl+K** searches local records.
 
 Paste a GitHub HTTPS URL or enter `owner/repo`. If GitHub CLI is signed in, you can also filter up to 100 listed repositories. Cloning uses local Git with noninteractive HTTPS access. Choose a parent directory for a new checkout, or leave it blank for private workbench storage. Existing destinations are refused.
 
@@ -23,11 +23,23 @@ Choose **… → 删除项目** next to a project and enter its exact name. Acti
 
 Drag a column divider to resize the workbench. Double-click it or press Home while focused to reset it. Widths adapt to the window and the browser remembers your choices. Narrow screens use slide-out panels.
 
-In creative mode, **Enter** tries to add input to the active Codex turn. If Desktop owns the turn in a different process, the web page queues the message and tells you. Use **排队** for the next turn. In work mode and bound child conversations, **Enter** queues a message. **Shift+Enter** inserts a line break. Use **撤回** to withdraw a waiting message.
+With the built-in Coordinator, **Enter** sends or queues a turn. In the original direct Codex view (直连), **Enter** tries to add input to the active Codex turn. If Desktop owns the turn in a different process, the web page queues the message and tells you. Use **排队** for the next turn. In work mode and bound child conversations, **Enter** queues a message. **Shift+Enter** inserts a line break. Use **撤回** to withdraw a waiting message.
 
-**插话** or **Ctrl+Enter** (⌘+Enter on Mac) targets only the current turn. A workbench-created Coordinator uses the connection that started that turn. An existing Desktop chat can accept [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn) only if the connected server controls that turn. If a separate Desktop process owns it, the draft stays in the browser. Use the original window for immediate input or choose **排队**. Threads never retries an uncertain delivery. Check Desktop before sending it again. Claude and Antigravity wait for an idle session.
+The following controls apply to Codex direct and work modes. **插话** or **Ctrl+Enter** (⌘+Enter on Mac) targets only the current turn. A workbench-created Coordinator uses the connection that started that turn. An existing Desktop chat can accept [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn) only if the connected server controls that turn. If a separate Desktop process owns it, the draft stays in the browser. Use the original window for immediate input or choose **排队**. Threads never retries an uncertain delivery. Check Desktop before sending it again. Claude and Antigravity wait for an idle session.
 
 For a connected desktop member, paste images in the right-hand input, with or without text. Each message can include up to four PNG, JPEG, WebP or GIF images totaling 5 MiB. Unsent images stay in this tab until reload. Submitted images remain in the private workbench directory. A connected child receives local file paths and needs read access to view them.
+
+### Built-in Coordinator
+
+1. Choose **自建 Coordinator**, then connect OpenRouter or sign in to ChatGPT separately on this machine. The catalog reflects the selected account. Check authorization, model visibility and inference separately. Keep secrets and callback URLs out of chat.
+2. Select a model, a supported reasoning level, permitted agents and a concurrency limit. Dispatch needs approval by default. You can allow automatic text-only work. Shared material, repository copies and archiving still require confirmation. Existing CLI member names and shared resource labels, and unsolicited Desktop member reports, each need explicit opt-in.
+3. Give the goal and acceptance criteria. Start individual suggestions or confirm a batch. Each project handles one main turn at a time, ordering user messages and member events. Members run in parallel. Chat with any member and adjust its model for the next launch. Summaries may use extra model calls. They have read-only tools.
+4. Use task cards to inspect originals, run IDs, status, errors and evidence. Accept or return a delivery after review. Dependencies wait for acceptance. Retrying retains old records. A missing session identity requires explicit replacement. Archived members can be restored. Repository work starts from a committed snapshot in a separate copy. A person decides whether to merge.
+5. Changing accounts or services opens a fresh context. **全部历史** preserves previous records. The model gets bounded recent history, task state and excerpts from authorized deliveries. Direct member chat stays out of the main input. Existing Desktop bindings remain in place. Matching internal exchanges fold inside Threads only.
+
+The service keeps tokens and OpenRouter keys in memory. After restart, sign in again with the original account or reenter the same OpenRouter key. Only subscription registration metadata, local account identifiers and work records persist. No uncertain request is replayed automatically. Check before retrying and manually resume a paused queue after a rate limit. Review pending work before signing out.
+
+The built-in path runs independently of CC Switch and Codex Desktop. Codex members still require a local App Server. The subscription adapter uses the [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) personal local flow. Catalog access and inference are separate. Provider eligibility, limits and charges vary. MITNC distribution eligibility is unconfirmed. There is no Desktop credential import or automatic account fallback.
 
 ### Talk to a member
 
@@ -85,9 +97,9 @@ Text reviews and scoped code deliveries receive prompts on standard input. Use t
 
 ### Dispatch a Codex member or use a task workspace
 
-For a new Coordinator, describe the goal in the center pane. For example, ask for a small module and a boundary test using `node --test`. The Coordinator can request isolated Node or npm replay, inspect the latest member report, and assign follow-up work to the same member. The report appears in the center pane without starting another model turn. A failed check can return the task to the original member once. A conflict with the source directory blocks packaging and preserves both copies.
+For a Codex work-mode Coordinator, describe the goal in the center pane. For example, ask for a small module and a boundary test using `node --test`. The Coordinator can request isolated Node or npm replay, inspect the latest member report, and assign follow-up work to the same member. The report appears in the center pane without starting another model turn. A failed check can return the task to the original member once. A conflict with the source directory blocks packaging and preserves both copies.
 
-The new Coordinator needs a local Codex App Server with dynamic tools and named permission profiles. Claude Code also needs `socat` for isolated terminal work. A returned message alone does not verify the patch.
+Codex work mode needs a local Codex App Server with dynamic tools and named permission profiles. Claude Code also needs `socat` for isolated terminal work. A returned message alone does not verify the patch.
 
 `start TITLE --codex` selects a Codex member through the running Desktop App Server. `--agy` selects Antigravity CLI. Omitting both selects Claude Code CLI. `start` creates the member's native session and returns a receipt without waiting for completion. Use `follow` with the member's ID to continue in the same session. Run `capabilities` to read the Codex models, supported reasoning settings and any quota information the App Server exposes.
 
@@ -145,7 +157,7 @@ printf '%s' 'Propose edge cases.' | node apps/client/src/team.ts start 'Tests' -
 
 ### Creative mode, work mode and member questions
 
-The center header saves a mode per project. In creative mode the Coordinator can dispatch independent, authorized tasks and continue the discussion as soon as it has their IDs. Work mode favors a durable plan with critical steps owned by the Coordinator. Threads prefixes Desktop submissions with a short mode reminder and keeps the original web text. For direct Desktop input the Coordinator reads the mode from the brief. Switching modes preserves the current turn, permissions and review status.
+The center header saves a mode per project. In creative mode the Coordinator can dispatch independent, authorized tasks and continue the discussion as soon as it has their IDs. Work mode favors a durable plan with critical steps owned by the Coordinator. Threads prefixes Desktop submissions with a short mode reminder and keeps the original web text. For direct Desktop input the Coordinator reads the mode from the brief. Clear pending and active work before switching the built-in Coordinator. Switching preserves permissions and review status.
 
 - `team.ts brief 0 OFFSET` pages through the full summary, with 12 open tasks, context names and pending notices per list. Follow `nextOffset` for these lists. `brief AFTER` uses the separate event cursor `next`. Task previews are capped at 160 characters. Fetch originals by ID for review.
 - Pipe the example below to `node apps/client/src/team.ts plan 0`. To replace the plan supply its current version in place of 0. The brief returns available steps in `plan.ready`. Each step names its owner, dependencies and criticality. Valid states are `pending`, `running`, `blocked`, `review` and `done`. Blocked and completed steps require `evidence`. The plan tracks progress. Tasks still require separate review. Read the brief after a restart and check interrupted work before retrying.

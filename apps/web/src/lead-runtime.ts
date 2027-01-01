@@ -1,0 +1,213 @@
+import {coordinate} from '../../../packages/coordinator/src/index.ts'
+import {failure,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
+import {readId,readText,WorkbenchError,type openWorkbench} from './workbench-store.ts'
+import type {createCliRunner} from './cli-tasks.ts'
+import {conflict,readConfig,type Input,type Lead,type LeadConfig,type LeadTurn} from './lead-store.ts'
+
+export type Accounts={
+  state:()=>{accounts:{provider:ProviderId;profileId:string;models:ModelInfo[];canInfer:boolean;status:string}[]}
+  provider:(id:ProviderId,profile:string)=>ModelProvider|undefined
+}
+type Active={id:string;stop:AbortController;partial:string;last:number}
+const pauseOn=new Set(['auth_invalid','auth_expired','auth_rejected','model_unavailable','rate_limited',
+  'subscription_sharing_usage_limit_exceeded','subscription_sharing_usage_unavailable','delivery_unknown',
+  'subscription_sharing_unsupported_capability','upstream_unavailable','credential_store_error'])
+
+// No network or member process is owned by an HTTP request. A single pump
+// claims turns after the bridge has acquired the workbench's exclusive socket.
+export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:ReturnType<typeof createCliRunner>,
+    accounts:Accounts,changed:()=>void) {
+  const {lead:data}=store
+  const orders=data.orders
+  const active=new Map<string,Active>()
+  let started=false,closed=false,scheduled=false
+  let revision=0
+  const notify=()=>{revision++;changed()}
+  function available(cfg:LeadConfig) {
+    const account=accounts.state().accounts.find(a=>a.provider===cfg.provider && a.profileId===cfg.profileId)
+    const model=account?.models.find(m=>m.id===cfg.model)
+    return account?.canInfer && account.status==='ready' && model &&
+      (cfg.effort==='default'||model.efforts?.includes(cfg.effort))?accounts.provider(cfg.provider,cfg.profileId):undefined
+  }
+  function check(project:string,p:Input) {
+    const lead=data.get(project)
+    if(!lead?.active || p.version!==lead.version) return conflict('请刷新主会话，确认项目、账号及设置后继续。')
+    return lead
+  }
+  function kick() {
+    if(closed || !started || scheduled) return
+    scheduled=true
+    setImmediate(()=>{
+      scheduled=false
+      if(!closed) pump()
+    })
+  }
+  async function run(lead:Lead,row:LeadTurn,provider:ModelProvider) {
+    const key=lead.projectId
+    const task={id:row.id,stop:new AbortController(),partial:'',last:0}
+    active.set(key,task)
+    notify()
+    const valid=()=>!closed && active.get(key)===task
+    try {
+      const result=await coordinate({
+        ...data.context(lead,row),profileId:lead.profileId,model:lead.model,effort:lead.effort,
+        conversationId:lead.conversation,provider,signal:task.stop.signal,
+        trace:t=>{if(valid()) data.trace(row.id,t)},
+        execute:commands=>{
+          if(!valid() || task.stop.signal.aborted) return []
+          const results=orders.execute(lead,row.id,commands)
+          notify()
+          kick()
+          return results
+        },
+        publish:text=>{
+          if(!valid()) return
+          task.partial=text
+          if(Date.now()-task.last>100 || !text) {task.last=Date.now();notify()}
+        }
+      })
+      if(!valid()) return
+      data.finish(row.id,result,'error' in result && pauseOn.has(result.error.code))
+    } catch {
+      if(valid()) {
+        const error=failure({},'delivery_unknown')
+        data.finish(row.id,{error},true)
+      }
+    } finally {
+      if(valid()) {active.delete(key);notify();kick()}
+    }
+  }
+  function pump() {
+    const leads=data.list().filter(l=>l.active)
+    if(!leads.length) return
+    let dirty=false
+    const ready:Lead[]=[]
+    for(const lead of leads) {
+      if(data.collect(lead)) dirty=true
+      if(data.pause(lead.conversation)) continue
+      const provider=available(lead)
+      if(!provider) continue
+      ready.push(lead)
+      if(active.has(lead.projectId)) continue
+      const row=data.claim(lead)
+      if(row) void run(lead,row,provider)
+    }
+    // Limit synchronous launch work, even if a large graph just became ready.
+    for(let i=0;i<6;i++) {
+      const {job,changed}=orders.take(ready)
+      if(changed) dirty=true
+      if(!job) break
+      let reason:string|undefined
+      try {cli.request(job.method,job.params)}
+      catch(e) {reason=e instanceof WorkbenchError?e.message:'成员启动未得到确认。'}
+      orders.settled(job.id,reason)
+      kick()
+    }
+    if(dirty) notify()
+  }
+  function act(p:Input) {
+    if(!started || closed) throw new WorkbenchError(503,'等待工作台取得运行权限。')
+    const requestId=readId(p.requestId,'请求编号')
+    const project=readId(p.projectId,'项目编号')
+    if(p.type==='configure') {
+      const cfg=readConfig(p.config)
+      if(!available(cfg)) return conflict('请先授权，并从该账号的可用清单选择模型和推理等级。')
+      return data.transact(requestId,p,()=>data.configure(project,p,cfg))
+    }
+    const lead=check(project,p)
+    // Existing review and CLI actions already own their transactions and
+    // idempotence checks. Bind them to the selected run, never caller IDs.
+    if(['archive','restore','resolve','review','state','revise'].includes(String(p.type))) {
+      const row=orders.expecting(lead,readId(p.id,'任务编号'))
+      const common={requestId,coordinatorId:lead.owner}
+      if(p.type==='review' || p.type==='revise') {
+        if(p.messageId!==row.messageId || p.taskVersion!==row.version || !row.taskId) return conflict('任务版本或执行轮次已更新。')
+        return store.brief.decide(p.type,{...common,taskId:row.taskId,version:row.version,messageId:row.messageId,
+          text:p.text,verdict:p.verdict})
+      }
+      if(p.type==='resolve' && row.state==='unknown' && p.confirm===true) {
+        return data.transact(requestId,p,()=>orders.resolve(lead,row.id))
+      }
+      if(!row.threadId || !row.messageId || p.messageId!==row.messageId) return conflict('请核对原始派发和成员。')
+      if(p.type==='archive' && (!row.verdict || row.stale || row.delivery!=='answered' || !orders.canArchive(lead,row))) {
+        return conflict('先核对该次交付，再归档成员。')
+      }
+      if(p.type!=='state' && p.confirm!==true) return conflict('请确认对当前成员执行此操作。')
+      const result=cli.request(String(p.type),{...common,threadId:row.threadId,messageId:row.messageId,state:p.state,reason:p.reason})
+      if(p.type==='archive') orders.fulfilled(row.id,'archive')
+      return result
+    }
+    return data.transact(requestId,p,()=>{
+      if(p.type==='send') return data.enqueue(lead,readText(p.text,'消息',32000))
+      if(p.type==='resume') {
+        if(!available(lead)) return conflict('请先重新连接并核对原账号。')
+        data.resume(lead.conversation)
+        return {id:lead.conversation}
+      }
+      if(p.type==='approve' && Array.isArray(p.ids)) {
+        return orders.approve(lead,p.ids.map(id=>readId(id,'派发建议')))
+      }
+      const id=readId(p.id,'记录编号')
+      if(p.type==='stop') {
+        const task=active.get(project)
+        if(task?.id===id) {
+          queueMicrotask(()=>{if(active.get(project)===task) task.stop.abort()})
+          return {id}
+        }
+        return data.withdraw(lead,id)
+      }
+      if(p.type==='retryTurn') {
+        const row=data.current(id)
+        if(!row || row.conversation!==lead.conversation || row.origin!=='user' ||
+          !['unknown','failed','cancelled'].includes(row.status) || p.confirm!==true) return conflict('请先检查已发任务，再主动重试。')
+        return data.enqueue(lead,row.input)
+      }
+      if(p.type==='dismiss') return orders.decideProposal(lead,id,readId(p.orderId,'原任务编号'),'dismissed')
+      if(p.type==='cancel') {
+        const row=orders.expecting(lead,id)
+        if(row.messageId && (row.messageId!==p.messageId || p.confirm!==true)) return conflict('请核对本次派发并确认停止。')
+        const result=row.messageId?cli.cancel({coordinatorId:lead.owner,messageId:row.messageId}):orders.withdraw(lead,id)
+        orders.fulfilled(row.id,'cancel')
+        return result
+      }
+      if(p.type==='priority') return orders.updatePriority(lead,id,Number(p.priority))
+      if(p.type==='retry' && p.confirm===true) return orders.retry(lead,id,readText(p.text,'重试说明',4000),p.messageId,p.taskVersion,p.newMember===true)
+      throw new WorkbenchError(400,'不支持的协调操作。')
+    })
+  }
+  return {
+    kick,
+    start() {
+      if(started || closed) return
+      data.recover()
+      started=true
+      kick()
+    },
+    action(input:unknown) {
+      if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查请求。')
+      const result=act(input as Input)
+      notify()
+      kick()
+      return result
+    },
+    revision:()=>revision,
+    view(project:string) {
+      const view=data.view(project)
+      if(!view) return
+      const {lead,turns,...details}=view
+      const task=active.get(project)
+      const hold=lead && data.pause(lead.conversation)
+      return {lead:lead?{...lead,connected:!!available(lead),hold}:null,coordination:{...details,
+        turns:turns.map(t=>t.id===task?.id?{...t,partial:task.partial,stopping:task.stop.signal.aborted}:t)}}
+    },
+    close() {
+      if(closed) return
+      closed=true
+      for(const task of active.values()) {
+        task.stop.abort()
+        data.finish(task.id,{error:failure({},'delivery_unknown')})
+      }
+      active.clear()
+    }
+  }
+}

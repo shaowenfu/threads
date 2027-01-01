@@ -1,4 +1,6 @@
 import {managedLeads} from './managed-lead.ts'
+import {createLeadRuntime} from './lead-runtime.ts'
+import {createModelAccounts} from './model-accounts.ts'
 import {browseDirectories,githubRepos,cloneRepo,normalizeRepo} from './project-sources.ts'
 import {codexCapabilities,codexRunner} from './codex-run.ts'
 import type {RunAgy} from '../../../packages/adapters/src/agy-run.ts'
@@ -26,6 +28,10 @@ const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/lead.js', ['lead.js','text/javascript; charset=utf-8']],
+  ['/lead.css', ['lead.css','text/css; charset=utf-8']],
+  ['/lead-setup.js', ['lead-setup.js','text/javascript; charset=utf-8']],
+  ['/lead-setup.css', ['lead-setup.css','text/css; charset=utf-8']],
   ['/projects.js', ['projects.js', 'text/javascript; charset=utf-8']],
   ['/panes.js', ['panes.js', 'text/javascript; charset=utf-8']],
   ['/rich.js', ['rich.js', 'text/javascript; charset=utf-8']],
@@ -115,7 +121,8 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
 }
 
 export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
-  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots, run=runClaude,agy?:RunAgy) {
+  socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots, run=runClaude,agy?:RunAgy,
+  models:typeof createModelAccounts=createModelAccounts) {
   const store = openWorkbench(home)
   const media = createMedia(socketPath,home)
   const subscribers = new Set<ServerResponse>()
@@ -127,9 +134,17 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   const changed = () => {
     media.invalidate()
     notifySubscribers('data: change\n\n')
+    coordinator?.kick()
   }
   let closed = false
+  let coordinator:ReturnType<typeof createLeadRuntime>|undefined
+  let accounts:ReturnType<typeof createModelAccounts>|undefined
+  let accountRevision=0
+  const modelAccounts=()=>accounts??=models(home,{changed:()=>{accountRevision++;changed()}})
   const cli = createCliRunner(store.cli,run,changed,agy,codexRunner(socketPath))
+  const runtime=coordinator=createLeadRuntime(store,cli,{
+    state:()=>accounts?.state()??{accounts:[]},provider:(id,profile)=>accounts?.provider(id,profile)
+  },changed)
   const leads=managedLeads(home,socketPath,store,cli,changed)
   const claude = createClaudeDesktop(store,changed,claudeRegistry)
   const readProgress = createChildActivityReader(activityRoots)
@@ -225,7 +240,16 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId,retrySpec(params),contextRef(params.context))
     if (result.changed) changed()
     return {messageId:result.id}
-  },changed,()=>{ store.cli.recover(); store.recoverSteers(); cli.drain(); changed() })
+  },changed,()=>{
+    store.cli.recover()
+    store.recoverSteers()
+    if (store.lead.list().some(l=>l.active)) {
+      try {modelAccounts()} catch { /* Keep queued tasks offline if registration storage is unavailable. */ }
+    }
+    runtime.start()
+    cli.drain()
+    changed()
+  })
   let checking = false
   const inFlight = new Set<string>()
   async function submitCoordinator(rpc:Call, d:Delivery, text:string,notice=false) {
@@ -393,6 +417,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     if (retry && coordinatorId && action.type==='sendThread') action.retry=retry
     const prior = store.receipt(request,coordinatorId)
     if (prior.id) return {id:prior.id,changed:false}
+    if(action.type==='sendCoordinator' && store.lead.get(action.projectId)?.active) {
+      throw new WorkbenchError(409,'项目已启用自建 Coordinator，请刷新后发送。')
+    }
     const active=clones.get(request.requestId)
     if(active) {
       if(active.fingerprint!==prior.fingerprint) throw new WorkbenchError(409,'该请求编号正在用于其他操作。')
@@ -442,7 +469,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       await dispatchChild(d,coordinatorId ? 'coordinator' : 'user',claudeSession)
       return result
     }
-    if (action.type==='sendMemberChat' || action.type==='withdrawMemberChat') {
+    if (action.type==='sendMemberChat' || action.type==='withdrawMemberChat' || action.type==='resolveMemberChat') {
       const receipt=store.action(request)
       cli.drain()
       return receipt
@@ -539,6 +566,23 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       if (path.startsWith('/api/')) {
         checkOrigin(request, origin)
       }
+      if(path==='/api/lead/accounts') {
+        if(request.method==='GET') return sendJson(response,200,modelAccounts().state())
+        if(request.method==='POST') {
+          const input=await readJson(request,response,2048)
+          return sendJson(response,200,await modelAccounts().execute(input))
+        }
+      }
+      if(request.method==='GET' && path.startsWith('/api/lead/login/')) {
+        const target=accounts?.takeLoginPath(path)
+        if(!target) throw new WorkbenchError(404,'本次登录链接已失效。')
+        response.writeHead(302,{Location:target})
+        return response.end()
+      }
+      if(request.method==='POST' && path==='/api/lead') {
+        const input=await readJson(request,response)
+        return sendJson(response,200,runtime.action(input))
+      }
       if (request.method==='GET' && path==='/api/directories') {
         const folder=new URL(request.url!,origin).searchParams.get('path')
         try {sendJson(response,200,await browseDirectories(folder??undefined))}
@@ -585,7 +629,9 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
             }
           }
         }
-        sendJson(response, 200, {...media.present(state),antigravityConnected:antigravity.connected()})
+        const visible=media.present(state)
+        sendJson(response, 200, {...visible,leadRevision:runtime.revision()+accountRevision,
+          projects:visible.projects.map(p=>({...p,...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
         return
       }
       if (request.method === 'GET' && /^\/api\/media\/[0-9a-f]{64}$/u.test(path)) {
@@ -627,6 +673,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   heartbeat.unref()
   server.once('close', () => {
     closed = true
+    runtime.close()
+    accounts?.close()
     leads.close()
     cli.close()
     claude.close()

@@ -1,0 +1,233 @@
+import {openLeadSetup} from './lead-setup.js'
+
+const agents={'claude-cli':'Claude Code','codex-cli':'Codex','agy-cli':'Antigravity'}
+const states={suggested:'待确认',queued:'排队中',starting:'正在派发',running:'执行中',review:'待验收',withdrawn:'已撤回',
+  cancelled:'已取消',cancelling:'停止中',unknown:'待核对',failed:'失败',accepted:'已验收',returned:'已退回',stale:'已过期',completed:'已完成'}
+const stateOf=r=>states[r.status]||'待核对'
+const html=value=>String(value??'').replace(/[&<>"']/gu,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])
+const control=(cmd,title,id='',primary=false)=>`<button type="button" class="lead-command${primary?' focus':''}" data-action="lead-${cmd}" data-id="${html(id)}">${html(title)}</button>`
+const providerName=id=>id==='openrouter'?'OpenRouter':'ChatGPT 订阅'
+
+export function setupProject(project,onSaved) {openLeadSetup({project,onSaved})}
+export const leadName=lead=>providerName(lead.provider)+' · '+lead.model+(lead.effort==='default'?'':' · '+lead.effort)
+
+// Turn input, status and output are separate rows. Agent bodies retain their
+// delivery IDs in the original timeline and never become a user bubble.
+export function projectRows(project) {
+  const c=project.coordination
+  if(!c) return
+  const changes=[]
+  const active=project.lead?.active && project.lead.conversation
+  for(const t of c.turns) {
+    const base={source:'lead',threadId:null,conversation:t.conversation,turnId:t.id,sessionName:t.model}
+    if(t.input) changes.push({...base,id:'user-'+t.id,kind:'prompt',text:t.input,createdAt:t.created})
+    const orders=c.orders.filter(o=>o.turnId===t.id)
+    const current=active===t.conversation
+    const currentOrder=o=>current && o.conversation===active &&
+      !c.orders.some(v=>v.key===o.key && v.conversation===o.conversation && v.revision>o.revision)
+    const rows=orders.map(o=>({...o,current:currentOrder(o)}))
+    const proposals=c.proposals.filter(p=>p.turnId===t.id).map(p=>{
+      const order=c.orders.find(o=>o.id===p.orderId)
+      return {...p,order,current:order && currentOrder(order)}
+    })
+    const events=t.events.map(e=>({...e,title:project.threads.find(v=>v.id===e.threadId)?.title}))
+    const showText=t.status==='completed' || t.status==='running' && t.partial
+    if(showText) changes.push({...base,id:'answer-'+t.id,kind:'reply',text:t.output||t.partial,createdAt:t.updated})
+    const data={status:t.status,stopping:t.stopping,origin:t.origin,error:t.error,current,orders:rows,events,proposals,
+      model:t.model,provider:t.provider,traces:t.traces}
+    changes.push({...base,id:'turn-'+t.id,kind:'coordination',text:'协调记录',createdAt:t.updated,detail:data})
+  }
+  project.messages=[...project.messages,...changes].sort((a,b)=>a.createdAt-b.createdAt)
+}
+export function centerRows(project,rows,showEarlier) {
+  if(!project.lead?.active || showEarlier) return rows
+  const c=project.coordination
+  const current=r=>r.conversation===project.lead.conversation
+  const relevant=new Set([...(c.noticeIds||[]),...c.orders.filter(current).map(r=>r.messageId).filter(Boolean),
+    ...c.turns.filter(current).flatMap(t=>t.events.map(e=>e.messageId))])
+  return rows.filter(m=>m.source==='lead' ? m.conversation===project.lead.conversation :
+    m.exchange && relevant.has(m.exchange.runId))
+}
+function evidence(project,e) {
+  const name=e.title||e.taskKey||'成员'
+  const id=e.kind==='notice'?e.messageId:'report-'+e.messageId
+  const note=project.messages.find(m=>m.id===id)
+  if (!note && !e.threadId) return ''
+  const action=`data-action="result" data-id="${html(project.id)}" data-child="${html(e.threadId)}" data-entry="${html(note?.exchange?.messageId??e.messageId)}"`
+  return `<button type="button" class="lead-trace" ${action}>${html(name)} ↗</button>`
+}
+function details(r) {
+  const j=r.job
+  const items=[['目标',j.goal],['边界',j.scope],['交付',j.deliverable],['验收',j.acceptance],
+    ['依赖',j.after.join(' · ')],['资料',j.context && j.context.name+' v'+j.context.version],['补充说明',r.supplement],
+    ['成员设置',j.member?'沿用原会话设置':(j.model || (j.agent==='claude-cli'?'sonnet':'默认模型'))+' · '+(j.effort || (j.agent==='claude-cli'?'medium':'默认等级'))],
+    ['启动设置',r.launchedModel && r.launchedModel+' · '+r.launchedEffort],
+    ['本次派发',r.messageId],['任务编号',r.taskId],['回执',r.id]]
+  return `<dl>${items.filter(([,v])=>v).map(([k,v])=>`<dt>${k}</dt><dd>${html(v)}</dd>`).join('')}</dl>`
+}
+function orderBlock(r,project) {
+  const j=r.job
+  const member=project.threads.find(t=>t.id===r.threadId)
+  const state=r.status
+  const ops=[]
+  if(r.current) {
+    if(state==='suggested') ops.push(control('approve','启动',r.id,true))
+    if(['suggested','queued'].includes(state)) ops.push(control('cancel','撤回',r.id),control('priority','优先级 '+r.priority,r.id))
+    if(state==='running') ops.push(control('cancel','停止',r.id))
+    if(state==='unknown') ops.push(control('resolve','核对中断',r.id))
+    const revised=state==='stale' && r.currentVersion!==r.version && r.currentAttempt===r.attempt && !['unknown','running'].includes(r.delivery)
+    if((revised||['failed','cancelled','returned','withdrawn'].includes(state)) && (!r.threadId || r.confirmed) && !r.archived) ops.push(control('retry',revised?'按 v'+r.currentVersion+' 重派':'重试',r.id))
+    if(r.threadId && !r.confirmed && !j.member && ['failed','cancelled'].includes(state)) ops.push(control('replace','改用新会话重试',r.id))
+    if(state==='review') ops.push(control('review','核验交付',r.id,true))
+    if(['review','returned','failed','cancelled'].includes(state) && r.taskId) ops.push(control('revise','修订要求',r.id))
+    if(member && state!=='running' && state!=='cancelling') {
+      const newest=project.coordination.orders.findLast(o=>o.threadId===r.threadId)
+      if(newest?.id===r.id) {
+        if(r.archived) ops.push(control('restore','恢复',r.id))
+        else {
+          ops.push(control('state','设置状态',r.id))
+          if(r.verdict && !r.stale) ops.push(control('archive','归档',r.id))
+        }
+      }
+    }
+  }
+  const stateLabel=r.archived?'已归档':stateOf(r)
+  return `<section class="lead-task" data-order="${html(r.id)}">
+    <div class="lead-task-head">
+      <strong>${html(j.title)}</strong><span data-status="${html(state)}">${stateLabel}</span>
+    </div>
+    <div class="lead-task-meta">
+      ${html(agents[j.agent])} · ${j.mode==='workspace'?'独立工作副本':'文本评审'}${r.attempt?' · 第 '+r.attempt+' 次':''}
+      ${r.version?' · v'+r.version:''}${member?` · <button type="button" data-action="thread" data-id="${html(member.id)}">进入成员对话 ↗</button>`:''}
+      ${r.taskId?`<button type="button" data-action="brief-task" data-id="${html(r.taskId)}">任务与交付</button>`:''}
+    </div>
+    ${r.reason||r.error?`<p class="lead-reason">${html(r.error||r.reason)}</p>`:''}
+    <div class="lead-task-actions">
+      <details data-record="${html(r.id)}"><summary>派单详情</summary>${details(r)}</details>
+      ${ops.join('')}
+    </div>
+  </section>`
+}
+function proposal(p) {
+  const row=p.order
+  const archive=p.action==='archive'
+  const label='建议'+(archive?'归档':'停止')+'「'+html(row?.job.title||'原任务')+'」'
+  const reason=html(p.reason)
+  const canAct=archive?row?.verdict && !row.archived && !row.stale:['suggested','queued','running'].includes(row?.status)
+  if(p.status!=='suggested'||!p.current) {
+    const state=p.status==='approved'?'已同意':p.status==='dismissed'?'已忽略':'已过期'
+    return `<details data-record="${html(p.id)}"><summary>${label} · ${state}</summary>${reason}</details>`
+  }
+  return `<p class="lead-suggestion">${label} · ${reason}
+    ${canAct?control(p.action,archive?'归档':row.messageId?'停止':'撤回',p.orderId):'请先核对任务状态'}
+    ${control('dismiss','忽略',p.id)}</p>`
+}
+function trace(t) {
+  if(!t.traces.length) return ''
+  const format=key=>{
+    if(!t.traces.every(x=>Number.isFinite(x.usage?.[key]))) return '未提供'
+    return t.traces.reduce((s,x)=>s+x.usage[key],0).toLocaleString('zh-CN',{maximumFractionDigits:8})
+  }
+  return `<details class="lead-runs" data-record="calls"><summary>${html(t.model)} · ${t.traces.length} 次请求</summary>
+    <p>${providerName(t.provider)} · 输入 ${format('inputTokens')} · 输出 ${format('outputTokens')} · 报告费用 ${format('cost')}</p>
+    ${t.traces.map(x=>`<p>${html(x.model)} ${html(x.tools?.map(tool=>tool.name).join(' · '))} <code>${html(x.responseId||x.requestId)}</code></p>`).join('')}
+  </details>`
+}
+export function coordinationEntry(m,project) {
+  const article=document.createElement('article')
+  article.dataset.entry=m.id
+  article.className='lead-record'
+  const t=m.detail
+  const suggestions=t.orders.filter(r=>r.current && r.status==='suggested')
+  const waiting=t.status==='queued',active=t.status==='running'
+  const label=t.origin==='reports'?'汇总成员回报':'Coordinator'
+  const state=t.status==='completed'?'':t.stopping?'停止中':active?'正在处理':stateOf(t)
+  const op=waiting?'撤回':'停止'
+  article.innerHTML=`<div class="lead-info">
+    ${state?`<span role="status" data-status="${html(t.status)}">${label} · ${state}</span>`:''}
+    ${t.current && !t.stopping && (waiting||active)?control('stop',op,m.turnId):''}
+    ${t.error?`<span class="lead-warning">${html(t.error.message)}</span>`:''}
+    ${t.current && t.origin==='user' && ['failed','cancelled','unknown'].includes(t.status)?control('retryTurn','重新提问',m.turnId):''}
+    ${t.events.length?`<span>依据</span> ${t.events.map(e=>evidence(project,e)).join('')}`:''}
+    ${trace(t)}
+    </div>
+    ${suggestions.length>1?`<div class="lead-start"><strong>建议 ${suggestions.length} 项工作</strong>${control('all','全部启动',m.turnId,true)}</div>`:''}
+    ${t.orders.map(r=>orderBlock(r,project)).join('')}
+    ${t.proposals.map(proposal).join('')}`
+  for(const section of article.querySelectorAll('details')) {
+    const key='draft:'+project.id+':details:'+m.id+':'+section.dataset.record
+    section.open=!!sessionStorage.getItem(key)
+    section.ontoggle=()=>{if(section.open) sessionStorage.setItem(key,'1');else sessionStorage.removeItem(key)}
+  }
+  return article
+}
+
+export function leadBar(root,project,earlier) {
+  const l=project.lead
+  const bar=document.createElement('div')
+  bar.className='lead-bar'
+  if(!l?.active) bar.innerHTML=control('setup',l?'模型设置':'自建 Coordinator')
+  else {
+    const pending=project.coordination.turns.filter(t=>t.status==='queued').length
+    const count=project.coordination.orders.filter(t=>t.conversation===l.conversation && t.status==='suggested').length
+    const held=l.hold || !l.connected
+    const note=held?(l.connected?'队列已暂停':'请重新连接原账号'):pending?pending+' 轮排队':count?count+' 项待确认':''
+    bar.innerHTML=`${note?`<span class="lead-indicator" title="${html(l.hold||note)}">${html(note)}</span>`:''}
+      ${held && l.connected?control('resume','继续队列'):''}${control('history',earlier?'本次对话':'全部历史')}${control('setup','模型设置')}`
+  }
+  if(root.innerHTML!==bar.innerHTML) root.replaceChildren(...bar.childNodes)
+}
+export function handleLead(action,id,project,{dialog,send,setup,history}) {
+  if(action==='setup') return setup()
+  if(action==='history') return history()
+  if(action==='resume') return send('resume',{})
+  if(action==='stop') return send('stop',{id})
+  if(action==='retryTurn') return dialog('重新提问','<p>会发起新一轮模型请求。已派出的任务会保留，请先核对结果，避免重复执行。</p>','重新提问',()=>send('retryTurn',{id,confirm:true}))
+  const c=project.coordination
+  if(action==='dismiss') return send('dismiss',{id,orderId:c.proposals.find(p=>p.id===id)?.orderId})
+  const r=c.orders.find(v=>v.id===id)
+  if(action==='approve' || action==='all') {
+    const rows=(action==='approve'?[r]:c.orders.filter(o=>o.turnId===id && o.state==='suggested')).filter(Boolean)
+    if(!rows.length) throw Error('建议已经更新。')
+    const launch=()=>send('approve',{ids:rows.map(v=>v.id)})
+    if(rows.some(o=>o.job.mode==='workspace'||o.job.context)) {
+      return dialog('确认派发',`<p>以下成员将按各自的权限接收任务，可能使用模型额度。开发任务可读取提交快照，在隔离副本写文件、执行测试，合并仍需人工核对。</p>${rows.map(o=>`<p><strong>${html(o.job.title)}</strong> · ${html(agents[o.job.agent])} · ${o.job.mode==='workspace'?'开发':'文本评审'}${o.job.context?' · '+html(o.job.context.name)+' v'+o.job.context.version:''}</p>`).join('')}`,'确认派发',launch)
+    }
+    return launch()
+  }
+  if(!r) throw Error('找不到这次派发。')
+  const ids={id,messageId:r.messageId,taskVersion:r.currentVersion??r.version}
+  const op=(type,fields={})=>send(type,{...ids,...fields})
+  if(action==='cancel' && !r.messageId) return op('cancel')
+  const body=`<p><strong>${html(r.job.title)}</strong> · ${html(stateOf(r))}</p>`
+  if(action==='review') {
+    const reply=project.messages.find(m=>m.id==='report-'+r.messageId)
+    return dialog('核验交付',body+`<p>${html(r.job.acceptance)}</p>
+      <details><summary>成员原始回报</summary><div class="lead-original">${html(reply?.text||'暂无正文')}</div></details>
+      ${r.job.mode==='workspace'?'<p>请在成员会话检查文件差异和测试。验收不会合并文件。</p>':''}
+      <label>结论<select name="verdict" required><option value="">选择核验结果</option><option value="accept">通过</option><option value="return">退回</option></select></label>
+      <label>核对依据<textarea name="text" required maxlength="4000" placeholder="已核对的结果、缺口或复验步骤"></textarea></label>`,'记录结论',data=>op('review',data))
+  }
+  if(action==='state') return dialog('成员状态',body+`<label>状态<select name="state">
+      <option value="idle">空闲</option><option value="waiting_user">等待用户</option><option value="waiting_peer">等待协作</option>
+      <option value="blocked">阻塞</option></select></label><label>等待或阻塞原因<input name="reason" maxlength="240"></label>`,'保存',data=>op('state',data))
+  if(action==='priority') return dialog('排队优先级',body+`<label>优先级<select name="priority">
+    ${[0,1,2,3].map(n=>`<option value="${n}" ${n===r.priority?'selected':''}>${['低','普通','高','紧急'][n]}</option>`).join('')}
+    </select></label>`,'保存',data=>op('priority',data))
+  if(action==='revise') return dialog('修订任务要求',body+`<p>原交付会标记为过期。修订只记录新版本，核对后再派发。</p><label>完整新要求<textarea name="text" required maxlength="30000"></textarea></label>`,'保存版本',data=>op('revise',data))
+  if(action==='retry'||action==='replace') {
+    const replace=action==='replace'
+    const info=replace?'原会话未确认身份。请先确认没有重复执行风险。保留原记录，用同一类 Agent 新建会话，重新发送任务，可能使用额度。':
+      r.threadId||r.job.member?'沿用原成员，保留上次交付。':'原任务未启动，将按已核对的派单详情执行。'
+    return dialog('重新派发',body+`<p>${info}</p><label>补充说明<textarea name="text" required maxlength="4000">${html(r.supplement||'按当前要求重新检查并交付。')}</textarea></label>`,
+      '确认重试',data=>op('retry',{...data,confirm:true,newMember:replace}))
+  }
+  const options={
+    cancel:['停止任务','将请求成员停止本次执行。若未收到确认，状态会保留为待核对。'],
+    resolve:['核对中断','请先在原会话核对是否已执行。确认后结束等待，不会自动重发。'],
+    archive:['归档成员','只归档 Threads 中的记录，保留原生会话和证据。'],
+    restore:['恢复成员','恢复原成员记录，本次操作不会发送消息。']
+  }
+  const [title,info]=options[action]
+  return dialog(title,body+'<p>'+info+'</p>','确认',()=>op(action,{confirm:true}))
+}

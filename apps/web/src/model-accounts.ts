@@ -1,4 +1,5 @@
-import {randomUUID} from 'node:crypto'
+import {createHmac,randomUUID} from 'node:crypto'
+import {realpathSync} from 'node:fs'
 import {createThreadsOAuth, type ThreadsOAuthOptions} from '../../../packages/adapters/src/threads-oauth.ts'
 import {CodexSubscriptionProvider, OpenRouterProvider} from '../../../packages/adapters/src/responses-provider.ts'
 import {
@@ -9,6 +10,17 @@ import {WorkbenchError} from './workbench-store.ts'
 
 type Options = Pick<ThreadsOAuthOptions,'fetch'|'now'|'timeoutMs'|'requestTimeoutMs'> & {changed?: () => void}
 type Status = 'disconnected'|'loading'|'ready'|'error'
+
+// Re-entering the exact same API key can reconnect its offline queue. Only
+// the opaque, workbench-specific UUID is a project setting. A different key
+// must never silently inherit the previous model's conversation or work.
+function routerProfile(home:string,key:string) {
+  const bytes=createHmac('sha256',key).update('Threads/OpenRouter/v1\0'+realpathSync(home)).digest()
+  bytes[6]=(bytes[6]&15)|128
+  bytes[8]=(bytes[8]&63)|128
+  const hex=bytes.subarray(0,16).toString('hex')
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-')
+}
 type Account = {
   provider: ProviderId; profileId: string; status: Status; models: ModelInfo[]; error?: string
   key?: string; catalogSecret?: string; stop: AbortController; loading?: Promise<void>; client: ModelProvider
@@ -244,7 +256,7 @@ export function createModelAccounts(home:string, options:Options = {}) {
         throw new WorkbenchError(400,'请输入有效的 OpenRouter 密钥。')
       }
       const existing = [...accounts.values()].find(a => a.key === key)
-      const account = existing ?? add('openrouter',randomUUID(),key)
+      const account = existing ?? add('openrouter',routerProfile(home,key),key)
       try {
         if (account.status !== 'ready') await refresh(account)
         return {profileId:account.profileId}

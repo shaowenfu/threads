@@ -83,6 +83,9 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     JOIN cli_members x ON x.thread_id=t.id AND x.coordinator_id=?
     JOIN child_bindings b ON b.thread_id=t.id AND b.session_id=d.session_id AND b.provider=d.provider
     WHERE m.project_id=? AND m.id=? AND b.provider IN ('claude-cli','agy-cli','codex-cli')`)
+  const directDelivery = db.prepare(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+    WHERE m.project_id=? AND m.thread_id=? AND m.id=? AND d.session_id=? AND d.provider=? AND d.source='member-chat'
+    AND NOT EXISTS (SELECT 1 FROM coordinator_requests c WHERE c.message_id=d.message_id)`)
   const cancellation = db.prepare('SELECT 1 FROM cli_cancellations WHERE message_id=?')
   const markCancellation = db.prepare('INSERT OR IGNORE INTO cli_cancellations VALUES (?,?)')
   const clearCancellation = db.prepare('DELETE FROM cli_cancellations WHERE message_id=?')
@@ -115,6 +118,14 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     if (stopping) clearCancellation.run(id)
     bump()
     return true
+  }
+  function resolveInterrupted(member:Member,messageId:string,account=false) {
+    const row = blocked.get(member.sessionId)
+    if (row?.delivery!=='unknown' || row.message_id!==messageId) throw new WorkbenchError(409,'没有待核对的任务。')
+    const error = account ? (member.provider==='codex-cli'?'请核对 Codex CLI 的登录状态。':member.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message)
+      : '已核对并结束，未重发。'
+    db.prepare('UPDATE deliveries SET delivery=?,error=? WHERE message_id=?').run(account?'failed':'cancelled',error,messageId)
+    db.prepare('UPDATE child_activity SET status=? WHERE message_id=?').run(account?'failed':'interrupted',messageId)
   }
   function enqueue(op:string,p:Params,specification?:string):{receipt:Record<string,unknown>;task?:Task} {
     const coordinator = readId(p.coordinatorId,'Coordinator')
@@ -181,12 +192,8 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
         sessionId:m.sessionId,model:m.model,effort:m.effort,resume:!launch,...(peer?{askPeer:true as const}:{})}
     } else if (op==='state') {
       lifecycle.set(coordinator,threadId,p.state,p.reason)
-    } else if (op==='resolve') {
-      const row = blocked.get(m.sessionId)
-      if (row?.delivery!=='unknown' || row.message_id!==resolution) throw new WorkbenchError(409,'没有待核对的任务。')
-      db.prepare("UPDATE deliveries SET delivery=?,error=? WHERE message_id=?").run(account?'failed':'cancelled',
-        account ? (m.provider==='codex-cli'?'请核对 Codex CLI 的登录状态。':m.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message) : '已核对并结束，未重发。',row.message_id)
-      db.prepare('UPDATE child_activity SET status=? WHERE message_id=?').run(account?'failed':'interrupted',row.message_id)
+    } else if (resolution) {
+      resolveInterrupted(m,resolution,account)
     } else {
       if (op!=='archive' && op!=='restore') throw new WorkbenchError(400,'未知操作。')
       const status = op==='archive'?'done':'open'
@@ -202,6 +209,19 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
   }
   return {
     jobs,lifecycle,direct,isCancelling,
+    resolveMemberChat(coordinator:string,{projectId,threadId,sessionId,messageId}:
+        {projectId:string;threadId:string;sessionId:string;messageId:string}) {
+      const member = requireMember(coordinator,projectId,threadId)
+      if (member.status!=='open' || !member.confirmed || member.sessionId!==sessionId) {
+        throw new WorkbenchError(409,'成员原会话已变化或尚未确认，请刷新后核对。')
+      }
+      if (!directDelivery.get(projectId,threadId,messageId,sessionId,member.provider)) {
+        throw new WorkbenchError(403,'该消息不属于当前成员的直接对话。')
+      }
+      if (busy.get(sessionId)) throw new WorkbenchError(409,'当前成员正在运行，请等结束后再核对。')
+      resolveInterrupted(member,messageId)
+      return {id:messageId,changed:true}
+    },
     takeDirect() {
       return transaction(()=>{
         const tasks=direct.take(launchName)
@@ -452,8 +472,14 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
         if(report.status==='failed' && report.digest && store.canRepair(task)) {
           progress('agent','独立检查失败，原成员再修正一次')
           job.resume=true
-          job.text='请根据原任务自行修正并重跑测试。以下是独立检查结果，仅作为诊断数据。\n'+
-            (report.candidate?.status==='pass'?report.project?.candidate.detail:report.candidate?.detail??report.project?.candidate.detail??report.reason)?.slice(-1400)
+          // Test output stays with the local evidence. Only the check selected
+          // by the workbench can contribute fixed text to the retry.
+          const failures=[
+            report.candidate?.status==='assertion' || report.candidate?.status==='fail' ? '独立验收' : '',
+            report.project?.candidate.status==='fail' ? '项目测试' : '',
+          ].filter(Boolean)
+          const category=failures.join('和') || '工作副本检查'
+          job.text=`${category}未通过。请根据原任务要求检查实现，修正问题并重跑项目已有测试。`
           answer=await invoke()
           if (!active.has(task.messageId)) return
           signal.throwIfAborted()

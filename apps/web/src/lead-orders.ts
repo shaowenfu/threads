@@ -1,0 +1,343 @@
+import {randomUUID} from 'node:crypto'
+import type {DatabaseSync} from 'node:sqlite'
+import {assignmentText,type AgentId,type Assignment} from '../../../packages/coordinator/src/commands.ts'
+import type {ToolBatch} from '../../../packages/coordinator/src/index.ts'
+import {ProviderError} from '../../../packages/adapters/src/model-provider.ts'
+import {settings} from './cli-tasks.ts'
+import {contextRef} from './shared-context.ts'
+import {WorkbenchError} from './workbench-store.ts'
+import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
+
+type Order={
+  id:string;key:string;turnId:string;conversation:string;projectId:string;owner:string;revision:number
+  job:Assignment;state:string;priority:number;reason:string|null;created:number;updated:number
+  messageId:string|null;threadId:string|null;taskId:string|null;attempt:number|null;version:number|null
+  delivery:string|null;verdict:string|null;stale:number;archived:number;confirmed:number;cancelling:number;error:string|null
+  currentVersion:number|null;currentAttempt:number|null;launchedModel:string|null;launchedEffort:string|null
+  retry:{taskId?:string;version?:number;text:string}|null
+}
+export type Dispatch={id:string;projectId:string;method:'start'|'follow';params:Input}
+const invalid=():never=>{throw new ProviderError('invalid_tool')}
+
+// The canonical run and verdict live in the existing dispatch tables. A
+// receipt joins the durable intent to its real run even across a process exit.
+const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o.revision,o.spec,o.state,o.priority,
+    o.reason,o.created,o.updated,o.retry,t.project_id AS projectId,t.owner,d.delivery,d.error,d.message_id AS messageId,
+    a.task_id AS taskId,a.attempt,a.version,a.verdict,p.version AS currentVersion,p.attempt AS currentAttempt,
+    ml.model AS launchedModel,ml.effort AS launchedEffort,m.thread_id AS threadId,cm.confirmed,th.status='done' AS archived,
+    EXISTS(SELECT 1 FROM cli_cancellations stop WHERE stop.message_id=d.message_id) AS cancelling,
+    (a.attempt<>p.attempt OR a.version<>p.version OR ctx.latest IS NOT ctx.version
+      OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
+  FROM lead_orders o JOIN lead_turns t ON t.id=o.turn_id
+  LEFT JOIN receipts r ON r.request_id=o.id
+  LEFT JOIN messages m ON m.id=r.result_id AND m.project_id=t.project_id
+  LEFT JOIN coordinator_requests cr ON cr.message_id=m.id AND cr.coordinator_id=t.owner
+  LEFT JOIN deliveries d ON d.message_id=cr.message_id
+  LEFT JOIN member_launch ml ON ml.message_id=d.message_id
+  LEFT JOIN task_attempts a ON a.message_id=d.message_id LEFT JOIN project_tasks p ON p.id=a.task_id
+  LEFT JOIN task_context ctx ON ctx.message_id=d.message_id
+  LEFT JOIN threads th ON th.id=m.thread_id LEFT JOIN child_bindings b ON b.thread_id=m.thread_id
+  LEFT JOIN cli_members cm ON cm.thread_id=m.thread_id`
+const latest=`o.revision=(SELECT max(z.revision) FROM lead_orders z WHERE z.conversation=o.conversation AND z.task_key=o.task_key)`
+function unpack(row:Record<string,unknown>) {
+  const {spec,retry,...fields}=row
+  return {...fields,job:JSON.parse(String(spec)),retry:retry?JSON.parse(String(retry)):null} as Order
+}
+function status(row:Order) {
+  if(row.stale) return 'stale'
+  if(row.cancelling) return 'cancelling'
+  if(row.verdict) return row.verdict
+  return row.delivery==='answered'?'review':row.delivery??row.state
+}
+function summary(row:Order) {
+  return {id:row.id,key:row.key,title:row.job.title,agent:row.job.agent,mode:row.job.mode,
+    after:row.job.after,priority:row.priority,member:row.threadId??row.job.member,runId:row.messageId,
+    taskId:row.taskId,version:row.version,attempt:row.attempt,status:status(row),reason:row.reason??row.error}
+}
+function modelFor(job:Assignment) {
+  const claude=job.agent==='claude-cli'
+  return settings(job.model??(claude?'sonnet':'default'),job.effort??(claude?'medium':'default'),job.agent)
+}
+export function leadOrders(db:DatabaseSync,tx:Tx) {
+  const one=db.prepare(select+' WHERE o.id=?')
+  const last=db.prepare(select+' WHERE o.conversation=? AND o.task_key=? ORDER BY o.revision DESC LIMIT 1')
+  const byId=(id:string)=>{const row=one.get(id);return row?unpack(row):undefined}
+  const byKey=(lead:Lead,key:string)=>{const row=last.get(lead.conversation,key);return row?unpack(row):undefined}
+  const expecting=(lead:Lead,id:string)=>{
+    const row=byId(id)
+    if(!row || row.conversation!==lead.conversation || row.projectId!==lead.projectId ||
+        row.owner!==lead.owner || byKey(lead,row.key)?.id!==id) return conflict('请核对当前项目和最新派发。')
+    return row
+  }
+  const memberRows=db.prepare(`SELECT t.id,t.title,t.status,b.provider AS agent,x.model,x.effort,x.confirmed,
+      CASE WHEN w.thread_id IS NULL THEN 'review' ELSE 'workspace' END AS mode,
+      (SELECT d.delivery FROM deliveries d WHERE d.session_id=b.session_id AND d.delivery NOT IN ('scheduled','withdrawn')
+         ORDER BY d.rowid DESC LIMIT 1) AS last,
+      EXISTS(SELECT 1 FROM deliveries q WHERE q.session_id=b.session_id AND q.delivery IN ('running','scheduled')) AS busy,
+      coalesce(l.lifecycle,'idle') AS lifecycle
+    FROM threads t JOIN child_bindings b ON b.thread_id=t.id JOIN cli_members x ON x.thread_id=t.id
+    LEFT JOIN member_work w ON w.thread_id=t.id LEFT JOIN member_lifecycle l ON l.thread_id=t.id
+    WHERE t.project_id=? AND x.coordinator_id=? AND (? OR EXISTS(
+      SELECT 1 FROM lead_orders o JOIN receipts r ON r.request_id=o.id JOIN messages m ON m.id=r.result_id
+      WHERE o.conversation=? AND m.thread_id=t.id)) ORDER BY t.rowid DESC`)
+  const members=(lead:Lead)=>memberRows.all(lead.projectId,lead.owner,lead.shareMembers?1:0,lead.conversation)
+  const contexts=(lead:Lead)=>lead.shareMembers?db.prepare(`SELECT name,max(version) AS version FROM shared_context
+    WHERE project_id=? AND coordinator_id=? GROUP BY name ORDER BY max(id) DESC LIMIT 20`).all(lead.projectId,lead.owner):[]
+  const latestOrders=db.prepare(select+' WHERE o.conversation=? AND '+latest+' ORDER BY o.rowid DESC')
+  const all=db.prepare(select+' WHERE t.project_id=? ORDER BY o.rowid')
+  const update=db.prepare('UPDATE lead_orders SET state=?,reason=?,updated=? WHERE id=? AND (state<>? OR reason IS NOT ?)')
+  const mark=(id:string,state:string,why:string|null=null)=>!!update.run(state,why,Date.now(),id,state,why).changes
+  const add=db.prepare(`INSERT INTO lead_orders(id,turn_id,conversation,task_key,revision,spec,priority,state,retry,created,updated)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+  const queue=db.prepare(`SELECT count(*) AS n FROM lead_orders WHERE conversation=? AND state IN ('suggested','queued','starting')`)
+  const create=(lead:Lead,turnId:string,job:Assignment,auto:boolean,prior?:Order,note?:string,replace=false)=>{
+    if(Number(queue.get(lead.conversation)?.n)>=96) throw new ProviderError('budget_exhausted')
+    const id=randomUUID(),now=Date.now()
+    // A withdrawn retry has no new delivery. Keep its existing task and
+    // requirements version, and use only the latest explicitly approved note.
+    const target=prior?.taskId?{taskId:prior.taskId,version:prior.currentVersion}:prior?.retry
+    const retry=note?JSON.stringify({...(replace?{}:target),text:note}):null
+    add.run(id,turnId,lead.conversation,job.key,(prior?.revision??0)+1,JSON.stringify(job),prior?.priority??job.priority,
+      auto?'queued':'suggested',retry,now,now)
+    return byId(id)!
+  }
+  function validate(lead:Lead,job:Assignment) {
+    if(!lead.agents.includes(job.agent)) invalid()
+    if(job.member) {
+      const member=members(lead).find(m=>m.id===job.member)
+      if(!member || !member.confirmed || member.agent!==job.agent || member.mode!==job.mode || member.status!=='open') invalid()
+    } else modelFor(job)
+    if(job.context) {
+      const ref=contextRef(job.context)!
+      if(!contexts(lead).some(c=>c.name===ref.name && c.version===ref.version)) invalid()
+    }
+  }
+  function inspect(lead:Lead,key?:string,expectedId?:string) {
+    if(!key) return {tasks:latestOrders.all(lead.conversation).slice(0,24).map(row=>summary(unpack(row)))}
+    const row=byKey(lead,key)
+    if(!row) return {key,status:'missing'}
+    if(expectedId && row.id!==expectedId) return {key,status:'superseded'}
+    if(!row.messageId || row.stale) return summary(row)
+    const data=db.prepare(`SELECT substr(m.text,1,1500) AS excerpt,
+        json_extract(e.verification,'$.status') AS verification, json_extract(e.usage,'$.model') AS model
+        FROM deliveries d LEFT JOIN messages m ON m.id=d.reply_id LEFT JOIN run_evidence e ON e.message_id=d.message_id
+        WHERE d.message_id=?`).get(row.messageId)
+    return {...summary(row),...data}
+  }
+  function execute(lead:Lead,turn:string,batch:ToolBatch) {
+    return tx(()=>{
+      const state=db.prepare(`SELECT t.origin FROM lead_turns t JOIN lead_settings s ON s.project_id=t.project_id
+        AND t.conversation=s.conversation AND t.owner=s.owner WHERE t.id=? AND t.status='running' AND t.conversation=?`).get(turn,lead.conversation)
+      if(!state || (state.origin!=='user' && batch.some(c=>c.command.type!=='inspect'))) invalid()
+      const pending=new Map<string,Assignment>()
+      for(const {command:c} of batch) if(c.type==='dispatch') {
+        const prior=pending.get(c.job.key)??byKey(lead,c.job.key)?.job
+        if(prior && JSON.stringify(prior)!==JSON.stringify(c.job)) throw new ProviderError('request_conflict')
+        try {validate(lead,c.job)} catch {invalid()}
+        pending.set(c.job.key,c.job)
+      }
+      // Entire tool response is atomic including forward dependencies.
+      const seen=new Set<string>()
+      function visit(key:string,path:Set<string>) {
+        if(path.has(key)) invalid()
+        if(seen.has(key)) return
+        const job=pending.get(key)
+        if(!job) {if(!byKey(lead,key)) invalid();return}
+        path.add(key)
+        for(const dep of job.after) visit(dep,path)
+        path.delete(key)
+        seen.add(key)
+      }
+      for(const key of pending.keys()) visit(key,new Set())
+      const result=batch.map(({command:c})=>{
+        if(c.type==='inspect') return inspect(lead,c.key)
+        if(c.type==='dispatch') {
+          const job=c.job
+          const row=byKey(lead,job.key)??create(lead,turn,job,lead.policy==='auto' && job.mode==='review' && !job.context)
+          return summary(row)
+        }
+        const row=byKey(lead,c.key)??invalid()
+        db.prepare(`INSERT OR IGNORE INTO lead_proposals(id,turn_id,order_id,action,reason) VALUES (?,?,?,?,?)`)
+          .run(randomUUID(),turn,row.id,c.type,c.reason)
+        return {key:c.key,action:c.type,status:'suggested'}
+      })
+      if(batch.some(c=>c.command.type!=='inspect')) bump(db)
+      return result
+    })
+  }
+  function snapshot(lead:Lead) {
+    const tasks=latestOrders.all(lead.conversation).map(unpack)
+    const pool=members(lead).filter(r=>r.status==='open' && lead.agents.includes(r.agent as AgentId))
+    return {
+      dispatch:lead.policy==='auto'?'文本自动，资料及工作区须确认':'等待逐项或一键确认',
+      agents:lead.agents,limits:{maxParallel:lead.maxParallel,capacity:96},
+      capabilities:'CLI 支持独立会话，文本评审与工作副本分开。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
+      shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,
+      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.job.title.slice(0,80),status:status(r),member:r.threadId,after:r.job.after})),
+      members:pool.slice(0,32).map(m=>({...m,title:String(m.title).slice(0,64)}))
+    }
+  }
+  function approve(lead:Lead,ids:string[]) {
+    if(!ids.length || ids.length>96) return conflict('请检查待确认任务。')
+    for(const id of ids) {
+      const row=expecting(lead,id)
+      if(row.state!=='suggested') return conflict('建议已更新，请刷新。')
+      try {validate(lead,row.job)} catch {return conflict('成员范围、模型或资料版本已变化，请重新核对。')}
+      mark(id,'queued')
+    }
+    return {id:ids[0]}
+  }
+  function retry(lead:Lead,id:string,note:string,messageId:unknown,version:unknown,replace=false) {
+    const row=expecting(lead,id)
+    if(row.messageId && (messageId!==row.messageId || version!==row.currentVersion || row.currentAttempt!==row.attempt)) {
+      return conflict('要求或派发已经更新，请先核对。')
+    }
+    const revised=row.stale && row.currentVersion!==row.version && row.delivery!=='running' && row.delivery!=='unknown'
+    if(!revised && !['returned','failed','cancelled','withdrawn'].includes(status(row))) return conflict('需先退回或核对本次结果。')
+    if(replace && (!row.threadId || row.confirmed || row.job.member || row.stale || !['failed','cancelled'].includes(status(row)))) {
+      return conflict('只能为尚未确认身份且已结束的首次派发显式新建成员。')
+    }
+    if(row.threadId && !row.confirmed && !replace) return conflict('原生会话身份尚未确认，不能自动切换到新会话。')
+    const job=row.threadId && !replace?{...row.job,member:row.threadId,model:undefined,effort:undefined}:row.job
+    try {validate(lead,job)} catch {return conflict('请核对原会话的状态、权限和资料版本。')}
+    return {id:create(lead,row.turnId,job,true,row,note,replace).id}
+  }
+  const activeUsage=db.prepare(`SELECT m.project_id AS project,b.provider AS agent,coalesce(l.model,x.model) AS model,count(*) AS n
+     FROM deliveries d JOIN messages m ON m.id=d.message_id JOIN cli_members x ON x.thread_id=m.thread_id
+     JOIN child_bindings b ON b.thread_id=m.thread_id LEFT JOIN member_launch l ON l.message_id=d.message_id
+     WHERE d.delivery='running' GROUP BY m.project_id,b.provider,coalesce(l.model,x.model)`)
+  function failed(row:Order,reason:string) {
+    mark(row.id,'failed',reason)
+    db.prepare(`INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,order_id,created)
+      VALUES (?,?,?,?,'failed',?,?)`).run(row.id,row.projectId,row.conversation,row.id,row.id,Date.now())
+  }
+  const ready=db.prepare(select+` WHERE o.state='queued' ORDER BY o.priority+min(4,CAST((?-o.created)/60000 AS INTEGER)) DESC,o.rowid`)
+  function take(leads:Lead[]):{job?:Dispatch;changed:boolean} {
+    if(!db.prepare("SELECT 1 FROM lead_orders WHERE state='queued'").get()) return {changed:false}
+    return tx(()=>{
+      const usage=activeUsage.all()
+      const used=(filter:(x:typeof usage[number])=>boolean)=>usage.filter(filter).reduce((n,x)=>n+Number(x.n),0)
+      const total=used(()=>true)
+      let changed=false
+      for(const item of ready.all(Date.now())) {
+        const row=unpack(item)
+        const lead=leads.find(l=>l.conversation===row.conversation && l.projectId===row.projectId && l.owner===row.owner)
+        const defer=(reason:string)=>{if(mark(row.id,'queued',reason)) changed=true}
+        if(!lead?.active) {defer('等待恢复原主会话');continue}
+        const spec=row.job
+        if(!lead.agents.includes(spec.agent)) {
+          failed(row,'此类成员的派发权限已收回。')
+          changed=true
+          continue
+        }
+        const member=spec.member?members(lead).find(m=>m.id===spec.member):undefined
+        if(member?.busy) {defer('等待原成员完成当前轮次');continue}
+        if(member && (member.last==='unknown'||['blocked','waiting_user','waiting_peer'].includes(String(member.lifecycle)))) {
+          defer('等待核对原成员状态'); continue
+        }
+        const dep=spec.after.find(key=>byKey(lead,key)?.verdict!=='accepted' || byKey(lead,key)?.stale)
+        if(dep) {defer('等待验收 '+dep);continue}
+        try {validate(lead,spec)} catch {
+          failed(row,'成员、权限或资料版本已变化，请重新核对。')
+          changed=true
+          continue
+        }
+        const launch=member?{model:member.model,effort:member.effort}:modelFor(spec)
+        const limit=Math.max(1,Math.min(24,lead.maxParallel))
+        if(total>=32 || used(x=>x.project===lead.projectId)>=limit ||
+           used(x=>x.agent===spec.agent)>=16 || used(x=>x.agent===spec.agent && x.model===launch.model)>=12) {
+          defer('等待并行名额');continue
+        }
+        const params={requestId:row.id,coordinatorId:lead.owner,
+          ...(member?{threadId:spec.member}:{title:spec.title,execution:spec.mode,provider:spec.agent,...launch}),
+          ...(spec.context?{context:spec.context}:{}),
+          ...(row.retry?.taskId?{taskId:row.retry.taskId,version:row.retry.version}:{}),
+          text:row.retry?.taskId?row.retry.text:assignmentText(spec)+(row.retry?'\n\n补充说明\n'+row.retry.text:'')}
+        mark(row.id,'starting')
+        bump(db)
+        return {changed:true,job:{id:row.id,projectId:lead.projectId,method:member?'follow' as const:'start' as const,params}}
+      }
+      if(changed) bump(db)
+      return {changed}
+    })
+  }
+  function settled(id:string,reason?:string) {
+    tx(()=>{
+      const row=byId(id)
+      if(!row || row.state!=='starting') return
+      if(row.messageId) mark(id,'sent')
+      else failed(row,reason??'派发未得到成员回执，请检查后再试。')
+      bump(db)
+    })
+  }
+  return {
+    execute,inspect,snapshot,take,settled,expecting,approve,retry,
+    confirmQueued(lead:Lead) {
+      db.prepare(`UPDATE lead_orders SET state='suggested',reason='派发策略已更改，请确认后再启动。',updated=?
+        WHERE conversation=? AND state='queued'`).run(Date.now(),lead.conversation)
+    },
+    unreviewed(lead:Lead) {
+      return latestOrders.all(lead.conversation).map(unpack).some(row=>status(row)==='review')
+    },
+    canArchive(lead:Lead,row:Order) {
+      const items=all.all(lead.projectId).map(unpack).filter(r=>r.threadId===row.threadId || r.job.member===row.threadId)
+      const last=items.filter(r=>r.messageId).at(-1)
+      if(last?.id!==row.id || items.some(r=>['review','running','suggested','queued','unknown','starting'].includes(status(r)))) return false
+      // A CLI dispatch made outside this planner can also supersede the
+      // selected receipt. Never retire a member under a newer assignment.
+      const latest=db.prepare(`SELECT m.id FROM messages m JOIN coordinator_requests cr ON cr.message_id=m.id
+        WHERE m.thread_id=? AND m.project_id=? ORDER BY m.rowid DESC LIMIT 1`).get(row.threadId,lead.projectId)
+      return latest?.id===row.messageId
+    },
+    updatePriority(lead:Lead,id:string,priority:number) {
+      const row=expecting(lead,id)
+      if(!['queued','suggested'].includes(row.state) || !Number.isInteger(priority) || priority<0 || priority>3) return conflict('请检查优先级和派发状态。')
+      db.prepare('UPDATE lead_orders SET priority=? WHERE id=?').run(priority,id)
+      return {id}
+    },
+    withdraw(lead:Lead,id:string) {
+      const row=expecting(lead,id)
+      if(!['queued','suggested'].includes(row.state)) return conflict('该任务已进入执行，请核对状态。')
+      mark(id,'withdrawn')
+      return {id}
+    },
+    busy(project:string) {
+      return !!db.prepare(`SELECT 1 FROM lead_orders o JOIN lead_turns t ON t.id=o.turn_id LEFT JOIN receipts r ON r.request_id=o.id
+      LEFT JOIN deliveries d ON d.message_id=r.result_id WHERE t.project_id=? AND
+      (o.state IN ('suggested','queued','starting','unknown') OR d.delivery IN ('running','unknown'))`).get(project)
+    },
+    recover() {
+      let changed=false
+      for(const row of db.prepare(select+" WHERE o.state='starting'").all().map(unpack)) {
+        if(mark(row.id,row.messageId?'sent':'unknown',row.messageId?null:'派发期间中断，需核对是否已启动。')) changed=true
+      }
+      return changed
+    },
+    resolve(lead:Lead,id:string) {
+      const row=expecting(lead,id)
+      if(row.state!=='unknown' || row.messageId) return conflict('请核对待确认的任务。')
+      mark(id,'withdrawn','已核对中断记录，未自动重派。')
+      return {id}
+    },
+    view(project:string) {
+      return all.all(project).map(unpack).map(row=>{
+        const {owner,retry,...fields}=row
+        return {...fields,status:status(row),supplement:retry?.text}
+      })
+    },
+    proposals(project:string) {
+      return db.prepare(`SELECT p.id,p.turn_id AS turnId,p.order_id AS orderId,p.action,p.reason,p.status FROM lead_proposals p
+        JOIN lead_turns t ON t.id=p.turn_id WHERE t.project_id=?`).all(project)
+    },
+    fulfilled(orderId:string,action:'cancel'|'archive') {
+      db.prepare("UPDATE lead_proposals SET status='approved' WHERE order_id=? AND action=? AND status='suggested'")
+        .run(orderId,action)
+    },
+    decideProposal(lead:Lead,id:string,orderId:string,status:'dismissed'|'approved') {
+      expecting(lead,orderId)
+      if(!db.prepare("UPDATE lead_proposals SET status=? WHERE id=? AND order_id=? AND status='suggested'")
+        .run(status,id,orderId).changes) throw new WorkbenchError(409,'该建议已处理。')
+      return {id}
+    }
+  }
+}

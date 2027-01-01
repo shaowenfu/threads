@@ -232,3 +232,18 @@ test('closing an unused login invalidates even an unconsumed browser path',async
   assert.deepEqual(f.manager.state(),{accounts:[]})
   assert.equal(f.calls.length,0)
 })
+
+test('an explicitly reentered router key reconnects only its original workbench identity',async t=>{
+  const f=await setup(t)
+  const saved=await f.connect()
+  f.manager.close()
+  const reopened=f.open()
+  assert.deepEqual(reopened.state(),{accounts:[]})
+  const fresh=await reopened.execute({type:'connectOpenRouter',key:key+'2'})
+  assert.notEqual(fresh.profileId,saved.profileId)
+  assert.equal(reopened.provider(router,saved.profileId),undefined)
+  const same=await reopened.execute({type:'connectOpenRouter',key})
+  assert.equal(same.profileId,saved.profileId)
+  const other=await setup(t)
+  assert.notEqual((await other.connect()).profileId,saved.profileId)
+})

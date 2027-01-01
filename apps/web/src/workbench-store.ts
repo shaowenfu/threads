@@ -1,4 +1,6 @@
 import {installExecution,execution} from './execution.ts'
+import {installLead} from './lead-schema.ts'
+import {leadStore} from './lead-store.ts'
 import {exchangeIndex,type Exchange} from './exchange-index.ts'
 import {installLifecycle} from './member-lifecycle.ts'
 import {cliTasks,settings,type CliProvider} from './cli-tasks.ts'
@@ -46,6 +48,7 @@ type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
 type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
   | {type:'sendMemberChat';projectId:string;threadId:string;sessionId:string;text:string}
   | {type:'withdrawMemberChat';projectId:string;messageId:string}
+  | {type:'resolveMemberChat';projectId:string;threadId:string;sessionId:string;messageId:string;confirmed:true}
   | {type:'cancelMember';projectId:string;messageId:string}
   | {type: 'createProject'; project: ProjectDetails; repository?:string}
   | {type: 'deleteProject'; projectId: string; name: string}
@@ -143,6 +146,11 @@ function readAction(input: Record<string, unknown>): Action {
   }
   if (type==='withdrawMemberChat' || type==='cancelMember') return {type,projectId:readId(input.projectId,'项目编号'),
     messageId:readId(input.messageId,'消息编号')}
+  if (type==='resolveMemberChat') {
+    if (input.confirmed!==true) throw new WorkbenchError(400,'请先确认已核对原会话中的执行结果。')
+    return {type,projectId:readId(input.projectId,'项目编号'),threadId:readId(input.threadId,'子会话编号'),
+      sessionId:readId(input.sessionId,'会话编号'),messageId:readId(input.messageId,'消息编号'),confirmed:true}
+  }
   if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
     threadId:readId(input.threadId,'会话编号'),model:readText(input.model,'模型',128),effort:readText(input.effort,'推理等级',16)}
   if (type==='deleteProject') {
@@ -383,6 +391,7 @@ export function openWorkbench(home: string) {
       installBrief(db)
       installExecution(db)
       installLifecycle(db)
+      installLead(db)
       const initialized = db.prepare('INSERT OR IGNORE INTO state (id, version) VALUES (1, 0)').run()
       if (initialized.changes) {
         db.prepare('INSERT INTO projects VALUES (?, ?, ?, ?)').run(randomUUID(), 'Threads', repoPath, localEnvironment)
@@ -582,6 +591,7 @@ export function openWorkbench(home: string) {
   }
 
   const cli = cliTasks(db,transaction,createThread,record,brief,home)
+  const lead=leadStore(db,transaction,home,brief)
   const exchanges=exchangeIndex(db)
   const projectMessages = 'SELECT id FROM messages WHERE project_id=$project'
   const projectThreads = 'SELECT id FROM threads WHERE project_id=$project'
@@ -624,7 +634,7 @@ export function openWorkbench(home: string) {
     if (!project) throw new WorkbenchError(404,'找不到此项目。')
     if (project.name!==name) throw new WorkbenchError(409,'项目名称必须完全一致，请重新确认。')
     const scope = {$project:projectId}
-    if (activeReviews.has(projectId) || projectBusy.get(scope)) {
+    if (activeReviews.has(projectId) || projectBusy.get(scope) || lead.busy(projectId)) {
       throw new WorkbenchError(409,'项目仍有正在运行或排队的任务或消息。请等待处理完成或先撤回。')
     }
     for (const context of projectContexts.all(projectId)) {
@@ -660,9 +670,35 @@ export function openWorkbench(home: string) {
       db.prepare('INSERT INTO managed_leads(project_id,session_id) VALUES (?,?)').run(projectId,id)
       return {id:projectId,changed:true}
     }
-    if (action.type==='setMode') return {id:projectId,changed:brief.plans.set(projectId,action.mode,requestId)}
+    const selection=lead.get(projectId)
+    if (action.type==='setMode') {
+      if (selection && (action.mode==='create')!==selection.active) {
+        if(lead.busy(projectId) || pending.all().some(m=>m.projectId===projectId && !m.threadId)) {
+          throw new WorkbenchError(409,'请先处理排队中的主会话消息和成员任务，再切换模式。')
+        }
+        if(selection.local && action.mode==='work') {
+          // Preserve the same owner across modes. Only an explicit switch
+          // enables the independent Codex work conversation on first send.
+          db.prepare('INSERT OR IGNORE INTO managed_leads(project_id,session_id) VALUES (?,?)').run(projectId,selection.owner)
+        }
+      }
+      return {id:projectId,changed:brief.plans.set(projectId,action.mode,requestId)}
+    }
+    if (selection && (action.type==='bindCoordinator' && action.sessionId!==selection.owner ||
+        action.type==='editProject' && action.project.path!==pathNow)) {
+      if(lead.busy(projectId) || lead.orders.unreviewed(selection) || selection.active) {
+        throw new WorkbenchError(409,'自建 Coordinator 的待办或验收尚未处理。请先核对并切到工作模式。')
+      }
+      db.prepare('DELETE FROM lead_settings WHERE project_id=?').run(projectId)
+    }
     if (action.type==='sendMemberChat') return cli.direct.send(action,requestId)
     if (action.type==='withdrawMemberChat') return cli.direct.withdraw(projectId,action.messageId)
+    if (action.type==='resolveMemberChat') {
+      const owner=coordinatorFor(projectId)
+      if (!owner) throw new WorkbenchError(403,'当前项目没有已绑定的 Coordinator。')
+      requireUniqueCoordinator(owner.id)
+      return cli.resolveMemberChat(owner.id,action)
+    }
     if (action.type==='cancelMember') {
       const owner=coordinatorFor(projectId)
       if (!owner || !checked?.stopMember || checked.session.id!==owner.id)
@@ -718,6 +754,7 @@ export function openWorkbench(home: string) {
       }
       requireUniqueCoordinator(sessionId)
       const {reporter} = action
+      if(selection?.active && !reporter) throw new WorkbenchError(409,'项目已启用自建 Coordinator，请刷新后发送。')
       if (reporter && reportTarget.get(reporter.sessionId,reporter.provider ?? 'antigravity')?.threadId !== reporter.threadId) {
         throw new WorkbenchError(409,'子会话的绑定已改变。')
       }
@@ -725,13 +762,14 @@ export function openWorkbench(home: string) {
       if (existing.length && !checked.steerTurn && action.mode !== 'queue' && action.mode!=='auto') {
         throw new WorkbenchError(409,'已有消息在等待 Coordinator 处理。')
       }
-      const delivery = reporter ? 'waiting' : checked.steerTurn ? 'steering' : existing.length ? 'scheduled' : 'sending'
+      const delivery = reporter ? (selection?.active?'received':'waiting') : checked.steerTurn ? 'steering' : existing.length ? 'scheduled' : 'sending'
       if (delivery === 'scheduled' && existing.filter(d=>d.delivery === 'scheduled').length >= 12) throw new WorkbenchError(409,'请先撤回部分排队消息。')
       const id = record(projectId,null,'message',action.text)
       db.prepare('INSERT INTO deliveries(message_id,session_id,session_name,delivery,turn_id,source) VALUES (?,?,?,?,?,?)')
         .run(id,sessionId,checked.session.name,delivery,checked.steerTurn ?? null,checked.steerTurn ? 'steer' : null)
       if (reporter) db.prepare('INSERT INTO child_reports(message_id,thread_id,session_id,provider) VALUES (?,?,?,?)')
         .run(id,reporter.threadId,reporter.sessionId,reporter.provider ?? 'antigravity')
+      if (reporter && selection?.active) lead.receive(selection,id)
       return {id,changed:true}
     }
     if (action.type === 'cancelCoordinator') {
@@ -844,7 +882,7 @@ export function openWorkbench(home: string) {
   }
 
   return {
-    brief,
+    brief,lead,
     coordinatorFor,leadId,
     identifyLead(project:string,id:string,native:string) {
       return transaction(()=>{
@@ -863,7 +901,7 @@ export function openWorkbench(home: string) {
     location,
     receipt,
     checkCoordinatorBinding,hasCoordinatorConflict,requireUniqueCoordinator,
-    bindings: () => (bindings.all() as Binding[]).filter(b=>!hasCoordinatorConflict(b.projectId,b.sessionId)),
+    bindings: () => (bindings.all() as Binding[]).filter(b=>!hasCoordinatorConflict(b.projectId,b.sessionId) && !lead.get(b.projectId)?.active),
     recoverSteers() {
       transaction(()=>{
         const {changes}=db.prepare(`UPDATE deliveries SET delivery='unknown',error='工作台重启前未收到插话回执，请在原会话核实。'

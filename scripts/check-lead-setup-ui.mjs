@@ -1,0 +1,237 @@
+// Optional Chromium check. All browser requests are fulfilled by local fixtures.
+import assert from 'node:assert/strict'
+import {readFile} from 'node:fs/promises'
+
+const {chromium} = await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE || 'playwright').catch(cause => {
+  throw new Error('Use an installed Playwright module via THREADS_UI_PLAYWRIGHT_MODULE.',{cause})
+})
+const browser = await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
+const origin = 'http://localhost:43172'
+const nativeId = '77777777-1111-4111-8111-222222222222'
+const routerId = '77777777-3333-4333-8333-444444444444'
+const loginPath = '/api/lead/login/77777777-9999-4999-8999-999999999999'
+const fixtureKey = 'sk-or-fixture-secret-not-a-real-token'
+const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+  <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/lead-setup.css">
+  <button id="open">打开</button><div id="saved"></div>
+  <script type="module">
+    import {openLeadSetup} from '/lead-setup.js'
+    window.project = {id:'example', name:'合成项目'}
+    document.querySelector('#open').onclick = () => openLeadSetup({project:window.project,onSaved:result=>{
+      document.querySelector('#saved').textContent = JSON.stringify(result)
+    }})
+  </script></html>`
+
+try {
+  const context = await browser.newContext({viewport:{width:1200,height:900}})
+  const mutations = []
+  const errors = []
+  const unexpected = []
+  let nativeStatus = 'absent'
+  let routerStatus = 'absent'
+  let login = false
+  let reads = 0
+  let loginViews = 0
+  let loadingReads = 0
+  let conflicts = 0
+  await context.route('**/*', async route => {
+    const url = new URL(route.request().url())
+    if (url.origin!==origin) {
+      unexpected.push(url.origin)
+      return route.abort()
+    }
+    const {pathname} = url
+    const json = (obj,status=200)=>route.fulfill({status,json:obj})
+    if (pathname==='/' && !url.search) return route.fulfill({contentType:'text/html',body:html})
+    if (['/lead-setup.js','/lead-setup.css','/style.css'].includes(pathname) && !url.search) {
+      return route.fulfill({contentType:pathname.endsWith('.js')?'text/javascript':'text/css',
+        body:await readFile(new URL('../apps/web/src'+pathname,import.meta.url))})
+    }
+    if (pathname===loginPath && !url.search) {
+      loginViews++
+      login = false
+      nativeStatus = 'loading'
+      loadingReads = 1
+      return route.fulfill({contentType:'text/html; charset=utf-8',body:'<h1>合成授权窗口</h1>'})
+    }
+    if (pathname==='/api/lead/accounts' && !url.search) {
+      if (route.request().method()==='GET') {
+        reads++
+        if (nativeStatus==='loading' && loadingReads--<=0) nativeStatus = 'ready'
+        const accounts = []
+        if (nativeStatus!=='absent') accounts.push({provider:'codex-subscription',profileId:nativeId,
+          status:nativeStatus,canInfer:nativeStatus==='ready',
+          models:nativeStatus==='ready'?[{id:'codex-fixture',label:'Codex synthetic',efforts:['low','high']},
+            {id:'codex-default',label:'Codex default'}]:[]})
+        if (routerStatus==='ready') accounts.push({provider:'openrouter',profileId:routerId,status:'ready',
+          canInfer:true,models:[{id:'fixture/router',label:'Router synthetic'}]})
+        return json({accounts,...(login?{login:{status:'pending'}}:{})})
+      }
+      const action = route.request().postDataJSON()
+      mutations.push({pathname,action})
+      if (action.type==='begin') {
+        login = true
+        return json({path:loginPath})
+      }
+      if (action.type==='connectOpenRouter') {
+        if (action.key!==fixtureKey) return json({error:'模拟密钥无效'},400)
+        routerStatus = 'ready'
+        return json({profileId:routerId})
+      }
+      if (action.type==='refresh') return json({profileId:action.profileId})
+      if (action.type==='logout') {
+        if (action.provider==='openrouter') routerStatus = 'absent'
+        else nativeStatus = 'disconnected'
+        return json({revoked:true})
+      }
+    }
+    if (pathname==='/api/lead' && !url.search && route.request().method()==='POST') {
+      mutations.push({pathname,action:route.request().postDataJSON()})
+      if (conflicts) {
+        conflicts--
+        return json({error:'设置已变化，请重试。'},409)
+      }
+      return json({id:'example',configured:true})
+    }
+    unexpected.push(pathname + url.search)
+    return route.abort()
+  })
+  const page = await context.newPage()
+  page.setDefaultTimeout(10000)
+  page.on('pageerror',error=>errors.push(error.message))
+  page.on('console',message=>{
+    if (message.text().includes(fixtureKey)) errors.push('A browser log included the fixture key')
+  })
+  await page.goto(origin)
+  const open = page.getByRole('button',{name:'打开',exact:true})
+  const dialog = page.getByRole('dialog',{name:'自建 Coordinator'})
+  const label = name => dialog.getByLabel(name,{exact:true})
+  const button = name => dialog.getByRole('button',{name,exact:true})
+  const save = button('保存设置')
+  const waitOption = (field,value) => label(field).locator('option').filter({hasText:value}).first().waitFor({state:'attached'})
+  const connectPopup = async name => {
+    const window = page.waitForEvent('popup')
+    await button(name).click()
+    const popup = await window
+    popup.setDefaultTimeout(10000)
+    await popup.getByRole('heading',{name:'合成授权窗口'}).waitFor()
+    assert.equal(popup.url(),origin+loginPath)
+    assert.equal(await popup.evaluate(()=>window.opener===null),true)
+    await popup.close()
+  }
+  const saved = page.locator('#saved')
+
+  await open.click()
+  await dialog.getByText('先授权一个账号，再选择模型。').waitFor()
+  assert.equal(reads,1)
+  assert.deepEqual(mutations,[])
+  assert.equal(await label('模型').isDisabled(),true)
+  assert.equal(await save.isDisabled(),true)
+  assert.equal(await label('执行策略').inputValue(),'confirm')
+  assert.equal(await label('并行任务上限').inputValue(),'2')
+  assert.equal(await dialog.getByRole('checkbox',{checked:true}).count(),0)
+  await connectPopup('登录 ChatGPT')
+  assert.ok(await dialog.isVisible())
+  await waitOption('账号','222222')
+  await label('账号').selectOption(nativeId)
+  await waitOption('模型','Codex synthetic')
+  assert.equal(await label('模型').inputValue(),'')
+  assert.equal(await save.isDisabled(),true)
+  await label('模型').selectOption('codex-fixture')
+  assert.deepEqual(await label('推理等级').locator('option').allTextContents(),['默认','低','高'])
+  await label('推理等级').selectOption('high')
+  assert.equal(await save.isDisabled(),true)
+  await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').check()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  assert.match(await saved.textContent(),/configured/u)
+  assert.deepEqual(mutations.map(({action})=>action.type),['begin','configure'])
+  assert.deepEqual(mutations[0].action,{type:'begin'})
+  const defaults = {provider:'codex-subscription',profileId:nativeId,model:'codex-fixture',effort:'high',
+    policy:'confirm',maxParallel:2,agents:[],shareReports:false,shareMembers:false}
+  const first = mutations[1].action
+  assert.match(first.requestId,/^[a-f\d-]{36}$/u)
+  assert.deepEqual(first,{type:'configure',requestId:first.requestId,projectId:'example',
+    expectedOwner:null,version:0,config:defaults,consent:true})
+
+  await page.setViewportSize({width:320,height:570})
+  await page.evaluate(config=>Object.assign(window.project,{
+    coordinator:{id:'original-owner'},lead:{version:7,...config},
+  }),defaults)
+  await open.click()
+  await waitOption('模型','Codex synthetic')
+  assert.equal(await label('模型').inputValue(),'codex-fixture')
+  assert.equal(await label('推理等级').inputValue(),'high')
+  assert.equal(await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').isChecked(),false)
+  const sizing = await dialog.evaluate(element=>{
+    const bounds = element.getBoundingClientRect()
+    const content = element.querySelector('.lead-setup-body')
+    const footer = element.querySelector('footer').getBoundingClientRect()
+    return {fits:bounds.left>=0 && bounds.right<=innerWidth && bounds.bottom<=innerHeight,
+      scrolls:content.scrollHeight>content.clientHeight,footerVisible:footer.bottom<=innerHeight,
+      overflow:content.scrollWidth>content.clientWidth}
+  })
+  assert.deepEqual(sizing,{fits:true,scrolls:true,footerVisible:true,overflow:false})
+  await button('刷新模型').click()
+  await button('退出账号').click()
+  await dialog.getByText('选择账号后可查看模型。').waitFor()
+  assert.equal(await label('模型').isDisabled(),true)
+  await connectPopup('重新登录')
+  await waitOption('模型','Codex synthetic')
+  assert.equal(loginViews,2)
+  assert.deepEqual(mutations.slice(2).map(({action})=>action),[
+    {type:'refresh',provider:'codex-subscription',profileId:nativeId},
+    {type:'logout',provider:'codex-subscription',profileId:nativeId},
+    {type:'begin',profileId:nativeId},
+  ])
+
+  await label('服务').selectOption('openrouter')
+  await button('添加 OpenRouter 账号').click()
+  const password = label('OpenRouter 密钥')
+  await password.fill(fixtureKey)
+  await password.press('Enter')
+  assert.equal(mutations.length,5)
+  await button('连接').click()
+  await waitOption('账号','444444')
+  assert.equal(await password.inputValue(),'')
+  assert.equal(await label('模型').isDisabled(),true)
+  await label('账号').selectOption(routerId)
+  await label('模型').selectOption('fixture/router')
+  assert.equal(await label('推理等级').inputValue(),'default')
+  assert.equal(await label('推理等级').isDisabled(),true)
+  await label('执行策略').selectOption('auto')
+  await label('并行任务上限').fill('1')
+  await label('Claude Code').check()
+  await label('Antigravity').check()
+  await label('纳入本项目原有 CLI 成员名单及已发布资料的名称和版本').check()
+  await label('纳入已绑定 Desktop 成员主动来信的摘录').check()
+  await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').check()
+  conflicts = 1
+  await save.click()
+  await dialog.getByText('设置已变化，请重试。').waitFor()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  assert.deepEqual(mutations[5],{pathname:'/api/lead/accounts',action:{type:'connectOpenRouter',key:fixtureKey}})
+  const changed = mutations.at(-1).action
+  assert.deepEqual(changed,{type:'configure',requestId:changed.requestId,projectId:'example',
+    expectedOwner:'original-owner',version:7,consent:true,config:{provider:'openrouter',profileId:routerId,
+      model:'fixture/router',effort:'default',policy:'auto',maxParallel:1,agents:['claude-cli','agy-cli'],
+      shareReports:true,shareMembers:true}})
+  assert.deepEqual(mutations.at(-2),mutations.at(-1))
+  assert.ok(!JSON.stringify(mutations.filter(item=>item.action.type!=='connectOpenRouter')).includes(fixtureKey))
+
+  await open.click()
+  await label('服务').selectOption('openrouter')
+  await button('添加 OpenRouter 账号').click()
+  await password.fill(fixtureKey)
+  const retainedInput = await password.elementHandle()
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({state:'detached'})
+  assert.equal(await retainedInput.evaluate(input=>input.value),'')
+  assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
+  assert.deepEqual(unexpected,[])
+  assert.deepEqual(errors,[])
+  console.log('Lead setup UI passed with offline Chromium fixtures.')
+} finally {
+  await browser.close()
+}

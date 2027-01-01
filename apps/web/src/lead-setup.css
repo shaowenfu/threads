@@ -1,0 +1,40 @@
+.lead-setup { width: min(560px, calc(100vw - 28px)); max-height: min(840px, calc(100dvh - 28px)); padding: 0; overflow: hidden }
+.lead-setup [hidden] { display: none !important }
+.lead-setup form { display: flex; flex-direction: column; max-height: inherit; min-height: 0 }
+.lead-setup header, .lead-setup footer { flex: none; margin: 0; padding: 14px clamp(14px, 4vw, 23px) }
+.lead-setup header { border-bottom: 1px solid var(--line) }
+.lead-setup header > div { min-width: 0 }
+.lead-setup h2 { font-size: 19px; font-weight: 630 }
+.lead-setup .lead-project { margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.lead-setup .lead-close { flex: none; align-self: flex-start; width: 32px; height: 32px; font-size: 22px; line-height: 1; color: var(--low) }
+.lead-setup-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-inline: clamp(14px, 4vw, 23px) }
+.lead-setup section { padding-block: 14px; display: grid; gap: 8px }
+.lead-setup section + section { border-top: 1px solid var(--line) }
+.lead-setup h3 { margin: 0; font-size: 14px; font-weight: 620 }
+.lead-setup p { margin: 0; font-size: 12px; line-height: 1.6 }
+.lead-setup label { display: block; margin: 0; font-size: 13px }
+.lead-grid { display: grid; gap: 8px 12px; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.lead-setup select, .lead-setup :is(input[type=number],input[type=password]) {
+  width: 100%; min-width: 0; min-height: 35px; margin-top: 4px; padding: 5px 8px;
+  border: 1px solid var(--edge); border-radius: 8px; background: var(--paper); color: inherit; font: inherit;
+}
+.lead-setup select:disabled, .lead-setup .secondary:disabled { opacity: .62 }
+.lead-setup :is(select,input):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+.lead-account-actions, .lead-agents { display: flex; flex-wrap: wrap; gap: 6px }
+.lead-setup .lead-account-actions .secondary, .lead-setup .lead-key .secondary { padding: 4px 8px; min-height: 30px; font-size: 12px }
+.lead-key { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end }
+.lead-setup .lead-key .secondary { min-height: 35px }
+.lead-key p { grid-column: 1 / -1 }
+.lead-setup fieldset { min-width: 0; padding: 0; margin: 0; border: 0 }
+.lead-setup legend { padding: 4px 0; font-size: 13px }
+.lead-setup :is(.lead-checkbox,.lead-agents label) { display: flex; gap: 8px; align-items: flex-start; cursor: pointer }
+.lead-setup .lead-agents label { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px }
+.lead-setup input[type=checkbox] { flex: none; width: 15px; height: 15px; padding: 0; margin: 2px 0 0; accent-color: var(--blue) }
+.lead-setup .lead-consent { margin-top: 3px; padding: 9px; background: var(--soft); border-radius: 8px; font-weight: 570 }
+.lead-setup .lead-error { margin-bottom: 14px }
+.lead-setup footer { border-top: 1px solid var(--line); background: var(--paper) }
+@media (max-width: 360px) {
+  .lead-setup header, .lead-setup footer { padding-block: 10px }
+  .lead-setup section { padding-block: 11px }
+  .lead-grid { column-gap: 7px }
+}

@@ -1,0 +1,377 @@
+import assert from 'node:assert/strict'
+import {randomUUID} from 'node:crypto'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {test} from 'node:test'
+import {setImmediate as tick} from 'node:timers/promises'
+import {createCliRunner} from '../apps/web/src/cli-tasks.ts'
+import {createLeadRuntime} from '../apps/web/src/lead-runtime.ts'
+import {openWorkbench,readRequest,WorkbenchError} from '../apps/web/src/workbench-store.ts'
+
+const conflict=fn=>assert.throws(fn,{status:409})
+const unconfirmed=fn=>assert.throws(fn,error=>error instanceof WorkbenchError && [400,409].includes(error.status))
+const ids=row=>({id:row.id,messageId:row.messageId,taskVersion:row.currentVersion})
+const tool=(name,args)=>({name,callId:randomUUID(),arguments:JSON.stringify(args)})
+const job=(key,after=[],priority=1)=>tool('dispatch',{
+  key,title:key,agent:'codex-cli',mode:'review',goal:'Review '+key,scope:'Sample only.',
+  deliverable:'One finding.',acceptance:'Give an example.',after,priority
+})
+
+function graph(t,{failBeforeIdentity=false,...options}={}) {
+  const home=mkdtempSync(join(tmpdir(),'threads-lead-graph-'))
+  const store=openWorkbench(home)
+  const create=name=>store.action(readRequest({type:'createProject',requestId:randomUUID(),name})).id
+  const projectId=create('Test graph')
+  const provider='codex-subscription',profileId=randomUUID(),model='test'
+  const plans=new Map(),runs=new Map()
+  let runtime,notifications=0
+  const changed=()=>{notifications++;runtime.kick()}
+  function run(task,progress,signal,identify) {
+    if(failBeforeIdentity) {
+      failBeforeIdentity=false
+      throw new WorkbenchError(409,'No native identity received')
+    }
+    identify(task.resume?task.sessionId:randomUUID())
+    progress('agent','Synthetic member')
+    const gate=Promise.withResolvers()
+    const finish=()=>gate.resolve('Delivered '+task.messageId)
+    signal.addEventListener('abort',()=>{task.onStopped();finish()},{once:true})
+    runs.set(task.messageId,{task,finish,
+      fail:()=>gate.reject(new WorkbenchError(409,'Synthetic failure')),
+      disconnect:()=>gate.reject(new Error('Lost contact'))})
+    return gate.promise
+  }
+  const cli=createCliRunner(store.cli,run,changed,run,run)
+  const fake={
+    id:provider,
+    async *streamTurn({messages}) {
+      const last=messages.at(-1)
+      const toolCalls=last.role==='user'?plans.get(last.text)??[]:[]
+      yield {type:'completed',actualModel:model,responseId:randomUUID(),continuation:{},
+        toolCalls,text:toolCalls.length?'':'Recorded.'}
+    }
+  }
+  runtime=createLeadRuntime(store,cli,{
+    state:()=>({accounts:[{provider,profileId,canInfer:true,status:'ready',models:[{id:model,label:model}]}]}),
+    provider:(p,id)=>p===provider && id===profileId?fake:undefined
+  },changed)
+  t.after(()=>{
+    runtime.close()
+    cli.close()
+    store.close()
+    rmSync(home,{recursive:true,force:true})
+  })
+  runtime.start()
+  const action=(type,fields={})=>runtime.action({type,projectId,version:1,requestId:randomUUID(),...fields})
+  const configure=id=>action('configure',{projectId:id,version:0,expectedOwner:null,consent:true,config:{
+    provider,profileId,model,effort:'default',agents:['codex-cli'],maxParallel:1,policy:'auto',
+    shareReports:false,shareMembers:false,...options
+  }})
+  configure(projectId)
+  function otherProject() {
+    const id=create('Separate project')
+    configure(id)
+    return id
+  }
+  const direct=(type,fields)=>store.action(readRequest({type,projectId,requestId:randomUUID(),...fields}))
+  const view=()=>store.lead.view(projectId)
+  const order=key=>view().orders.findLast(o=>o.key===key)
+  const worker=key=>runs.get(order(key).messageId)
+  // The only asynchronous inputs are explicit worker gates. A stable pass
+  // through the scheduler proves that nothing else started by itself.
+  async function settle() {
+    for(let i=0;i<100;i++) {
+      const before=notifications
+      runtime.kick()
+      await tick()
+      if(before===notifications) return view()
+    }
+    assert.fail('Scheduler kept sending notifications without new input')
+  }
+  async function submit(...calls) {
+    const text='Batch '+plans.size
+    plans.set(text,calls)
+    const {id}=action('send',{text})
+    return (await settle()).turns.find(r=>r.id===id)
+  }
+  const review=(row,verdict='accept')=>action('review',{...ids(row),verdict,text:'Checked the example.'})
+  const retry=(row,text='Check again.')=>action('retry',{...ids(row),text,confirm:true})
+  return {action,direct,settle,view,order,worker,runs,submit,review,retry,otherProject}
+}
+
+test('forward dependencies require acceptance of every current version before release',async t=>{
+  const f=graph(t,{maxParallel:2})
+  await f.submit(job('merge',['left','right'],3),job('left'),job('right'))
+  assert.deepEqual(f.view().orders.map(o=>o.status),['queued','running','running'])
+  const first=f.order('left')
+  f.worker('left').finish()
+  f.worker('right').finish()
+  await f.settle()
+  f.review(first)
+  await f.settle()
+  assert.equal(f.runs.size,2)
+  f.action('revise',{...ids(first),text:'Apply the second requirement.'})
+  f.review(f.order('right'))
+  await f.settle()
+  assert.equal(f.order('left').status,'stale')
+  assert.equal(f.order('merge').status,'queued')
+  f.retry(f.order('left'))
+  await f.settle()
+  f.worker('left').finish()
+  await f.settle()
+  conflict(()=>f.review(first))
+  assert.equal(f.order('merge').status,'queued')
+  const revised=f.order('left')
+  assert.equal(revised.version,2)
+  f.review(revised)
+  await f.settle()
+  assert.equal(f.order('merge').status,'running')
+  assert.equal(f.runs.size,4)
+})
+
+for(const outcome of ['failed','cancelled','unknown','returned']) {
+  test(outcome+' upstream work needs an explicit retry and a verified replacement',async t=>{
+    const f=graph(t,{maxParallel:2})
+    await f.submit(job('source'))
+    const original=f.order('source'),worker=f.worker('source')
+    await f.submit(job('dependent',['source']))
+    if(outcome==='failed') worker.fail()
+    if(outcome==='unknown') worker.disconnect()
+    if(outcome==='returned') {
+      worker.finish()
+      await f.settle()
+      f.review(original,'return')
+    }
+    if(outcome==='cancelled') {
+      const stop={...ids(original),requestId:randomUUID(),confirm:true}
+      conflict(()=>f.action('cancel',{...stop,confirm:false}))
+      const receipt=f.action('cancel',stop)
+      assert.deepEqual(f.action('cancel',stop),receipt)
+    }
+    await f.settle()
+    assert.equal(f.order('source').status,outcome)
+    assert.equal(f.order('dependent').status,'queued')
+    assert.equal(f.runs.size,1)
+    if(outcome==='unknown') {
+      conflict(()=>f.retry(original))
+      f.action('resolve',{...ids(original),confirm:true})
+      await f.settle()
+      assert.equal(f.order('source').status,'cancelled')
+      assert.equal(f.runs.size,1)
+    }
+    unconfirmed(()=>f.action('retry',{...ids(original),confirm:false,text:'No permission.'}))
+    await f.settle()
+    assert.equal(f.runs.size,1)
+    f.retry(original)
+    await f.settle()
+    const retry=f.order('source')
+    assert.equal(retry.taskId,original.taskId)
+    assert.equal(retry.attempt,2)
+    assert.notEqual(retry.messageId,original.messageId)
+    assert.equal(f.worker('source').task.sessionId,worker.task.sessionId)
+    f.worker('source').finish()
+    await f.settle()
+    assert.equal(f.order('dependent').status,'queued')
+    f.review(retry)
+    await f.settle()
+    assert.equal(f.order('dependent').status,'running')
+    assert.equal(f.runs.size,3)
+  })
+}
+
+test('invalid graphs, conflicting keys and late tool errors roll back the whole batch',async t=>{
+  const f=graph(t)
+  const duplicate=job('duplicate')
+  const cases=[
+    ['invalid_tool',job('missing',['absent'])],
+    ['invalid_tool',job('self',['self'])],
+    ['invalid_tool',job('a',['b']),job('b',['c']),job('c',['a'])],
+    ['request_conflict',job('same'),job('same',[],2)],
+    ['request_conflict',duplicate,duplicate],
+    // Both a dispatch and a proposal have already been written when the
+    // second proposal references a nonexistent order.
+    ['invalid_tool',tool('cancel',{key:'valid',reason:'Pause'}),tool('archive',{key:'absent',reason:'Done'})]
+  ]
+  for(const [code,...calls] of cases) {
+    const turn=await f.submit(job('valid'),...calls)
+    assert.equal(turn.status,'failed')
+    assert.equal(turn.error.code,code)
+    assert.deepEqual(f.view().orders,[])
+    assert.deepEqual(f.view().proposals,[])
+    assert.equal(f.runs.size,0)
+  }
+  assert.equal((await f.submit(job('valid'))).status,'completed')
+  assert.equal(f.runs.size,1)
+})
+
+test('stable assignment keys deduplicate, and approvals are atomic and idempotent',async t=>{
+  const f=graph(t,{policy:'confirm',maxParallel:2})
+  await f.submit(job('first'),job('first'),job('second'))
+  await f.submit(job('first'))
+  const bad=await f.submit(job('unrelated'),job('first',[],3))
+  assert.equal(bad.error.code,'request_conflict')
+  const orders=f.view().orders
+  assert.deepEqual(orders.map(o=>o.key),['first','second'])
+  const ids=orders.map(o=>o.id)
+  conflict(()=>f.action('approve',{ids:[ids[0],randomUUID()]}))
+  assert.deepEqual((await f.settle()).orders.map(o=>o.status),['suggested','suggested'])
+  assert.equal(f.runs.size,0)
+  const approval={ids,requestId:randomUUID()}
+  const receipt=f.action('approve',approval)
+  await f.settle()
+  assert.deepEqual(f.action('approve',approval),receipt)
+  conflict(()=>f.action('approve',{...approval,ids:ids.slice(1)}))
+  await f.settle()
+  assert.equal(f.runs.size,2)
+})
+
+test('priority can reorder eligible work, ties stay FIFO and dependencies still win',async t=>{
+  const f=graph(t)
+  await f.submit(job('blocked',['first'],3),job('slot',[],2),job('first'),job('second'),job('urgent',[],0))
+  assert.equal(f.order('slot').status,'running')
+  const id=f.order('urgent').id
+  conflict(()=>f.action('priority',{id,priority:4}))
+  f.action('priority',{id,priority:3})
+  for(const key of ['slot','urgent','first','second']) {
+    assert.equal(f.order(key).status,'running')
+    assert.equal(f.order('blocked').status,'queued')
+    f.worker(key).finish()
+    await f.settle()
+  }
+  f.review(f.order('first'))
+  await f.settle()
+  assert.equal(f.order('blocked').status,'running')
+})
+
+test('retry after withdrawal before first launch preserves the assignment and added instructions',async t=>{
+  const f=graph(t)
+  await f.submit(job('slot'),job('waiting'))
+  f.action('cancel',{id:f.order('waiting').id})
+  f.retry(f.order('waiting'),'Include extra evidence.')
+  f.worker('slot').finish()
+  await f.settle()
+  const {task}=f.worker('waiting')
+  assert.match(task.text,/Review waiting/u)
+  assert.match(task.text,/Include extra evidence/u)
+  assert.equal(f.order('waiting').attempt,1)
+})
+
+test('withdrawing a queued retry cannot detach the next retry from its original task',async t=>{
+  const f=graph(t)
+  await f.submit(job('original'),job('slot'))
+  const first=f.order('original')
+  f.worker('original').finish()
+  await f.settle()
+  f.review(first,'return')
+  f.retry(first,'Withdraw this note.')
+  await f.settle()
+  assert.equal(f.order('original').status,'queued')
+  f.action('cancel',{id:f.order('original').id})
+  f.retry(f.order('original'),'Use the new note.')
+  f.worker('slot').finish()
+  await f.settle()
+  const retry=f.order('original')
+  assert.equal(retry.taskId,first.taskId)
+  assert.equal(retry.threadId,first.threadId)
+  assert.equal(retry.attempt,2)
+  assert.equal(f.runs.size,3)
+  assert.match(f.worker('original').task.text,/Use the new note/u)
+  assert.doesNotMatch(f.worker('original').task.text,/Withdraw this note/u)
+})
+
+test('only an explicit replacement can retry a first launch without a native identity',async t=>{
+  const f=graph(t,{failBeforeIdentity:true})
+  await f.submit(job('source'))
+  const first=f.order('source')
+  assert.equal(first.status,'failed')
+  assert.ok(!first.confirmed)
+  conflict(()=>f.retry(first))
+  const replace=(row,confirm=true)=>f.action('retry',{...ids(row),confirm,newMember:true,text:'Try a new member.'})
+  unconfirmed(()=>replace(first,false))
+  assert.equal((await f.settle()).orders.length,1)
+  replace(first)
+  await f.settle()
+  const replacement=f.order('source')
+  assert.equal(replacement.status,'running')
+  const retained=f.view().orders[0]
+  assert.equal(retained.status,'failed')
+  assert.equal(retained.messageId,first.messageId)
+  assert.equal(retained.threadId,first.threadId)
+  assert.equal(retained.taskId,first.taskId)
+  assert.equal(f.worker('source').task.provider,first.job.agent)
+  assert.notEqual(replacement.taskId,first.taskId)
+  assert.notEqual(replacement.threadId,first.threadId)
+  assert.equal(f.worker('source').task.resume,false)
+  assert.match(f.worker('source').task.text,/Try a new member/u)
+  f.worker('source').fail()
+  await f.settle()
+  conflict(()=>replace(replacement))
+  assert.equal(f.runs.size,1)
+})
+
+test('only the owning project may confirm or dismiss a model suggestion',async t=>{
+  const f=graph(t,{maxParallel:3})
+  const other=f.otherProject()
+  await f.submit(job('stop'),job('retire'),job('keep'))
+  const stop=f.order('stop'),retire=f.order('retire'),keep=f.order('keep')
+  const turn=await f.submit(tool('cancel',{key:'stop',reason:'Pause'}),
+    tool('archive',{key:'retire',reason:'Done'}),tool('cancel',{key:'keep',reason:'Check'}))
+  const proposal=row=>f.view().proposals.find(p=>p.turnId===turn.id && p.orderId===row.id)
+  assert.deepEqual(f.view().proposals.map(p=>p.status),['suggested','suggested','suggested'])
+  assert.equal(f.order('stop').status,'running')
+  assert.equal(f.order('retire').status,'running')
+  assert.ok(!f.order('retire').archived)
+  const dismiss={id:proposal(keep).id,orderId:keep.id}
+  conflict(()=>f.action('dismiss',{...dismiss,projectId:other}))
+  conflict(()=>f.action('dismiss',{...dismiss,orderId:stop.id}))
+  f.action('dismiss',dismiss)
+  assert.equal(proposal(keep).status,'dismissed')
+  conflict(()=>f.action('cancel',{...ids(stop),projectId:other,confirm:true}))
+  conflict(()=>f.action('cancel',{...ids(stop),confirm:false}))
+  conflict(()=>f.action('cancel',{...ids(stop),messageId:retire.messageId,confirm:true}))
+  conflict(()=>f.action('archive',{...ids(retire),confirm:true}))
+  assert.equal(proposal(stop).status,'suggested')
+  assert.equal(proposal(retire).status,'suggested')
+  f.action('cancel',{...ids(stop),confirm:true})
+  f.worker('retire').finish()
+  await f.settle()
+  assert.equal(f.order('stop').status,'cancelled')
+  assert.equal(proposal(stop).status,'approved')
+  assert.equal(proposal(retire).status,'suggested')
+  f.review(retire)
+  conflict(()=>f.action('archive',{...ids(retire),projectId:other,confirm:true}))
+  conflict(()=>f.action('archive',{...ids(retire),confirm:false}))
+  assert.equal(proposal(retire).status,'suggested')
+  f.action('archive',{...ids(retire),confirm:true})
+  assert.equal(proposal(retire).status,'approved')
+  assert.ok(f.order('retire').archived)
+  assert.equal(f.order('keep').status,'running')
+  assert.equal(proposal(keep).status,'dismissed')
+  conflict(()=>f.action('dismiss',{id:proposal(stop).id,orderId:stop.id}))
+})
+
+test('work mode preserves the owner and prevents detaching unreviewed work',async t=>{
+  const f=graph(t)
+  const work=()=>f.direct('setMode',{mode:'work'})
+  const detach=()=>f.direct('bindCoordinator',{sessionId:null})
+  const {owner,conversation}=f.view().lead
+  await f.submit(job('delivery'))
+  conflict(work)
+  f.worker('delivery').finish()
+  await f.settle()
+  work()
+  assert.equal(f.view().lead.active,false)
+  conflict(detach)
+  conflict(()=>f.direct('editProject',{name:'Test graph',path:''}))
+  conflict(()=>f.action('send',{text:'Inactive lead.'}))
+  f.direct('setMode',{mode:'create'})
+  assert.equal(f.view().lead.owner,owner)
+  assert.equal(f.view().lead.conversation,conversation)
+  f.review(f.order('delivery'))
+  conflict(detach)
+  work()
+  detach()
+  assert.ok(!f.view().lead)
+  assert.equal(f.order('delivery').status,'accepted')
+})

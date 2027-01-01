@@ -1,0 +1,94 @@
+import type {DatabaseSync} from 'node:sqlite'
+
+// Each project can have one active model binding. Its identity is separate
+// from both the CLI owner and native Desktop conversation. An account change
+// starts a fresh conversation. Earlier turns remain readable on this device.
+export function installLead(db:DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS lead_settings (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      owner TEXT NOT NULL, local INTEGER NOT NULL, conversation TEXT NOT NULL UNIQUE,
+      version INTEGER NOT NULL, config TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS lead_versions (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, version INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS lead_pauses (
+      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+      conversation TEXT UNIQUE NOT NULL, reason TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS lead_turns (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      owner TEXT NOT NULL, conversation TEXT NOT NULL, origin TEXT NOT NULL CHECK(origin IN ('user','reports')),
+      input TEXT, status TEXT NOT NULL CHECK(status IN ('queued','running','completed','cancelled','failed','unknown')),
+      output TEXT, error TEXT, model TEXT, provider TEXT, revision INTEGER,
+      created INTEGER NOT NULL, updated INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS lead_turn_queue ON lead_turns(project_id,conversation,status,seq);
+    CREATE UNIQUE INDEX IF NOT EXISTS one_running_lead ON lead_turns(project_id) WHERE status='running';
+    CREATE TABLE IF NOT EXISTS lead_calls (
+      id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE, trace TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS lead_calls_by_turn ON lead_calls(turn_id);
+    CREATE TABLE IF NOT EXISTS lead_orders (
+      id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
+      conversation TEXT NOT NULL, task_key TEXT NOT NULL, revision INTEGER NOT NULL,
+      spec TEXT NOT NULL, priority INTEGER NOT NULL, state TEXT NOT NULL
+        CHECK(state IN ('suggested','queued','starting','sent','failed','withdrawn','unknown')),
+      reason TEXT, retry TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+      UNIQUE(conversation,task_key,revision)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS lead_order_queue ON lead_orders(state,created);
+    CREATE TABLE IF NOT EXISTS lead_proposals (
+      id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
+      order_id TEXT NOT NULL REFERENCES lead_orders(id) ON DELETE CASCADE, action TEXT NOT NULL,
+      reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'suggested',
+      UNIQUE(turn_id,order_id,action)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS lead_inbox (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      conversation TEXT NOT NULL, message_id TEXT NOT NULL,
+      kind TEXT NOT NULL, order_id TEXT, created INTEGER NOT NULL,
+      turn_id TEXT REFERENCES lead_turns(id) ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS lead_inbox_queue ON lead_inbox(project_id,conversation,turn_id,seq);
+    CREATE TABLE IF NOT EXISTS lead_receipts (
+      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL
+    ) STRICT;
+
+    -- The CLI receipt is written before execution. Even if the workbench
+    -- exits before a UI notification, this event commits with the delivery.
+    CREATE TRIGGER IF NOT EXISTS lead_terminal AFTER UPDATE OF delivery ON deliveries
+    WHEN OLD.delivery<>NEW.delivery AND NEW.delivery IN ('answered','failed','cancelled','unknown')
+    BEGIN
+      INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,order_id,created)
+        SELECT NEW.message_id||':'||NEW.delivery,t.project_id,t.conversation,NEW.message_id,NEW.delivery,o.id,
+          CAST(unixepoch('subsec')*1000 AS INTEGER)
+        FROM coordinator_requests c JOIN receipts r ON r.result_id=c.message_id
+        JOIN lead_orders o ON o.id=r.request_id JOIN lead_turns t ON t.id=o.turn_id AND t.owner=c.coordinator_id
+        WHERE c.message_id=NEW.message_id;
+    END;
+    CREATE INDEX IF NOT EXISTS receipts_by_result ON receipts(result_id);
+    -- Next-turn model changes do not change the resource already in use.
+    CREATE TABLE IF NOT EXISTS member_launch (
+      message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id) ON DELETE CASCADE,
+      model TEXT NOT NULL, effort TEXT NOT NULL
+    ) STRICT;
+    CREATE TRIGGER IF NOT EXISTS member_launch_new AFTER INSERT ON deliveries
+    WHEN NEW.delivery='running' AND NEW.provider IN ('claude-cli','agy-cli','codex-cli')
+    BEGIN
+      INSERT OR IGNORE INTO member_launch
+      SELECT m.id,x.model,x.effort FROM messages m JOIN cli_members x ON x.thread_id=m.thread_id
+      WHERE m.id=NEW.message_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS member_launch_queue AFTER UPDATE OF delivery ON deliveries
+    WHEN NEW.delivery='running' AND OLD.delivery<>'running' AND NEW.provider IN ('claude-cli','agy-cli','codex-cli')
+    BEGIN
+      INSERT OR IGNORE INTO member_launch
+      SELECT m.id,x.model,x.effort FROM messages m JOIN cli_members x ON x.thread_id=m.thread_id
+      WHERE m.id=NEW.message_id;
+    END;
+  `)
+}

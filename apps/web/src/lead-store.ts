@@ -1,0 +1,258 @@
+import {randomUUID,createHash} from 'node:crypto'
+import type {DatabaseSync} from 'node:sqlite'
+import {mkdirSync,mkdtempSync,realpathSync} from 'node:fs'
+import {join} from 'node:path'
+import {agentIds,type AgentId} from '../../../packages/coordinator/src/commands.ts'
+import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
+import {errorMessages,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
+import {WorkbenchError,readId,readText} from './workbench-store.ts'
+import {leadOrders} from './lead-orders.ts'
+import type {projectBrief} from './project-brief.ts'
+
+export type LeadConfig={
+  provider:ProviderId;profileId:string;model:string;effort:string
+  policy:'confirm'|'auto';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean
+}
+export type Lead=LeadConfig & {
+  projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
+}
+export type Input=Record<string,unknown>
+export type Tx=<T>(op:()=>T)=>T
+export type LeadTurn={id:string;seq:number;projectId:string;conversation:string;origin:'user'|'reports';input:string;status:string;
+  output:string|null;error:string|null;model:string|null;provider:string|null;created:number;updated:number}
+export const bump=(db:DatabaseSync)=>db.exec('UPDATE state SET version=version+1')
+export const conflict=(message:string):never=>{throw new WorkbenchError(409,message)}
+
+export function readConfig(input:unknown):LeadConfig {
+  if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查主模型设置。')
+  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers}=input as Input
+  if ((provider!=='codex-subscription' && provider!=='openrouter') ||
+    (policy!=='confirm' && policy!=='auto') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
+    !Array.isArray(agents) || agents.some(a=>!agentIds.includes(a)) || new Set(agents).size!==agents.length ||
+    typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' ||
+    typeof model!=='string' || !/^[a-zA-Z0-9_./:@+-]{1,200}$/u.test(model) ||
+    typeof effort!=='string' || !/^[a-z]{1,20}$/u.test(effort)) {
+    throw new WorkbenchError(400,'请核对模型、成员授权与并行上限。')
+  }
+  return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,
+    maxParallel:Number(maxParallel),agents,shareReports,shareMembers}
+}
+
+function workspace(home:string) {
+  const dir=join(home,'projects')
+  mkdirSync(dir,{mode:0o700,recursive:true})
+  if(realpathSync(dir)!==join(realpathSync(home),'projects')) throw new WorkbenchError(400,'请检查项目存储目录。')
+  return mkdtempSync(join(dir,'project-'))
+}
+
+const turnFields='id,seq,project_id AS projectId,conversation,origin,input,status,output,error,model,provider,created,updated'
+const alive="('queued','running')"
+export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typeof projectBrief>) {
+  const query=db.prepare(`SELECT s.*,m.mode FROM lead_settings s
+    JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
+    LEFT JOIN project_modes m ON m.project_id=s.project_id WHERE s.project_id=?
+    AND NOT EXISTS(SELECT 1 FROM coordinators other WHERE other.session_id=s.owner AND other.project_id<>s.project_id)`)
+  function get(projectId:string):Lead|undefined {
+    const row=query.get(projectId)
+    if(!row) return
+    return {...JSON.parse(String(row.config)),projectId,owner:String(row.owner),version:Number(row.version),
+      local:!!row.local,conversation:String(row.conversation),active:row.mode!=='work'}
+  }
+  const orders=leadOrders(db,tx)
+  const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
+  const next=db.prepare('SELECT '+turnFields+" FROM lead_turns WHERE conversation=? AND status='queued' ORDER BY seq LIMIT 1")
+  const running=db.prepare("SELECT 1 FROM lead_turns WHERE project_id=? AND status='running'")
+  const pending=db.prepare(`SELECT count(*) AS n FROM lead_turns WHERE project_id=? AND status IN ${alive}`)
+  const unclaimed=db.prepare("SELECT 1 FROM lead_inbox WHERE project_id=? AND turn_id IS NULL AND kind<>'local'")
+  const nativePending=db.prepare(`SELECT 1 FROM messages m JOIN deliveries d ON d.message_id=m.id
+    WHERE m.project_id=? AND m.thread_id IS NULL AND d.delivery IN ('waiting','queued','scheduled','running','sending','steering')`)
+  const add=db.prepare(`INSERT INTO lead_turns(id,project_id,owner,conversation,origin,input,status,created,updated)
+    VALUES (?,?,?,?,?,?,'queued',?,?)`)
+  const backlog=(project:string)=>Number(pending.get(project)?.n)
+  const busy=(project:string)=>!!(backlog(project)||unclaimed.get(project)||orders.busy(project))
+  const list=()=>db.prepare('SELECT project_id FROM lead_settings ORDER BY rowid').all()
+    .flatMap(row=>get(String(row.project_id))??[])
+  function record(lead:Lead,origin:LeadTurn['origin'],input:string|null,now=Date.now()) {
+    const id=randomUUID()
+    add.run(id,lead.projectId,lead.owner,lead.conversation,origin,input,now,now)
+    return id
+  }
+
+  function configure(project:string,p:Input,config:LeadConfig) {
+    const row=db.prepare('SELECT p.path,c.session_id FROM projects p LEFT JOIN coordinators c ON c.project_id=p.id WHERE p.id=?').get(project)
+    if(!row) throw new WorkbenchError(404,'找不到项目。')
+    const old=get(project)
+    if(p.consent!==true || p.expectedOwner!==row.session_id || p.version!==(old?.version??0)) {
+      return conflict('绑定或配置已变化，请重新核对账号与授权。')
+    }
+    const owner=String(row.session_id??randomUUID())
+    if(db.prepare('SELECT 1 FROM coordinators WHERE session_id=? AND project_id<>?').get(owner,project)) {
+      return conflict('此主会话仍绑定其他项目，无法使用。')
+    }
+    const fresh=!old || old.provider!==config.provider || old.profileId!==config.profileId
+    if((fresh && (busy(project) || old && orders.unreviewed(old))) || nativePending.get(project)) {
+      return conflict('请先处理未结消息、派发和待验收的交付，再更换账号或启用创造模式。')
+    }
+    if(!fresh && (backlog(project) || unclaimed.get(project)) &&
+      (old.model!==config.model || old.effort!==config.effort || old.shareReports!==config.shareReports ||
+       old.shareMembers!==config.shareMembers || old.policy!==config.policy ||
+       JSON.stringify(old.agents)!==JSON.stringify(config.agents))) {
+      return conflict('请先结束当前协调轮次或撤回排队消息，再更换模型或授权。')
+    }
+    if(!row.path) db.prepare('UPDATE projects SET path=? WHERE id=?').run(workspace(home),project)
+    if(!row.session_id) db.prepare('INSERT INTO coordinators VALUES (?,?,?)').run(project,owner,'Threads Coordinator')
+    // A detached owner may still have a stale tab open. Never reuse a
+    // revision even when the next setup begins with expected version zero.
+    const previous=Number(db.prepare('SELECT version FROM lead_versions WHERE project_id=?').get(project)?.version??0)
+    const version=Math.max(old?.version??0,previous)+1
+    db.prepare('INSERT OR REPLACE INTO lead_versions VALUES (?,?)').run(project,version)
+    const local=!row.session_id || old?.local
+    const conversation=fresh?randomUUID():old.conversation
+    if(!fresh && old.policy==='auto' && config.policy==='confirm') orders.confirmQueued(old)
+    if(fresh) db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
+    db.prepare('INSERT OR REPLACE INTO lead_settings VALUES (?,?,?,?,?,?)')
+      .run(project,owner,local?1:0,conversation,version,JSON.stringify(config))
+    brief.plans.set(project,'create',String(p.requestId))
+    return {id:conversation,version}
+  }
+
+  // Lightweight reports are grouped only across adjacent receipts. A user
+  // input first flushes older receipts and always creates a sequence boundary.
+  function collect(lead:Lead) {
+    const tail=db.prepare('SELECT id,origin,status FROM lead_turns WHERE conversation=? ORDER BY seq DESC LIMIT 1')
+    const count=db.prepare('SELECT count(*) AS n FROM lead_inbox WHERE turn_id=?')
+    const attach=db.prepare('UPDATE lead_inbox SET turn_id=? WHERE seq=? AND turn_id IS NULL')
+    const queued=db.prepare("SELECT seq,created FROM lead_inbox WHERE conversation=? AND turn_id IS NULL AND kind<>'local' ORDER BY seq LIMIT 120")
+    let changed=false
+    for(const e of queued.all(lead.conversation)) {
+      const last=tail.get(lead.conversation)
+      let id=last?.origin==='reports' && last.status==='queued' && Number(count.get(last.id)?.n)<6?String(last.id):null
+      if(!id && backlog(lead.projectId)>=48) break
+      id??=record(lead,'reports',null,Number(e.created))
+      attach.run(id,e.seq)
+      changed=true
+    }
+    return changed
+  }
+
+  function receive(lead:Lead,messageId:string) {
+    // Keep the original local timeline link even when the model has no
+    // permission to see this notice. Later consent is never retroactive.
+    db.prepare(`INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,created)
+      VALUES (?,?,?,?,?,?)`).run(messageId,lead.projectId,lead.conversation,messageId,lead.shareReports?'notice':'local',Date.now())
+  }
+  function enqueue(lead:Lead,text:string) {
+    collect(lead)
+    if(backlog(lead.projectId)>=48 || unclaimed.get(lead.projectId)) return conflict('主会话积压较多，请先处理队列或撤回未发送内容。')
+    return {id:record(lead,'user',readText(text,'消息',32000))}
+  }
+
+  function events(turnId:string) {
+    return db.prepare(`SELECT i.event_id AS eventId,i.kind,i.message_id AS messageId,i.order_id AS orderId,
+        i.created,coalesce(m.thread_id,r.thread_id) AS threadId,a.task_id AS taskId,a.version,a.attempt,o.task_key AS taskKey
+      FROM lead_inbox i LEFT JOIN messages m ON m.id=i.message_id LEFT JOIN child_reports r ON r.message_id=i.message_id
+      LEFT JOIN task_attempts a ON a.message_id=i.message_id LEFT JOIN lead_orders o ON o.id=i.order_id
+      WHERE i.turn_id=? ORDER BY i.seq`).all(turnId)
+  }
+  function reports(lead:Lead,turnId:string) {
+    return events(turnId).map(event=>{
+      if(event.kind==='notice') {
+        const row=lead.shareReports && db.prepare(`SELECT t.title,m.text FROM child_reports r
+          JOIN messages m ON m.id=r.message_id JOIN threads t ON t.id=r.thread_id AND t.project_id=m.project_id
+          JOIN child_bindings b ON b.thread_id=t.id AND b.provider=r.provider AND b.session_id=r.session_id
+          WHERE r.message_id=? AND m.project_id=? AND t.status='open'`).get(event.messageId,lead.projectId)
+        return {...event,...(row?{sender:row.title,excerpt:String(row.text).slice(0,1400)}:{status:'withheld'})}
+      }
+      return {...event,...orders.inspect(lead,String(event.taskKey),String(event.orderId))}
+    })
+  }
+  const current=(id:string)=>turnById.get(id) as LeadTurn|undefined
+  function timeline(project:string) {
+    const traces=db.prepare('SELECT trace FROM lead_calls WHERE turn_id=? ORDER BY rowid')
+    const entries=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE project_id=? ORDER BY seq').all(project) as LeadTurn[]
+    return entries.map(row=>({...row,error:row.error?JSON.parse(row.error) as ModelFailure:null,
+      traces:traces.all(row.id).map(t=>JSON.parse(String(t.trace)) as ExchangeTrace),
+      events:row.origin==='reports'?events(row.id):[]}))
+  }
+  function finish(id:string,result:{text:string;model:string}|{error:ModelFailure},pause=false) {
+    return tx(()=>{
+      const e='error' in result?result.error:null
+      const state=!e?'completed':e.code==='cancelled'?'cancelled':e.code==='delivery_unknown'?'unknown':'failed'
+      const {changes}=db.prepare(`UPDATE lead_turns SET status=?,output=?,model=coalesce(?,model),error=?,updated=?
+        WHERE id=? AND status='running'`).run(state,'text' in result?result.text:null,'model' in result?result.model:null,
+          e?JSON.stringify(e):null,Date.now(),id)
+      if(changes && pause && e) {
+        db.prepare('INSERT OR REPLACE INTO lead_pauses SELECT project_id,conversation,? FROM lead_turns WHERE id=?').run(e.message,id)
+      }
+      if(changes) bump(db)
+      return !!changes
+    })
+  }
+  return {
+    get,list,busy,orders,current,receive,enqueue,configure,finish,
+    pause:(conversation:string)=>db.prepare('SELECT reason FROM lead_pauses WHERE conversation=?').get(conversation)?.reason as string|undefined,
+    resume:(conversation:string)=>db.prepare('DELETE FROM lead_pauses WHERE conversation=?').run(conversation),
+    transact(requestId:string,raw:Input,fn:()=>object) {
+      return tx(()=>{
+        const digest=createHash('sha256').update(JSON.stringify(raw)).digest('hex')
+        const prior=db.prepare('SELECT * FROM lead_receipts WHERE id=?').get(requestId)
+        if(prior) {
+          if(prior.fingerprint!==digest) return conflict('此请求编号已经用于其他内容。')
+          return JSON.parse(String(prior.result)) as {id:string}
+        }
+        const result=fn()
+        db.prepare('INSERT INTO lead_receipts VALUES (?,?,?)').run(requestId,digest,JSON.stringify(result))
+        bump(db)
+        return result
+      })
+    },
+    recover() {
+      tx(()=>{
+        const {changes}=db.prepare(`UPDATE lead_turns SET status='unknown',error=?,updated=? WHERE status='running'`)
+          .run(JSON.stringify({code:'delivery_unknown',message:errorMessages.delivery_unknown}),Date.now())
+        if(orders.recover() || changes) bump(db)
+      })
+    },
+    collect(lead:Lead) {
+      if(!unclaimed.get(lead.projectId)) return false
+      return tx(()=>{const result=collect(lead);if(result) bump(db);return result})
+    },
+    claim(lead:Lead) {
+      if(!next.get(lead.conversation)||running.get(lead.projectId)) return
+      return tx(()=>{
+        const fresh=get(lead.projectId)
+        if(!fresh?.active || fresh.version!==lead.version || fresh.conversation!==lead.conversation || running.get(lead.projectId)) return
+        const row=next.get(lead.conversation) as LeadTurn|undefined
+        if(!row) return
+        db.prepare(`UPDATE lead_turns SET status='running',model=?,provider=?,revision=?,updated=? WHERE id=?`)
+          .run(lead.model,lead.provider,lead.version,Date.now(),row.id)
+        bump(db)
+        return row
+      })
+    },
+    withdraw(lead:Lead,id:string) {
+      if(!db.prepare("UPDATE lead_turns SET status='cancelled',updated=? WHERE conversation=? AND id=? AND status='queued'")
+        .run(Date.now(),lead.conversation,id).changes) return conflict('该轮次已离开队列，请刷新核对。')
+      return {id}
+    },
+    trace(id:string,value:ExchangeTrace) {
+      db.prepare(`INSERT INTO lead_calls VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET trace=excluded.trace
+        WHERE lead_calls.turn_id=excluded.turn_id`).run(value.requestId,id,JSON.stringify(value))
+    },
+    context(lead:Lead,row:LeadTurn) {
+      const history=db.prepare(`SELECT input,output FROM lead_turns WHERE conversation=? AND seq<? AND status='completed'
+        ORDER BY seq DESC LIMIT 12`).all(lead.conversation,row.seq).reverse().flatMap(item=>[
+          ...(item.input?[{role:'user' as const,text:String(item.input)}]:[]),{role:'assistant' as const,text:String(item.output)}])
+      const input=row.origin==='user'?{origin:'user' as const,text:row.input}:{origin:'reports' as const,reports:reports(lead,row.id)}
+      return {history,input,snapshot:orders.snapshot(lead)}
+    },
+    view(projectId:string) {
+      const lead=get(projectId)
+      const turns=timeline(projectId)
+      if(!lead && !turns.length) return
+      const noticeIds=lead?db.prepare("SELECT message_id FROM lead_inbox WHERE conversation=? AND kind IN ('notice','local')")
+        .all(lead.conversation).map(row=>String(row.message_id)):[]
+      return {lead,turns,orders:orders.view(projectId),proposals:orders.proposals(projectId),noticeIds}
+    },
+  }
+}
