@@ -28,6 +28,7 @@ const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/compose-images.js', ['compose-images.js', 'text/javascript; charset=utf-8']],
   ['/lead.js', ['lead.js','text/javascript; charset=utf-8']],
   ['/lead-draft.js', ['lead-draft.js','text/javascript; charset=utf-8']],
   ['/dictation.js', ['dictation.js','text/javascript; charset=utf-8']],
@@ -58,6 +59,7 @@ for (const [path, location] of [
 ]) assets.set('/vendor/' + path + '.js', [location, 'text/javascript; charset=utf-8'])
 const contentPolicy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const maxRequestBytes = 256 * 1024
+const maxPasteRequestBytes = 7 * 1024 * 1024
 
 function sendJson(response: ServerResponse, status: number, data: unknown) {
   response.writeHead(status, {'Content-Type': 'application/json; charset=utf-8'})
@@ -138,7 +140,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   models:typeof createModelAccounts=createModelAccounts) {
   // An installed desktop bundle is not a project directory.
   const store = openWorkbench(home, process.env.THREADS_DESKTOP_EMBEDDED==='1'?'':undefined)
-  const media = createMedia(socketPath,home)
+  const media = createMedia(socketPath,home,store.lead.viewImage)
   const subscribers = new Set<ServerResponse>()
   function notifySubscribers(frame: string) {
     for (const subscriber of subscribers) {
@@ -711,8 +713,13 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         response.writeHead(302,{Location:target})
         return response.end()
       }
-      if(request.method==='POST' && path==='/api/lead') {
-        const input=await readJson(request,response)
+      if(request.method==='POST' && (path==='/api/lead' || path==='/api/lead/images')) {
+        const paste=path==='/api/lead/images'
+        const input=await readJson(request,response,paste?maxPasteRequestBytes:maxRequestBytes)
+        const fields=input as {type?:unknown;pictures?:unknown}|null
+        if(paste && (fields?.type!=='send' || fields.pictures===undefined)) {
+          throw new WorkbenchError(400,'此入口仅接收附有图片的主会话消息。')
+        }
         const target=store.lead.probe(input)
         const boundary=target && await connectDesktop(socketPath,rpc=>idleBoundary(rpc,target.path,target.owner,()=>closed)).catch(()=>undefined)
         return sendJson(response,200,await runtime.action(input,target && boundary && {...target,...boundary}))
@@ -769,8 +776,18 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         const visible=media.present(state)
         sendJson(response, 200, {...visible,leadRevision:runtime.revision()+accountRevision,
           claudeCli:{models:claudeModels,efforts:claudeEfforts,profile:Boolean(process.env.THREADS_CLAUDE_SETTINGS)},
-          projects:visible.projects.map(p=>({...p,coordinationVersion:5,residentDispatch:true,projectBackground:true,
-            historyNotice:historyNotice(p.id),handoffCheck:store.lead.control.pendingCheck(p.id),...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
+          projects:visible.projects.map(p=>{
+            const view=runtime.view(p.id)
+            if(view) {
+              const images=store.lead.imageIndex(p.id)
+              view.coordination.turns=view.coordination.turns.map(turn=>{
+                const names=images.get(turn.id)
+                return names?{...turn,attachments:media.turnAttachments(p.id,turn.id,names)}:turn
+              })
+            }
+            return {...p,coordinationVersion:5,residentDispatch:true,projectBackground:true,
+              historyNotice:historyNotice(p.id),handoffCheck:store.lead.control.pendingCheck(p.id),...view}
+          }),antigravityConnected:antigravity.connected()})
         return
       }
       if (request.method === 'GET' && /^\/api\/media\/[0-9a-f]{64}$/u.test(path)) {
@@ -780,7 +797,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         return
       }
       if (request.method === 'POST' && (path === '/api/action' || path === '/api/send' || path === '/api/action/images')) {
-        const action = await readJson(request, response, path === '/api/action/images' ? 7*1024*1024 : maxRequestBytes)
+        const action = await readJson(request, response, path === '/api/action/images' ? maxPasteRequestBytes : maxRequestBytes)
         const result = await act(action)
         const {id,changed:updated}=result
         sendJson(response,200,{id,...('queuedInstead' in result && result.queuedInstead ? {queuedInstead:true} : {})})

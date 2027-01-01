@@ -7,6 +7,7 @@ import {readId,readRequest,readText,WorkbenchError,type openWorkbench} from './w
 import {retrySpec} from './project-brief.ts'
 import type {createCliRunner} from './cli-tasks.ts'
 import {conflict,readConfig,type Input,type Lead,type LeadConfig,type LeadTurn} from './lead-store.ts'
+import {pictureInputs} from './child-images.ts'
 
 export type Accounts={
   state:()=>{accounts:{provider:ProviderId;profileId:string;models:ModelInfo[];canInfer:boolean;status:string}[]}
@@ -33,7 +34,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     const ready=account?.canInfer && account.status==='ready'
     const supported=model && (cfg.effort==='default'||model.efforts?.includes(cfg.effort))
     return {modelMissing:!!ready && !supported,
-      provider:ready && supported?accounts.provider(cfg.provider,cfg.profileId):undefined}
+      provider:ready && supported?accounts.provider(cfg.provider,cfg.profileId):undefined,
+      // Only a catalog that names image input for this exact model counts.
+      imageInput:!!ready && !!supported && !!model?.imageInput}
   }
   const available=(cfg:LeadConfig)=>selection(cfg).provider
   function check(project:string,p:Input) {
@@ -68,8 +71,15 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         }
         data.recordBackground(row.id,background)
       }
+      // A turn whose pasted images cannot be read fails here. It never
+      // continues as a text-only turn with the images quietly left out.
+      if(data.images(row.id).length && (!selection(lead).imageInput || data.imageModel(row.id)!==lead.model)) {
+        data.finish(row.id,{error:failure({},'image_input_unsupported')})
+        return
+      }
+      const context=data.context(lead,row,background)
       const result=await coordinate({
-        ...data.context(lead,row,background),mode:store.brief.plans.mode(key),profileId:lead.profileId,model:lead.model,effort:lead.effort,
+        ...context,mode:store.brief.plans.mode(key),profileId:lead.profileId,model:lead.model,effort:lead.effort,
         conversationId:lead.conversation,provider,signal:task.stop.signal,agents:orders.agents(lead),
         trace:t=>{startedRequest=true;if(valid()) data.trace(row.id,t)},
         execute:commands=>{
@@ -88,9 +98,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       })
       if(!valid()) return
       data.finish(row.id,result,'error' in result && pauseOn.has(result.error.code))
-    } catch {
+    } catch (issue) {
       if(valid()) {
-        const error=failure({},startedRequest?'delivery_unknown':'cancelled')
+        const error=issue instanceof ProviderError?issue.detail:failure({},startedRequest?'delivery_unknown':'cancelled')
         data.finish(row.id,{error},startedRequest)
       }
     } finally {
@@ -145,6 +155,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const cfg=readConfig(p.config)
       if(!available(cfg)) return conflict('请先授权，并从该账号的可用清单选择模型和推理等级。')
       return data.transact(requestId,p,()=>{
+        if(data.hasQueuedImages(project) && data.get(project)?.model!==cfg.model) {
+          return conflict('队列中有带图片的消息。请先让原模型处理，或撤回后再更换模型。')
+        }
         const old=p.queueStamp!==undefined && data.get(project)
         const current=old?available(old):undefined
         const canMove=!!old && (!current || !!data.pause(old.conversation) || !!quotaHold(old,current))
@@ -172,6 +185,18 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     if(p.type==='readSource') return data.guides.readSource(check(project,p),p)
     if(p.type==='saveSource') return data.transact(requestId,p,()=>data.guides.saveSource(check(project,p),p))
     if(p.type==='saveGuide') return data.transact(requestId,p,()=>data.guides.save(check(project,p),p))
+    if(p.type==='send') return data.transact(requestId,p,write=>{
+      const lead=check(project,p)
+      const pictures=p.pictures===undefined?undefined:pictureInputs(p.pictures)
+      if(p.pictures!==undefined && !pictures) {
+        throw new WorkbenchError(400,'每次最多粘贴 4 张有效的 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。每张最长边 8192 像素，总像素不超过 16777216。')
+      }
+      if(pictures && !selection(lead).imageInput) {
+        return conflict('当前模型未确认支持图片输入，图片没有发送。请更换模型，或移除图片后只发送文字。')
+      }
+      const save=pictures && (()=>write(pictures).map((name,index)=>({name,encoded:pictures[index]})))
+      return data.clarifications.send(lead,readText(p.text,'消息',32000,!!save),p,save)
+    })
     const lead=check(project,p)
     // Existing review and CLI actions already own their transactions and
     // idempotence checks. Bind them to the selected run, never caller IDs.
@@ -200,7 +225,6 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       return result
     }
     return data.transact(requestId,p,()=>{
-      if(p.type==='send') return data.clarifications.send(lead,readText(p.text,'消息',32000),p)
       if(p.type==='confirmClarification' || p.type==='dismissClarification') return data.clarifications.decide(lead,p)
       if(p.type==='checkDelivery') return data.checkDelivery(lead,p)
       if(p.type==='confirmBasis') return orders.confirmBasis(lead,p)
@@ -230,6 +254,10 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         if(row.origin==='reports') {
           if(p.type!=='retryTurn') return conflict('请使用重新汇总。')
           return data.retryReports(lead,row.id)
+        }
+        const imageModel=data.imageModel(row.id)
+        if(p.type==='retryTurn' && imageModel && (imageModel!==lead.model || !selection(lead).imageInput)) {
+          return conflict('这一轮附带图片。请使用发送时的图片模型重新提问。')
         }
         return data.retryUser(lead,row,p.type==='reconcileTurn')
       }
@@ -297,10 +325,10 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       if(!view) return
       const {lead,turns,...details}=view
       const task=active.get(project)
-      const {provider,modelMissing}=lead?selection(lead):{}
+      const {provider,modelMissing,imageInput}=lead?selection(lead):{}
       const hold=lead && (data.pause(lead.conversation)??quotaHold(lead,provider))
       const queueChange=lead && (!provider || hold)?data.queueChange(lead):undefined
-      return {lead:lead?{...lead,autoText:autoText(lead),connected:!!provider,modelMissing,hold,queueChange}:null,coordination:{...details,
+      return {lead:lead?{...lead,autoText:autoText(lead),connected:!!provider,modelMissing,imageInput:!!imageInput,hold,queueChange}:null,coordination:{...details,
         turns:turns.map(t=>t.id===task?.id?{...t,partial:task.partial,stopping:task.stop.signal.aborted}:t)}}
     },
     close() {

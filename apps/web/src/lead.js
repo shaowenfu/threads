@@ -78,7 +78,7 @@ export function projectRows(project) {
   for(const o of c.orders) if(o.conversation===active) latest.set(o.key,Math.max(latest.get(o.key)||0,o.revision))
   for(const t of c.turns) {
     const base={source:'lead',threadId:null,conversation:t.conversation,turnId:t.id,sessionName:t.model}
-    if(t.input) changes.push({...base,id:'user-'+t.id,kind:'prompt',text:t.input,createdAt:t.created})
+    if(t.input || t.attachments?.length) changes.push({...base,id:'user-'+t.id,kind:'prompt',text:t.input||'',createdAt:t.created,attachments:t.attachments})
     const orders=byTurn.get(t.id)||[]
     const current=active===t.conversation
     const currentOrder=o=>current && o.conversation===active && latest.get(o.key)===o.revision

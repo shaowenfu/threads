@@ -1,15 +1,22 @@
 // Only the Coordinator decides when a model or tool may run. A provider is a
 // single Responses transport, never an agent, account router or retry loop.
+import type {ImageMime} from './image-input.ts'
+
 export type ProviderId='codex-subscription'|'openrouter'
-export type ModelInfo={id:string;label:string;efforts?:string[]}
+// imageInput is only set when the provider's own catalog confirms image input
+// for that model. An absent flag means unknown, never "probably supported".
+export type ModelInfo={id:string;label:string;efforts?:string[];imageInput?:true}
 export function validModelId(value:unknown):value is string {
   // OpenRouter uses a single leading tilde for floating model aliases.
   return typeof value==='string' && value.length<=200 && /^~?[a-zA-Z0-9_./:@+-]+$/u.test(value)
 }
 export type ToolSpec={name:string;description:string;inputSchema:Record<string,unknown>}
 export type ToolCall={callId:string;name:string;arguments:string}
+// One user turn with pasted images. Text and images belong to the same message.
+export type ModelImage={mime:ImageMime;data:string}
 export type ModelMessage=
   | {type:'text';role:'assistant'|'user';text:string}
+  | {type:'image';role:'user';text:string;images:ModelImage[]}
   | {type:'continuation';ref:object}
   | {type:'tool_result';callId:string;output:string}
 export type TurnInput={
@@ -47,6 +54,8 @@ export const errorMessages={
   auth_rejected:'当前账号未获得此项权限。',
   credential_store_error:'无法安全保存授权，已停止使用该账号。',
   model_unavailable:'所选模型不在该账号当前的模型列表中，请重新选择。',
+  image_input_unsupported:'所选模型的目录未确认支持图片输入，图片没有发送。请更换模型后重新发送。',
+  image_unavailable:'附带的图片无法读取或已损坏，没有发送给模型。请重新粘贴后发送。',
   incomplete_response:'响应缺少结束确认，未执行本次工具请求。',
   protocol_error:'响应格式或工具参数不一致，未执行本次工具请求。',
   request_conflict:'同一请求编号不能用于不同内容。',

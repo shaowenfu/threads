@@ -31,7 +31,11 @@ Switching model accounts starts a fresh Coordinator conversation, even when retu
 
 The following controls apply when Codex itself owns the center conversation. **插话** or **Ctrl+Enter** (⌘+Enter on Mac) targets only the current turn. A workbench-created Coordinator uses the connection that started that turn. An existing Desktop chat can accept [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn) only if the connected server controls that turn. If a separate Desktop process owns it, the draft stays in the browser. Use the original window for immediate input or choose **排队**. Threads never retries an uncertain delivery. Check Desktop before sending it again. Claude and Antigravity wait for an idle session.
 
-For a connected desktop member, paste images in the right-hand input, with or without text. Each message can include up to four PNG, JPEG, WebP or GIF images totaling 5 MiB. Unsent images stay in this tab until reload. Submitted images remain in the private workbench directory. A connected child receives local file paths and needs read access to view them.
+Paste screenshots or images into the main conversation when the built-in Coordinator's selected model lists image input. Preview or remove the attachments, then send with or without text. Each message supports up to four distinct PNG, JPEG, WebP or GIF images totaling 5 MiB. Each image can be up to 8192 pixels on either side and 16,777,216 pixels overall.
+
+Images stay in the original project's conversation and model draft in the current tab. After a failed send, use **取回草稿** to recover the text and images. If the receipt is uncertain, resending the same text and images in the same configuration reuses the original request ID. Reloading clears unsent image bytes. Sent images appear in local history and are shared with the selected model for the current turn, including any tool continuations. Later turns receive text history only. An assignment proposed on an image turn shows its text for review before dispatch. The workbench does not attach that screenshot to the assignment.
+
+The right pane still accepts pasted images for desktop members and sends them local file paths. Those sessions need read access. The direct Codex main view and CLI member inputs show a notice when you try to paste an image into them.
 
 ### Built-in Coordinator
 

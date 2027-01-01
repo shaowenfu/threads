@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {jpegData,png,pngData,pngWithSize} from './fixtures/pasted-images.mjs'
 import {test} from 'node:test'
 import {randomUUID} from 'node:crypto'
 import {CodexSubscriptionProvider,OpenRouterProvider} from '../packages/adapters/src/responses-provider.ts'
@@ -396,4 +397,121 @@ test('OpenRouter selects Responses text models with tools, accepts floating alia
   assert.equal(posted.length,1)
   assert.deepEqual(posted[0].reasoning,{effort:'max'})
   assert.deepEqual(posted[0].provider,{require_parameters:true,allow_fallbacks:false})
+})
+
+const imageCatalog=[
+  {id:'vision',name:'Vision',architecture:{input_modalities:['text','image'],output_modalities:['text']}},
+  {id:'text-only',name:'Text only',architecture:{input_modalities:['text'],output_modalities:['text']}},
+  {id:'unlisted'}
+]
+function imageService() {
+  const posted=[]
+  const service=new OpenRouterProvider(async()=>'synthetic-only-key',{fetch:async(url,init)=>{
+    if(url.endsWith('/models')) return Response.json({data:imageCatalog})
+    const body=JSON.parse(init.body)
+    posted.push({body,bytes:Buffer.byteLength(init.body)})
+    return stream([complete(undefined,{model:body.model})])
+  }})
+  const send=(model,messages)=>Array.fromAsync(service.streamTurn({
+    profileId:'profile',model,requestId:randomUUID(),conversationId:'fixture',
+    messages,tools:[],instructions:'Reply in text.',signal:new AbortController().signal
+  }))
+  return {service,posted,send}
+}
+
+test('pasted images reach the model as decodable image parts, never as a text placeholder',async()=>{
+  const {service,posted,send}=imageService()
+  // Only a catalog that names image input earns the capability.
+  assert.deepEqual(await service.listModels('profile'),[
+    {id:'vision',label:'Vision',imageInput:true},{id:'text-only',label:'Text only'},{id:'unlisted',label:'unlisted'}])
+  const image={type:'image',role:'user',text:'看这张截图',images:[{mime:'image/png',data:pngData},{mime:'image/jpeg',data:jpegData}]}
+  const [done]=await send('vision',[{type:'text',role:'user',text:'之前的问题'},
+    {type:'text',role:'assistant',text:'之前的回答'},image])
+  assert.equal(done.type,'completed')
+  assert.equal(posted.length,1)
+  assert.deepEqual(posted[0].body.input.slice(0,2),[{role:'user',content:'之前的问题'},{role:'assistant',content:'之前的回答'}])
+  const message=posted[0].body.input[2]
+  assert.equal(message.role,'user')
+  assert.deepEqual(message.content[0],{type:'input_text',text:'看这张截图'})
+  assert.deepEqual(message.content.slice(1).map(part=>part.type),['input_image','input_image'])
+  for(const [part,expected,mime] of [[message.content[1],png,'image/png'],[message.content[2],Buffer.from(jpegData,'base64'),'image/jpeg']]) {
+    const url=part.image_url
+    assert.ok(url.startsWith('data:'+mime+';base64,'),url.slice(0,30))
+    assert.ok(Buffer.from(url.slice(url.indexOf(',')+1),'base64').equals(expected),'the model receives the pasted bytes')
+  }
+  // An image-only message has no text part at all.
+  await send('vision',[{type:'image',role:'user',text:'',images:[{mime:'image/png',data:pngData}]}])
+  assert.deepEqual(posted[1].body.input,[{role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,'+pngData}]}])
+  // Text turns keep their original string content.
+  await send('vision',[{type:'text',role:'user',text:'纯文字'}])
+  assert.deepEqual(posted[2].body.input,[{role:'user',content:'纯文字'}])
+  // A model without the confirmation is never asked, and nothing is sent for it.
+  for(const model of ['text-only','unlisted']) {
+    const [refused]=await send(model,[image])
+    assert.equal(refused.type,'failed')
+    assert.equal(refused.error.code,'image_input_unsupported')
+  }
+  assert.equal(posted.length,3)
+})
+
+test('a model request re-checks image content, media type, count and size before sending',async()=>{
+  const {service,posted,send}=imageService()
+  await service.listModels('profile')
+  const oversized=pngWithSize(5*1024*1024+1)
+  const atLimit=pngWithSize(5*1024*1024)
+  const forged=[
+    [{mime:'image/png',data:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64')}],
+    [{mime:'image/png',data:jpegData}],
+    [{mime:'image/jpeg',data:pngData}],
+    [{mime:'image/svg+xml',data:pngData}],
+    [{mime:'image/png',data:pngData+' '}],
+    [{mime:'image/png',data:pngData.slice(1)}],
+    [{mime:'image/png',data:''}],
+    [{mime:'image/png',data:pngData},{mime:'image/png',data:null}],
+    Array.from({length:5},()=>({mime:'image/png',data:pngData})),
+    [{mime:'image/png',data:oversized.toString('base64')}],
+    [{mime:'image/png',data:atLimit.toString('base64')},{mime:'image/png',data:pngData}],
+    []
+  ]
+  for(const [index,images] of forged.entries()) {
+    const [event]=await send('vision',[{type:'image',role:'user',text:'x',images}])
+    assert.equal(event.type,'failed','case '+index)
+    assert.equal(event.error.code,'protocol_error','case '+index)
+  }
+  assert.equal(posted.length,0)
+  // The limit is inclusive, and an image turn may exceed the text-only body cap.
+  const [accepted]=await send('vision',[{type:'image',role:'user',text:'x',images:[{mime:'image/png',data:atLimit.toString('base64')}]}])
+  assert.equal(accepted.type,'completed')
+  assert.equal(posted.length,1)
+  assert.ok(posted[0].bytes>512*1024 && posted[0].bytes<8*1024*1024)
+  // The text budget still applies beside an image.
+  const [overBudget]=await send('vision',[{type:'image',role:'user',text:'界'.repeat(108_000),images:[{mime:'image/png',data:pngData}]}])
+  assert.equal(overBudget.error.code,'budget_exhausted')
+  assert.equal(posted.length,1)
+})
+
+test('a subscription catalog without image confirmation never receives an image turn',async()=>{
+  const {service,calls,send}=fixture([stream([complete()])])
+  await service.listModels('profile')
+  const [event]=await send({messages:[{type:'image',role:'user',text:'看图',images:[{mime:'image/png',data:pngData}]}]})
+  assert.equal(event.error.code,'image_input_unsupported')
+  assert.equal(calls.length,0)
+})
+
+test('the subscription adapter accepts a model with explicit image input',async()=>{
+  const requests=[]
+  const service=new CodexSubscriptionProvider(async()=>'fixture-subscription-token',{fetch:async(url,init)=>{
+    if(url.endsWith('/models')) return Response.json({models:[
+      {slug:id,visibility:'list',input_modalities:['text','image']}
+    ]})
+    requests.push(JSON.parse(init.body))
+    return stream([complete()])
+  }})
+  assert.deepEqual(await service.listModels('profile'),[{id,label:id,imageInput:true}])
+  const [result]=await Array.fromAsync(service.streamTurn({
+    profileId:'profile',model:id,requestId:randomUUID(),conversationId:'fixture',instructions:'Reply.',tools:[],
+    signal:new AbortController().signal,messages:[{type:'image',role:'user',text:'',images:[{mime:'image/png',data:pngData}]}]
+  }))
+  assert.equal(result.type,'completed')
+  assert.deepEqual(requests[0].input,[{role:'user',content:[{type:'input_image',image_url:'data:image/png;base64,'+pngData}]}])
 })

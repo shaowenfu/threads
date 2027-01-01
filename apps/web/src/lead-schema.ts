@@ -48,6 +48,16 @@ export function installLead(db:DatabaseSync) {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS lead_turn_queue ON lead_turns(project_id,conversation,status,seq);
     CREATE UNIQUE INDEX IF NOT EXISTS one_running_lead ON lead_turns(project_id) WHERE status='running';
+    -- Pasted images belong to exactly one turn, and through it to one project
+    -- and conversation. The file name is never supplied by the browser. A
+    -- retried turn points at the same stored files instead of copying them.
+    CREATE TABLE IF NOT EXISTS lead_turn_images (
+      turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      digest TEXT NOT NULL,
+      model TEXT NOT NULL,
+      PRIMARY KEY(turn_id, name)
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS lead_calls (
       id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE, trace TEXT NOT NULL
     ) STRICT;

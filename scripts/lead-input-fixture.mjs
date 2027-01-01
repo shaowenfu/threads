@@ -63,7 +63,7 @@ export async function fixture(t) {
       return route.fulfill({json:state})
     }
     if(url.pathname==='/api/events') return route.fulfill({contentType:'text/event-stream',body:': fixture\n\n'})
-    if(['/api/lead','/api/action','/api/action/images'].includes(url.pathname) && route.request().method()==='POST') {
+    if(['/api/lead','/api/lead/images','/api/action','/api/action/images'].includes(url.pathname) && route.request().method()==='POST') {
       const gate=Promise.withResolvers()
       const action=route.request().postDataJSON()
       calls.push({action,path:url.pathname,reply:gate.resolve})

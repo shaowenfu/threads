@@ -89,7 +89,8 @@ export function createModelAccounts(home:string, options:Options = {}) {
         return {
           provider:a.provider, profileId:a.profileId, canInfer,
           status:a.status === 'ready' && !canInfer ? 'disconnected' as const : a.status,
-          models:canInfer ? a.models.map(({id,label,efforts}) => ({id,label,...(efforts?.length?{efforts:[...efforts]}:{})})) : [],
+          models:canInfer ? a.models.map(({id,label,efforts,imageInput}) => ({id,label,...(efforts?.length?{efforts:[...efforts]}:{}),
+            ...(imageInput?{imageInput:true as const}:{})})) : [],
           ...(a.error ? {error:a.error} : {}),
         }
       }),

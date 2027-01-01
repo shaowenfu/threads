@@ -25,9 +25,10 @@ function options(select, rows, value) {
   if (select.value!==value) select.value=rows.some(([id])=>id===value)?value:''
 }
 
-function modelLabel({id,label}) {
+function modelLabel({id,label,imageInput}) {
   const name = label && label!==id ? label+' · '+id : id
-  return id.startsWith('~') ? name+'（可变别名）' : name
+  // Only a catalog that confirms image input earns the marker.
+  return name+(id.startsWith('~')?'（可变别名）':'')+(imageInput?'（可接收图片）':'')
 }
 
 export function handoffReview(project) {

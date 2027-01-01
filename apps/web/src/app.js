@@ -1,5 +1,6 @@
 import {projectDialog,inviteDialog} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
+import {allowedPictures, clipboardImages, createPictureDrafts, encodePicture, pictureLimitMessage} from '/compose-images.js'
 
 let leadUI,goalsUI,sourcesUI,workUI,backgroundUI
 const earlier = new Set()
@@ -96,6 +97,7 @@ let projectId = sessionStorage.getItem('project')
 let threadId = sessionStorage.getItem('thread')
 const draftKey = (id = '') => 'draft:' + projectId + ':' + id
 const sendingDrafts = new Set()
+const discussionShortcut = /^\/(?:in-your-own-words|reframe)(?=\s|$)/iu
 const textOutboxes = new Map()
 const switchingModes = new Set()
 const settingUpCoordinators = new Set()
@@ -116,54 +118,75 @@ function moveSetupDraft(destination) {
     sessionStorage.removeItem(source)
   }
 }
-const draftImages = new Map()
+const pendingPastes = new Map()
+const draftImages = createPictureDrafts({
+  createUrl: file => URL.createObjectURL(file),
+  revokeUrl: url => URL.revokeObjectURL(url),
+})
 function showPictures(form) {
   const list = form.querySelector('.draft-images')
   if (!list) return
-  const images = draftImages.get(form.dataset.draft) || []
-  list.replaceChildren(...images.map(({url},index) => {
+  list.replaceChildren(...draftImages.list(form.dataset.pictureDraft).map((entry,index) => {
     const remove = document.createElement('button')
     remove.type = 'button'
     remove.title = '移除图片 ' + (index+1)
     remove.setAttribute('aria-label',remove.title)
     remove.innerHTML = '<img alt="粘贴的图片">' + icon('x')
-    remove.querySelector('img').src = url
+    remove.querySelector('img').src = entry.url
     remove.onclick = () => {
       if (sendingDrafts.has(form.dataset.draft)) return
-      URL.revokeObjectURL(url)
-      images.splice(index,1)
+      draftImages.remove(form.dataset.pictureDraft,index)
       showPictures(form)
-      updateSendButton(form.querySelector('textarea'))
+      updateComposer(form.querySelector('textarea'))
     }
     return remove
   }))
 }
-function encodeImage({file}) {
-  return new Promise((resolve,reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(reader.result.split(',')[1])
-    reader.onerror = () => reject(Error('无法读取图片，请重新粘贴。'))
-    reader.readAsDataURL(file)
-  })
+// A channel that cannot carry an image says so at the paste. Nothing is
+// attached, so no later send can quietly leave the image out.
+function pictureRefusal(form) {
+  if (form.dataset.thread) {
+    return isCli({provider:form.dataset.externalProvider}) ? '此成员仅接收文字，请在工作副本内引用文件。' : ''
+  }
+  if (target) return '指定子会话时只保存文字记录，不能附带图片。请先取消指定。'
+  const lead = project?.lead
+  if (!lead?.active) return '当前主会话通道仅接收文字，图片未添加。自建 Coordinator 中支持图片的模型可以接收。'
+  if (!lead.imageInput) return `当前模型（${lead.model}）未确认支持图片输入（账号未连接或模型目录未声明），图片未添加。`
+  return ''
 }
-app.addEventListener('paste', e => {
-  if (!e.target.matches('.child-write textarea')) return
-  const files = [...e.clipboardData.files].filter(f => f.type.startsWith('image/'))
+app.addEventListener('paste', async e => {
+  const area = e.target
+  if (!area.matches?.('.composer textarea')) return
+  const files = clipboardImages(e.clipboardData)
   if (!files.length) return
   e.preventDefault()
-  const form = e.target.form, key = form.dataset.draft
-  if (isCli({provider:form.dataset.externalProvider})) return notify('此成员仅接收文字，请在工作副本内引用文件。')
-  if (sendingDrafts.has(key)) return notify('正在发送，请稍后再粘贴。')
-  const images = draftImages.get(key) || []
-  const all = [...images.map(i => i.file), ...files]
-  if (all.length > 4 || all.some(f => !['image/png','image/jpeg','image/webp','image/gif'].includes(f.type))
-      || all.reduce((sum,f) => sum + f.size,0) > 5*1024*1024) {
-    return notify('最多 4 张 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。')
+  const form = area.form
+  const {draft,pictureDraft:key} = form.dataset
+  const refusal = pictureRefusal(form)
+  if (refusal) return notify(refusal)
+  if (sendingDrafts.has(draft)) return notify('正在发送，请稍后再粘贴。')
+  if (!allowedPictures(files)) return notify(pictureLimitMessage)
+  const pastedProject = projectId
+  const previous = pendingPastes.get(key)
+  const paste = (async()=>{
+    const entries = await Promise.all(files.map(async file=>({file,encoded:await encodePicture(file)})))
+    await previous?.catch(()=>{})
+    if (!state?.projects.some(p=>p.id===pastedProject)) return
+    const problem = draftImages.add(key,entries)
+    if (problem) throw Error(problem)
+  })()
+  pendingPastes.set(key,paste)
+  updateSendButton(area)
+  try { await paste }
+  catch (error) { if (projectId===pastedProject) notify(error.message) }
+  finally {
+    if (pendingPastes.get(key)===paste) pendingPastes.delete(key)
+    const current = app.querySelector(`[data-picture-draft="${CSS.escape(key)}"]`)
+    if (current) {
+      showPictures(current)
+      updateComposer(current.querySelector('textarea'))
+    }
   }
-  for (const file of files) images.push({file,url:URL.createObjectURL(file)})
-  draftImages.set(key,images)
-  showPictures(form)
-  updateSendButton(e.target)
 })
 const theme = () => document.documentElement.dataset.theme
 function setTheme(value) {
@@ -217,15 +240,15 @@ async function refresh() {
     if (next.projects.some(p => p.id === prior.id)) continue
     if (modal.open && modal.querySelector('#query')) modal.close()
     const prefix = 'draft:' + prior.id + ':'
-    for (const key of textOutboxes.keys()) if (key.startsWith(prefix)) textOutboxes.delete(key)
+    for (const [key, outbox] of textOutboxes) {
+      if (!key.startsWith(prefix)) continue
+      for (const item of outbox.items) if (item.images) draftImages.release(item.images)
+      textOutboxes.delete(key)
+    }
     for (const key of Object.keys(sessionStorage)) {
       if (key.startsWith(prefix) || key === notesKey(prior.id) || key === 'target:' + prior.id) sessionStorage.removeItem(key)
     }
-    for (const [key, images] of draftImages) {
-      if (!key.startsWith(prefix)) continue
-      for (const image of images) URL.revokeObjectURL(image.url)
-      draftImages.delete(key)
-    }
+    draftImages.dropPrefix(prefix)
     if (prior.id === projectId) {
       active = target = threadId = null
       filter = 'all'
@@ -940,7 +963,7 @@ function composer(el, id = '') {
       <form class="composer" data-thread="${id}">
         <div class="target"></div>
         ${lead ? leadUI.draft.banner : ''}
-        ${main ? '' : '<div class="draft-images"></div>'}
+        <div class="draft-images"></div>
         <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
         ${setupDraft ? '<p class="setup-draft-status" id="setup-draft-status">草稿保存在此标签页。设置后可手动发送。</p>' : ''}
         ${lead || managed ? '<div data-outbox-note hidden><div class="delivery"><span role="status"></span><span hidden><button type="button">取回草稿</button></span></div></div>' : ''}
@@ -962,18 +985,23 @@ function composer(el, id = '') {
   }
   const area = el.querySelector('textarea')
   area.placeholder = setupDraft ? '先写下项目目标或想法…' : lead ? (lead.modelMissing?'请先更换模型或等级，消息将在本机排队…':!lead.connected?'原账号未连接，发送后将在本机排队…':
-    lead.hold?'队列暂停中，消息将在本机排队…':'告诉 Coordinator 目标，或继续讨论正在进行的任务…') : main && coordinator ? coordinator.managed
+    lead.hold?'队列暂停中，消息将在本机排队…':'告诉 Coordinator 目标，或继续讨论正在进行的任务…'+(lead.imageInput?'（可粘贴图片）':'')) : main && coordinator ? coordinator.managed
     ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
     : '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
     : managed ? (thread.lastDelivery === 'running' ? '直接留言，当前轮结束后发送…' : thread.execution === 'workspace' ? '与成员对话，继续使用原工作副本…' : thread.execution === 'research' ? '继续调研原提交，只读，不运行测试…' : '直接发给这个成员，仅在此会话显示…')
     : sessionId ? `发给 ${providerName}，可粘贴图片…` : '写给这个子会话，可粘贴图片…'
   const form = area.form
-  const newDraft = form.dataset.draft !== key
+  const pictureKey = lead ? key+':pictures:'+JSON.stringify([project.coordinator?.id,lead.provider,lead.profileId,lead.model]) : key
+  const previousPictures = form.dataset.pictureDraft
   form.dataset.draft = key
+  form.dataset.pictureDraft = pictureKey
   form.toggleAttribute('data-setup-draft', setupDraft)
   if (setupDraft) area.setAttribute('aria-describedby','setup-draft-status')
-  if (newDraft) showPictures(form)
+  if (previousPictures!==pictureKey) {
+    showPictures(form)
+    if (previousPictures && draftImages.count(previousPictures)) notify('图片草稿已保留在原模型。')
+  }
   form.dataset.lead=lead?.conversation || ''
   form.dataset.leadVersion = lead?.version ?? ''
   form.dataset.coordinator = coordinator?.id || ''
@@ -1030,10 +1058,10 @@ function composer(el, id = '') {
 }
 function updateSendButton(area) {
   const form = area.form
-  const {draft, coordinator, externalSession: sessionId, externalProvider: provider, thread} = form.dataset
+  const {draft, pictureDraft, coordinator, externalSession: sessionId, externalProvider: provider, thread} = form.dataset
   const status = sessionId ? childConnection(project.threads.find(t => t.id === thread)) : null
   const send = form.querySelector('.send')
-  send.disabled = form.hasAttribute('data-listening') || form.hasAttribute('data-setup-draft') || (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
+  send.disabled = form.hasAttribute('data-listening') || form.hasAttribute('data-setup-draft') || (!area.value.trim() && !draftImages.count(pictureDraft)) || sendingDrafts.has(draft) || pendingPastes.has(pictureDraft)
   form.querySelectorAll('.send-option[type=submit]').forEach(button => {button.disabled = send.disabled})
   send.title = form.dataset.lead ? 'Enter 发送，忙时按顺序排队。Shift + Enter 换行' : isCli({provider}) ? '直接对话，忙时按序排队。设置在下一轮生效。' : status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
     : send.value === 'auto' ? 'Enter 优先插话，当前轮无法接收时排队。Ctrl + Enter 只插话，Shift + Enter 换行'
@@ -1042,12 +1070,13 @@ function updateSendButton(area) {
 function updateComposer(area) {
   leadUI?.draft.changed(area.form)
   updateSendButton(area)
-  const {draft,outbox:key,binding} = area.form.dataset
+  const {draft,pictureDraft,outbox:key,binding} = area.form.dataset
   if (area.value) sessionStorage.setItem(draft,area.value)
   else sessionStorage.removeItem(draft)
   const outbox = textOutboxes.get(key)
   if (outbox) {
-    outbox.draft = area.value ? {draft,binding,text:area.value,...draftProtection(area.form)} : null
+    const pictures=draftImages.count(pictureDraft)
+    outbox.draft = area.value || pictures ? {draft,binding,text:area.value,pictureDraft,pictures,...draftProtection(area.form)} : null
     saveTextOutbox(outbox)
   }
 }
@@ -1062,8 +1091,10 @@ function saveTextOutbox(outbox) {
   if (textOutboxes.get(outbox.key)!==outbox) return
   // Reloading is never an instruction to send. Even an in-flight send can
   // have committed before its response was lost.
-  const items = outbox.items.map(({text,status,clarification,clarifyFrom,replaceDraft,unbound})=>
-    ({text,status,clarification,clarifyFrom,replaceDraft,unbound}))
+  // Image bytes are never written to the tab store. Only their count is
+  // kept, so a reloaded draft can say that its pictures are missing.
+  const items = outbox.items.map(({text,status,clarification,clarifyFrom,replaceDraft,unbound,images,pictures,pictureDraft})=>
+    ({text,status,clarification,clarifyFrom,replaceDraft,unbound,pictureDraft,pictures:images?.length||pictures}))
   try {
     if (items.length || outbox.draft) sessionStorage.setItem(outbox.key,JSON.stringify({items,draft:outbox.draft,account:outbox.account}))
     else sessionStorage.removeItem(outbox.key)
@@ -1076,11 +1107,14 @@ function showTextOutbox(form, outbox) {
   const button = recovery.firstElementChild
   const counts = {queued:0,sending:0,draft:0,unknown:0}
   for (const item of outbox.items) counts[item.status]++
+  const otherModel = outbox.items.filter(item=>item.pictureDraft && item.pictureDraft!==form.dataset.pictureDraft)
+    .filter(item=>item.status==='draft' || item.status==='unknown').length
   status.textContent = [counts.sending?'正在发送':'',counts.queued?counts.queued+' 条本机待发':'',
-    counts.unknown?counts.unknown+' 条发送结果待核对':'',counts.draft?counts.draft+' 条草稿待取回':''].filter(Boolean).join(' · ')
+    counts.unknown?counts.unknown+' 条发送结果待核对':'',counts.draft?counts.draft+' 条草稿待取回':'',otherModel?otherModel+' 条图文草稿请切回原模型取回':''].filter(Boolean).join(' · ')
   note.firstElementChild.hidden = !status.textContent
   note.hidden = !status.textContent && !note.querySelector('.previous-drafts')
-  const saved = outbox.items.find(item=>item.status==='draft' || item.status==='unknown')
+  const saved = outbox.items.find(item=>(item.status==='draft' || item.status==='unknown') &&
+    (!item.pictureDraft || item.pictureDraft===form.dataset.pictureDraft))
   recovery.hidden = !saved
   button.textContent = saved?.status==='unknown'?'取回待核对原文':'取回草稿'
   if (saved?.unbound) button.textContent='核对旧版草稿'
@@ -1096,14 +1130,22 @@ function showTextOutbox(form, outbox) {
       return
     }
     const area = form.querySelector('textarea')
-    if (area.value) outbox.items.push({text:area.value,status:'draft',...draftProtection(form)})
+    if (sendingDrafts.has(form.dataset.draft) || pendingPastes.has(form.dataset.pictureDraft)) return
+    const pictureDraft=form.dataset.pictureDraft
+    const currentImages=draftImages.take(pictureDraft)
+    if (area.value || currentImages.length) outbox.items.push({text:area.value,status:'draft',pictureDraft,
+      images:currentImages,...draftProtection(form)})
     outbox.items.splice(outbox.items.indexOf(saved),1)
     area.value = saved.text
     if (form.dataset.lead) leadUI.draft.restore(form,saved)
+    if (saved.images?.length) draftImages.restore(pictureDraft,saved.images)
+    else if (saved.pictures) notify('这条原稿的图片已随页面刷新清除，请重新粘贴。')
+    outbox.imageRetry=saved.status==='unknown' && saved.images?.length ? saved.data : undefined
+    showPictures(form)
     updateComposer(area)
     showTextOutbox(form,outbox)
     area.focus()
-    if (saved.status==='unknown') notify('请先在原会话核对发送结果，再决定是否发送取回的原文。')
+    if (saved.status==='unknown') notify(outbox.imageRetry?'同一会话重发未改动的图文时将沿用原请求编号。':'请先在原会话核对发送结果，再决定是否发送取回的原文。')
   }
 }
 
@@ -1131,8 +1173,8 @@ function previousDrafts(outbox) {
     }
     if (saved?.account!==outbox.account || !Array.isArray(saved.items)) continue
     for (const item of [...saved.items,saved.draft]) {
-      if (item?.unbound || typeof item?.text!=='string' || !item.text) continue
-      entries.push(item)
+      if (item?.unbound || typeof item?.text!=='string' || !(item.text || item.pictures || item.images?.length)) continue
+      entries.push({...item,images:item.images??draftImages.list(item.pictureDraft)})
     }
   }
   return entries
@@ -1156,7 +1198,10 @@ function offerPreviousDrafts(form,outbox) {
       entries.map(item=>{
         const status = ['queued','sending','unknown'].includes(item.status)?'发送结果待核对':'未发送'
         const kind = item.clarification==='reframe'?'找术语':item.clarification?'复述确认':'普通消息'
-        return '<p>'+status+' · '+kind+'</p><div class="draft-original">'+esc(item.text)+'</div>'
+        const pictures = item.images.length
+          ? '<div class="draft-images">'+item.images.map(entry=>'<img alt="原会话草稿图片" src="'+esc(entry.url)+'">').join('')+'</div>'
+          : item.pictures ? '<p>原草稿的图片已随页面刷新清除。</p>' : ''
+        return '<p>'+status+' · '+kind+'</p><div class="draft-original">'+esc(item.text)+'</div>'+pictures
       }).join(''))
   }
   note.append(row)
@@ -1183,8 +1228,8 @@ function bindTextOutbox(form, lead, thread) {
         sessionStorage.removeItem(legacyKey)
       }
     } catch { /* Ignore invalid saved state. */ }
-    const items = (saved.items || []).map(({text,status,clarification,clarifyFrom,replaceDraft,unbound})=>
-      ({text,clarification,clarifyFrom,replaceDraft,unbound,status:status==='sending' || status==='unknown'?'unknown':'draft'}))
+    const items = (saved.items || []).map(({text,status,clarification,clarifyFrom,replaceDraft,unbound,pictures,pictureDraft})=>
+      ({text,clarification,clarifyFrom,replaceDraft,unbound,pictures,pictureDraft,status:status==='sending' || status==='unknown'?'unknown':'draft'}))
     outbox = {key,items,draft:saved.draft,running:false,account:lead?draftAccount(project):undefined}
     textOutboxes.set(key,outbox)
     // An upgraded tab can establish ownership only for the exact conversation currently displayed.
@@ -1198,11 +1243,13 @@ function bindTextOutbox(form, lead, thread) {
   if (outbox.draft && outbox.draft.binding!==binding) {
     const saved = outbox.draft
     const area = form.querySelector('textarea')
-    outbox.items.push({...saved,status:'draft'})
+    const images=saved.pictureDraft && draftImages.take(saved.pictureDraft)
+    outbox.items.push({...saved,status:'draft',images})
     if (sessionStorage.getItem(saved.draft)===saved.text) sessionStorage.removeItem(saved.draft)
     if (form.dataset.draft===saved.draft && area.value===saved.text) area.value = ''
     outbox.draft = null
     saveTextOutbox(outbox)
+    showPictures(form)
   }
   showTextOutbox(form,outbox)
 }
@@ -1225,7 +1272,8 @@ async function drainTextOutbox(outbox) {
       if (!bound || p.coordinator?.id!==item.owner) throw Error('会话绑定或设置已变化。')
       item.status = 'sending'
       render()
-      const response = await fetch(item.conversation?'/api/lead':'/api/action',{
+      const route = item.conversation ? (item.images?.length?'/api/lead/images':'/api/lead') : '/api/action'
+      const response = await fetch(route,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(item.data),
         signal:AbortSignal.timeout(30000),
       })
@@ -1236,6 +1284,10 @@ async function drainTextOutbox(outbox) {
       }
       if (!result.id) throw Error('未收到消息回执。')
       outbox.items.splice(outbox.items.indexOf(item),1)
+      if (item.images) {
+        draftImages.release(item.images)
+        item.images = undefined
+      }
       if (item.clarification) {
         // Only a positive receipt from this tab can advance a locally
         // queued correction. A simultaneous edit in another tab gets a 409.
@@ -1255,7 +1307,7 @@ async function drainTextOutbox(outbox) {
     } catch (issue) {
       if (item.status==='sending') item.status = 'unknown'
       for (const pending of outbox.items) if (pending.status==='queued') pending.status = 'draft'
-      if (render()) notify(issue.message+' 可从发送框取回原文。')
+      if (render()) notify(issue.message+(item.images?.length?' 可从发送框取回图文。':' 可从发送框取回原文。'))
       break
     }
   }
@@ -2442,10 +2494,12 @@ app.addEventListener('submit', async e => {
   }
   if (!form.matches('.composer:not([data-setup-draft]):not([data-listening])')) return
   const area = form.querySelector('textarea')
-  const {draft: key, coordinator, externalSession: sessionId, externalProvider: provider, thread: rightThread} = form.dataset
+  const {draft: key, pictureDraft, coordinator, externalSession: sessionId, externalProvider: provider, thread: rightThread} = form.dataset
   const roleProof = form.dataset.roleVersion ? {roleVersion:Number(form.dataset.roleVersion)} : {}
-  const images = draftImages.get(key)
-  if ((!area.value.trim() && !images?.length) || sendingDrafts.has(key)) return
+  const images = draftImages.list(pictureDraft)
+  if ((!area.value.trim() && !images.length) || sendingDrafts.has(key) || pendingPastes.has(pictureDraft)) return
+  const refusal = images.length && pictureRefusal(form)
+  if (refusal) return notify(refusal+' 草稿中的原图已保留。')
   const child = rightThread || target
   const childThread = project.threads.find(t => t.id === child)
   const handoff = leadHandoff(project)
@@ -2468,13 +2522,29 @@ app.addEventListener('submit', async e => {
   if (outbox) {
     if (form.dataset.lead && !leadUI.draft.ready(form)) return
     const protection = draftProtection(form)
+    // Discussion turns are text only. Keep everything so the user decides.
+    if (images.length && (protection.clarification || discussionShortcut.test(value.trimStart()))) {
+      notify('需求讨论暂不接收图片。草稿已保留，请先移除图片或结束讨论。')
+      return
+    }
     const destination = form.dataset.lead
       ? {type:'send',version:Number(form.dataset.leadVersion),...protection}
       : {type:'sendMemberChat',threadId:rightThread,sessionId}
+    // The images now belong to this one queued message, not to the draft.
+    const attached = images.length ? draftImages.take(pictureDraft) : undefined
+    const pictures = attached?.map(entry=>entry.encoded)
+    const data={...destination,projectId:savedProject,text:value,...(pictures?{pictures}:{})}
+    const retry=outbox.imageRetry
+    if (retry) {
+      const {requestId,...original}=retry
+      if (JSON.stringify(original)===JSON.stringify(data)) data.requestId=requestId
+      outbox.imageRetry=undefined
+    }
+    data.requestId ||= crypto.randomUUID()
     outbox.items.push({text:value,status:'queued',owner:project.coordinator?.id,conversation:form.dataset.lead,provider,
-      binding:form.dataset.binding,...protection,
-      data:{...destination,projectId:savedProject,text:value,requestId:crypto.randomUUID()}})
+      binding:form.dataset.binding,...protection,images:attached,pictureDraft:attached?pictureDraft:undefined,data})
     area.value = ''
+    showPictures(form)
     if (protection.clarification) leadUI.draft.submitted(form,protection.clarification)
     updateComposer(area)
     showTextOutbox(form,outbox)
@@ -2487,14 +2557,13 @@ app.addEventListener('submit', async e => {
   try {
     if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value, mode,...roleProof})
     else {
-      const pictures = images?.length ? await Promise.all(images.map(encodeImage)) : undefined
+      const pictures = images.length ? images.map(entry=>entry.encoded) : undefined
       const details = {threadId: child, text: value, pictures}
       await change(sessionId ? 'sendThread' : 'message',
-        sessionId ? {...details,provider,sessionId,mode,...roleProof} : details, savedProject,images?.map(i=>i.url))
-      if (images) {
-        for (const {url} of images) URL.revokeObjectURL(url)
-        draftImages.delete(key)
-        const current = app.querySelector(`[data-draft="${CSS.escape(key)}"]`)
+        sessionId ? {...details,provider,sessionId,mode,...roleProof} : details, savedProject,images.map(i=>i.url))
+      if (images.length) {
+        draftImages.drop(pictureDraft)
+        const current = app.querySelector(`[data-picture-draft="${CSS.escape(pictureDraft)}"]`)
         if (current) showPictures(current)
       }
     }

@@ -14,7 +14,7 @@ import {isAbsolute, join, resolve} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {fileURLToPath} from 'node:url'
 import type {Attachment, Binding, History} from './desktop-history.ts'
-import {validPictures, withPictures} from './child-images.ts'
+import {pictureInputs, withPictures} from './child-images.ts'
 import type {Activity} from './desktop-activity.ts'
 import type {ChildTurn, ChildStep} from '../../../packages/adapters/src/child-activity.ts'
 
@@ -132,9 +132,9 @@ function desktopProvider(value:unknown):ChildProvider {
 
 function readAction(input: Record<string, unknown>): Action {
   const type = input.type
-  const pictures = input.pictures
-  if (pictures !== undefined && (!(type === 'message' && input.threadId || type === 'sendThread') || !validPictures(pictures))) {
-    throw new WorkbenchError(400,'子会话每次最多粘贴 4 张 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。')
+  const pictures = input.pictures === undefined ? undefined : pictureInputs(input.pictures)
+  if (input.pictures !== undefined && (!(type === 'message' && input.threadId || type === 'sendThread') || !pictures)) {
+    throw new WorkbenchError(400,'子会话每次最多粘贴 4 张有效的 PNG、JPEG、GIF 或 WebP 图片，合计不超过 5 MiB。每张最长边 8192 像素，总像素不超过 16777216。')
   }
   const mode = input.mode
   if (type==='setMode') {
@@ -653,6 +653,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath) {
     `DELETE FROM coordinator_requests WHERE message_id IN (${projectMessages})`,
     `DELETE FROM deliveries WHERE message_id IN (${projectMessages})`,
     `DELETE FROM pasted_images WHERE message_id IN (${projectMessages})`,
+    'DELETE FROM lead_turn_images WHERE turn_id IN (SELECT id FROM lead_turns WHERE project_id=$project)',
     'DELETE FROM messages WHERE project_id=$project',
     'DELETE FROM threads WHERE project_id=$project',
     'DELETE FROM coordinators WHERE project_id=$project',

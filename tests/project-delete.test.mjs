@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {pngData} from './fixtures/pasted-images.mjs'
 import {randomUUID} from 'node:crypto'
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -70,7 +71,7 @@ test('project deletion requires the exact name and removes scoped database histo
   assert.ok(store.update(report,{delivery:'sending'}))
   assert.ok(store.update({...report,delivery:'sending'},{delivery:'answered',reply:'Acknowledged'}))
   const imageId = act({type:'message',projectId:first,threadId,text:'Clipboard fixture',
-    pictures:[Buffer.from('89504e470d0a1a0a','hex').toString('base64')]}).id
+    pictures:[pngData]}).id
   const imageName = raw.prepare('SELECT name FROM pasted_images WHERE message_id=?').get(imageId).name
   const workspace = join(home,'task-workspaces','fixture')
   mkdirSync(workspace,{recursive:true})

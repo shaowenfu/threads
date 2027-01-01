@@ -4,10 +4,12 @@ import {mkdirSync,mkdtempSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
 import {cliAgentIds,type AgentId} from '../../../packages/coordinator/src/commands.ts'
 import {residentAlias,readResidents,residentPermissions,sameGrant,type ResidentGrant} from './lead-residents.ts'
-import {projectClarifications} from './lead-clarifications.ts'
+import {projectClarifications,type PastedImages} from './lead-clarifications.ts'
 import type {Clarification} from '../../../packages/coordinator/src/clarification.ts'
 import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
-import {errorMessages,validModelId,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
+import {errorMessages,validModelId,ProviderError,type ModelFailure,type ModelImage,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
+import {imageMime,maxImageBytes} from '../../../packages/adapters/src/image-input.ts'
+import {storedPicture,withPictures,type PictureWriter} from './child-images.ts'
 import {WorkbenchError,readId,readText} from './workbench-store.ts'
 import {leadOrders} from './lead-orders.ts'
 import {workProgress} from './lead-progress.ts'
@@ -261,18 +263,57 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     }
     boundary.run(lead.projectId,lead.conversation)
   }
-  function post(lead:Lead,text:string) {
+  function post(lead:Lead,text:string,pasted?:PastedImages) {
     reserve(lead)
-    return {id:record(lead,'user',readText(text,'消息',32000))}
+    const id=record(lead,'user',readText(text,'消息',32000,!!pasted))
+    for(const {name,encoded} of pasted?.()??[]) {
+      addPicture.run(id,name,pictureDigest(Buffer.from(encoded,'base64')),lead.model)
+    }
+    return {id}
   }
   const priorRetry=db.prepare('SELECT 1 FROM lead_report_retries WHERE previous_id=?')
   const linkRetry=db.prepare('INSERT INTO lead_report_retries VALUES (?,?,?)')
+  const addPicture=db.prepare('INSERT INTO lead_turn_images VALUES (?,?,?,?)')
+  const pictureRows=db.prepare('SELECT name,digest,model FROM lead_turn_images WHERE turn_id=? ORDER BY rowid')
+  const pictureDigest=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex')
+  const storedPictures=(turn:string)=>pictureRows.all(turn) as {name:string;digest:string;model:string}[]
+  const queuedPictures=db.prepare(`SELECT 1 FROM lead_turn_images i JOIN lead_turns t ON t.id=i.turn_id
+    WHERE t.project_id=? AND t.status='queued' LIMIT 1`)
+  const projectPictures=db.prepare(`SELECT i.turn_id AS turnId,i.name FROM lead_turn_images i JOIN lead_turns t ON t.id=i.turn_id
+    WHERE t.project_id=? ORDER BY i.rowid`)
+  const scopedPicture=db.prepare(`SELECT i.digest FROM lead_turn_images i JOIN lead_turns t ON t.id=i.turn_id
+    WHERE t.project_id=? AND i.turn_id=? AND i.name=?`)
+  function verifiedPicture(name:string,digest:string) {
+    let bytes:Buffer
+    try { bytes=storedPicture(home,name) }
+    catch { throw new ProviderError('image_unavailable') }
+    const mime=imageMime(bytes)
+    if(!mime || pictureDigest(bytes)!==digest) throw new ProviderError('image_unavailable')
+    return {bytes,mime}
+  }
+  function pictures(turnId:string) {
+    return storedPictures(turnId).map(row=>row.name)
+  }
+  // Re-read and re-verify the stored bytes when the turn runs. A missing or
+  // altered file fails the turn instead of sending text in place of the image.
+  function turnImages(turnId:string):ModelImage[] {
+    let size=0
+    return storedPictures(turnId).map(({name,digest})=>{
+      const {bytes,mime}=verifiedPicture(name,digest)
+      size+=bytes.length
+      if(size>maxImageBytes) throw new ProviderError('image_unavailable')
+      return {mime,data:bytes.toString('base64')}
+    })
+  }
   function retryUser(lead:Lead,previous:LeadTurn,reviewOnly:boolean) {
     if(priorRetry.get(previous.id)) return conflict('本轮已有后续记录，请先核对。')
     const committed=!!db.prepare('SELECT 1 FROM lead_effects WHERE turn_id=?').get(previous.id)
     if(committed!==reviewOnly) return conflict(committed?'本轮已有派单或建议，请只读核对，避免重复派发。':'本轮没有已保存的操作。')
     if(!committed) {
       const {id}=clarifications.retry(lead,previous.id,previous.input)
+      // A retry reuses the stored files. It never writes a second copy and
+      // never re-reads them from the request.
+      for(const {name,digest,model} of storedPictures(previous.id)) addPicture.run(id,name,digest,model)
       linkRetry.run(id,previous.id,previous.id)
       return {id}
     }
@@ -362,6 +403,22 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   return {
     get,list,busy,orders,guides,current,receive,clarifications,retryUser,retryReports,configure,queueChange,finish,detachResident:grants.detach,
     control,work,backgrounds,
+    images:pictures,
+    imageModel:(turn:string)=>storedPictures(turn)[0]?.model,
+    imageIndex(project:string) {
+      const grouped=new Map<string,string[]>()
+      for(const {turnId,name} of projectPictures.all(project) as {turnId:string;name:string}[]) {
+        const names=grouped.get(turnId)
+        if(names) names.push(name)
+        else grouped.set(turnId,[name])
+      }
+      return grouped
+    },
+    viewImage(project:string,turn:string,name:string) {
+      const row=scopedPicture.get(project,turn,name)
+      if(row) return verifiedPicture(name,String(row.digest))
+    },
+    hasQueuedImages:(project:string)=>!!queuedPictures.get(project),
     hasReceipt:(id:string)=>!!db.prepare('SELECT 1 FROM lead_receipts WHERE id=?').get(id),
     saveBackground(lead:Lead,p:Input,prepared?:Prepared) {
       if(p.confirm!==true) return conflict('请确认本次要交给主模型的背景。')
@@ -421,19 +478,19 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     },
     pause:(conversation:string)=>db.prepare('SELECT reason FROM lead_pauses WHERE conversation=?').get(conversation)?.reason as string|undefined,
     resume:(conversation:string)=>db.prepare('DELETE FROM lead_pauses WHERE conversation=?').run(conversation),
-    transact(requestId:string,raw:Input,fn:()=>object) {
-      return tx(()=>{
+    transact(requestId:string,raw:Input,fn:(write:PictureWriter)=>object) {
+      return withPictures(home,write=>tx(()=>{
         const digest=createHash('sha256').update(JSON.stringify(raw)).digest('hex')
         const prior=db.prepare('SELECT * FROM lead_receipts WHERE id=?').get(requestId)
         if(prior) {
           if(prior.fingerprint!==digest) return conflict('此请求编号已经用于其他内容。')
           return JSON.parse(String(prior.result)) as {id:string}
         }
-        const result=fn()
+        const result=fn(write)
         db.prepare('INSERT INTO lead_receipts VALUES (?,?,?)').run(requestId,digest,JSON.stringify(result))
         bump(db)
         return result
-      })
+      }))
     },
     recover() {
       tx(()=>{
@@ -483,7 +540,9 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       const history=[...users,...summaries].sort((a,b)=>Number(a.seq)-Number(b.seq)).flatMap(item=>[
         ...(item.input?[{role:'user' as const,text:String(item.input)}]:[]),
         ...(!project?.stale && Number(item.revision)>=Number(lead.assistantSince??0)?[{role:'assistant' as const,text:orders.modelText(lead,String(item.output))}]:[])])
-      const input=row.origin==='user'?{origin:'user' as const,text:row.input}:{origin:'reports' as const,reports:reports(lead,row.id)}
+      const input=row.origin==='user'
+        ?{origin:'user' as const,text:row.input,...(pictures(row.id).length?{images:turnImages(row.id)}:{})}
+        :{origin:'reports' as const,reports:reports(lead,row.id)}
       const prior=users.at(-1)
       const first=users.length===8 && prior?earliest.get(lead.projectId,lead.conversation,prior.seq,'user'):undefined
       return {history,input,snapshot:{...orders.snapshot(lead,project),

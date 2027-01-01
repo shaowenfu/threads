@@ -21,7 +21,8 @@ export function installClarifications(db:DatabaseSync) {
 }
 
 type Draft={id:string;kind:ClarificationKind;draft:string;version:number|null;status:string}
-type Post=(lead:Lead,text:string)=>{id:string}
+export type PastedImages=()=>{name:string;encoded:string}[]
+type Post=(lead:Lead,text:string,pictures?:PastedImages)=>{id:string}
 const conflict=(message:string):never=>{throw new WorkbenchError(409,message)}
 const shortcut=/^\/(in-your-own-words|reframe)(?=\s|$)/iu
 const latest='这份讨论稿已变化。请刷新后核对最新内容。'
@@ -67,13 +68,16 @@ export function projectClarifications(db:DatabaseSync,post:Post) {
       if(!db.prepare('UPDATE lead_clarifications SET answer=? WHERE turn_id=? AND kind=?')
         .run(JSON.stringify(result),id,result.kind).changes) return conflict(latest)
     },
-    send(lead:Lead,text:string,p:Input) {
+    send(lead:Lead,text:string,p:Input,pictures?:PastedImages) {
       const current=open(lead)
       const command=text.match(shortcut)
       const kind=command?.[1].toLowerCase()??p.clarification
+      if(kind!==undefined && pictures) {
+        throw new WorkbenchError(400,'需求讨论暂不接收图片。请先移除图片，或结束讨论后直接发送。')
+      }
       if(kind===undefined) {
         if(current || p.clarifyFrom!==undefined || p.replaceDraft!==undefined) return conflict(waiting)
-        return post(lead,text)
+        return post(lead,text,pictures)
       }
       if(!isClarification(kind) || (p.replaceDraft!==undefined && typeof p.replaceDraft!=='boolean')) {
         throw new WorkbenchError(400,'请选择复述确认或找术语。')

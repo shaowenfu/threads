@@ -30,7 +30,8 @@ const invalid=():never=>{throw new ProviderError('invalid_tool')}
 // receipt joins the durable intent to its real run even across a process exit.
 const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o.revision,o.spec,o.state,o.priority,
     coalesce(json_extract(bg.receipt,'$.revoked'),0) AS backgroundRevoked,
-    coalesce(json_extract(bg.receipt,'$.note') OR json_array_length(bg.receipt,'$.sources')>0,0) AS privateBasis,
+    (coalesce(json_extract(bg.receipt,'$.note') OR json_array_length(bg.receipt,'$.sources')>0,0)
+      OR EXISTS(SELECT 1 FROM lead_turn_images i WHERE i.turn_id=t.id)) AS privateBasis,
     coalesce(g.original,0) AS guideVersion,coalesce(g.checked,0) AS checkedGuide,
     CASE WHEN d.message_id IS NOT NULL AND json_array_length(o.spec,'$.after')>0 THEN
       NOT EXISTS(SELECT 1 FROM lead_inputs i WHERE i.order_id=o.id) OR
@@ -172,7 +173,11 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
   const add=db.prepare(`INSERT INTO lead_orders(id,turn_id,conversation,task_key,revision,spec,priority,state,retry,created,updated)
     VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
   const queue=db.prepare(`SELECT count(*) AS n FROM lead_orders WHERE conversation=? AND state IN ('suggested','queued','starting')`)
+  const usesImages=db.prepare('SELECT 1 FROM lead_turn_images WHERE turn_id=?')
   const create=(lead:Lead,turnId:string,job:Assignment,auto:boolean,prior?:Order,note?:string,replace=false)=>{
+    // A pasted screenshot is for the selected Coordinator. Review the text a
+    // model derived from it before it can leave for a different agent.
+    if(auto && usesImages.get(turnId)) auto=false
     if(Number(queue.get(lead.conversation)?.n)>=96) throw new ProviderError('budget_exhausted')
     const id=randomUUID(),now=Date.now()
     // A withdrawn retry has no new delivery. Keep its existing task and

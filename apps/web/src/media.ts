@@ -3,7 +3,7 @@ import {constants} from 'node:fs'
 import {open, realpath} from 'node:fs/promises'
 import {homedir, tmpdir} from 'node:os'
 import {isAbsolute, join, relative, resolve} from 'node:path'
-import {imageType, maxImageBytes as limit} from './child-images.ts'
+import {imageType, maxImageBytes as limit,pictureName} from './child-images.ts'
 import {marked} from 'marked'
 import {connectDesktop} from './codex-desktop.ts'
 import type {Attachment} from './desktop-history.ts'
@@ -13,6 +13,7 @@ import type {Message} from './workbench-store.ts'
 type Project = {id:string; path:string; coordinator:{id:string}|null; messages:Message[]}
 type Local = {root:string; path:string; viewedTemp?:boolean}
 type Source = Local | {threadId:string; attachment:Attachment}
+type TurnPicture = {projectId:string;turnId:string;name:string}
 
 const missing = () => new WorkbenchError(404,'找不到此图片。')
 const codexHome = process.env.CODEX_HOME || join(homedir(),'.codex')
@@ -50,12 +51,14 @@ function image(bytes:Buffer) {
 
 // Only issue URLs for images actually referenced by messages. The browser
 // cannot supply a file path, a Desktop item ID, or a remote image URL.
-export function createMedia(socketPath?:string, home?:string) {
+export function createMedia(socketPath?:string, home?:string,
+    viewImage?:(projectId:string,turnId:string,name:string)=>{mime:string;bytes:Buffer}|undefined) {
   const sources = new Map<string,Source>()
+  const turnSources = new Map<string,TurnPicture>()
+  const mediaUrl = (scope:unknown[]) => '/api/media/' + createHash('sha256').update(JSON.stringify(scope)).digest('hex')
   function presentMessage({images,pictures,...message}:Message, project:Project) {
-    function register(source:Source) {
-      const key = createHash('sha256').update(JSON.stringify([project.id,message.id,source])).digest('hex')
-      const url = '/api/media/' + key
+    function link(source:Source) {
+      const url=mediaUrl([project.id,message.id,source])
       sources.set(url,source)
       return url
     }
@@ -67,7 +70,7 @@ export function createMedia(socketPath?:string, home?:string) {
         const file = local(project.path,imagePath) || local(join(codexHome,'attachments'),imagePath)
         const temp = isAbsolute(imagePath) && local(tmpdir(),imagePath)
         const source = file || (temp && {...temp,viewedTemp:true})
-        return source ? {...step,url:register(source)} : step
+        return source ? {...step,url:link(source)} : step
       })
       return {...message,activity:{...message.activity,steps}}
     }
@@ -78,31 +81,52 @@ export function createMedia(socketPath?:string, home?:string) {
           if (token.type !== 'image') return
           const name = decodeURIComponent(token.href)
           const file = local(project.path,name)
-          if (file) media[token.href] = register(file)
+          if (file) media[token.href] = link(file)
         })
       } catch { /* Invalid Markdown still displays as text. */ }
     }
     const attachments = []
     for (const name of pictures ?? []) {
-      if (!home || !/^paste-[a-f0-9-]{36}\.(png|jpeg|gif|webp)$/u.test(name)) continue
-      attachments.push({url:register({root:home,path:join(home,name),viewedTemp:true}),alt:'粘贴的图片'})
+      if (!home || !pictureName.test(name)) continue
+      attachments.push({url:link({root:home,path:join(home,name),viewedTemp:true}),alt:'粘贴的图片'})
     }
     for (const attachment of images ?? []) {
       if (!project.coordinator) continue
       const path = attachment.localPath
       const source = path ? local(project.path,path) || local(join(codexHome,'attachments'),path)
         : {threadId:project.coordinator.id,attachment}
-      if (source) attachments.push({url:register(source),alt:attachment.type === 'input' ? '用户图片' : '生成的图片'})
+      if (source) attachments.push({url:link(source),alt:attachment.type === 'input' ? '用户图片' : '生成的图片'})
     }
     return {...message,media:Object.keys(media).length ? media : undefined,
       attachments:attachments.length ? attachments : undefined}
   }
   return {
     invalidate() { sources.clear() },
+    // Pasted images of a main-conversation turn. The browser receives an
+    // opaque URL for this project and turn, never a file name or a path.
+    turnAttachments(projectId:string, turnId:string, names:string[]) {
+      if (!viewImage) return []
+      return names.filter(name=>pictureName.test(name)).map(name=>{
+        const url=mediaUrl([projectId,turnId,name])
+        turnSources.set(url,{projectId,turnId,name})
+        return {url,alt:'粘贴的图片'}
+      })
+    },
     present(state:{version:number; projects:Project[]}) {
+      turnSources.clear()
       return {...state,projects:state.projects.map(p=>({...p,messages:p.messages.map(m=>presentMessage(m,p))}))}
     },
     async read(url:string) {
+      const turn = turnSources.get(url)
+      if (turn) {
+        // A progress event may arrive before the browser retrieves its
+        // attachment. Check the current scoped record and content on read.
+        try {
+          const picture=viewImage?.(turn.projectId,turn.turnId,turn.name)
+          if (picture) return picture
+        } catch { /* Missing or altered attachment. */ }
+        throw missing()
+      }
       const source = sources.get(url)
       if (!source) throw missing()
       try {

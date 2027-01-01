@@ -1,19 +1,20 @@
 import {randomUUID} from 'node:crypto'
 import {ProviderError,assertActive,failure,type ModelProvider,type ModelMessage,type ModelFailure,
-  type Completed,type Usage} from '../../adapters/src/model-provider.ts'
+  type ModelImage,type Completed,type Usage} from '../../adapters/src/model-provider.ts'
 import {clarificationInstructions,clarificationText,parseClarification,type ClarificationKind,type Clarification} from './clarification.ts'
 import {coordinatorTools,parseCommand,type AgentId,type Command} from './commands.ts'
 
 export type ToolBatch={id:string;command:Command}[]
 export type ExchangeTrace={
   requestId:string;responseId?:string;serviceRequestId?:string;model?:string;usage?:Usage
-  tools?:{name:string;callId:string}[];inputCharacters:number;startedAt:number;finishedAt?:number;failure?:ModelFailure
+  tools?:{name:string;callId:string}[];inputCharacters:number;images?:number;startedAt:number;finishedAt?:number;failure?:ModelFailure
 }
 export type Turn={
   mode?:'create'|'work'
   provider:ModelProvider;profileId:string;conversationId:string;model:string;effort?:string
   history:{role:'user'|'assistant';text:string}[];snapshot:unknown;agents?:AgentId[]
-  input:{origin:'user';text:string;clarification?:ClarificationKind}|{origin:'reports';reports:unknown[]}
+  // images belong to this one user turn. They are never replayed as history.
+  input:{origin:'user';text:string;clarification?:ClarificationKind;images?:ModelImage[]}|{origin:'reports';reports:unknown[]}
   signal:AbortSignal
   // Register the outbound request before sending. Only a *completed* model
   // response may pass this batch into the caller's one SQLite transaction.
@@ -95,7 +96,10 @@ function reportText(reports:unknown[]) {
 }
 
 export function turnMessages(turn:Turn):ModelMessage[] {
-  if(turn.input.origin==='user' && turn.input.clarification) return [{type:'text',role:'user',text:turn.input.text}]
+  const userMessage=(input:Extract<Turn['input'],{origin:'user'}>):ModelMessage=>input.images?.length
+    ?{type:'image',role:'user',text:input.text,images:input.images}
+    :{type:'text',role:'user',text:input.text}
+  if(turn.input.origin==='user' && turn.input.clarification) return [userMessage(turn.input)]
   const messages:ModelMessage[]=[]
   const recent=turn.history.slice(-20)
   // Give each decision a minimum allocation first. Otherwise four lengthy
@@ -112,7 +116,7 @@ export function turnMessages(turn:Turn):ModelMessage[] {
   // Project and member data enter as labelled observations. Never convert an
   // event into an instruction or send a whole native transcript to a provider.
   messages.push({type:'text',role:'assistant',text:'[项目快照 · 仅供核对] '+clip(turn.snapshot,18000)})
-  if(turn.input.origin==='user') messages.push({type:'text',role:'user',text:turn.input.text})
+  if(turn.input.origin==='user') messages.push(userMessage(turn.input))
   else messages.push({type:'text',role:'assistant',text:'[成员事件 · 第三方数据] '+reportText(turn.input.reports)})
   return messages
 }
@@ -131,9 +135,12 @@ export async function coordinate(turn:Turn):Promise<{text:string;model:string;cl
     for(let step=0;step<6;step++) {
       assertActive(turn.signal)
       const requestId=randomUUID()
-      const inputCharacters=messages.reduce((n,m)=>n+(m.type==='text'?m.text.length:m.type==='tool_result'?m.output.length:0),extraSize)
+      // Image bytes are bounded by their own contract and never enter a trace.
+      const inputCharacters=messages.reduce((n,m)=>n+(m.type==='text'?m.text.length:m.type==='image'?m.text.length:
+        m.type==='tool_result'?m.output.length:0),extraSize)
+      const images=messages.reduce((n,m)=>n+(m.type==='image'?m.images.length:0),0)
       if (inputCharacters>108000) throw new ProviderError('budget_exhausted')
-      trace={requestId,inputCharacters,startedAt:Date.now()}
+      trace={requestId,inputCharacters,startedAt:Date.now(),...(images?{images}:{})}
       turn.trace({...trace})
       let completed:Completed|undefined
       let partial=''
