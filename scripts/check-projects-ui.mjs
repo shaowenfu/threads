@@ -8,19 +8,29 @@ const {chromium} = await import(playwright).catch(cause=>{
   throw new Error('Use an installed Playwright module via THREADS_UI_PLAYWRIGHT_MODULE.', {cause})
 })
 const origin = 'http://localhost:43171'
+const vendors = new Map([
+  ['/vendor/marked.js',new URL('marked.umd.js',import.meta.resolve('marked'))],
+  ['/vendor/purify.js',new URL('purify.min.js',import.meta.resolve('dompurify'))],
+])
 const browser = await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
 try {
   const state = {version:1,projects:[]}
   const requests = []
   const errors = []
+  const externalRequests = []
+  const mediaRequests = []
   const page = await browser.newPage({viewport:{width:1280,height:800}})
+  page.setDefaultTimeout(10000)
   await page.addInitScript(()=>{
     window.EventSource=class { constructor() {window.syncProjects=()=>this.onmessage()} }
   })
   page.on('pageerror',error=>errors.push(error.message))
   await page.route('**/*',async route=>{
     const url = new URL(route.request().url())
-    if (url.origin!==origin) return route.abort()
+    if (url.origin!==origin) {
+      externalRequests.push(url.href)
+      return route.abort()
+    }
     const pathname = url.pathname
     const json = (result,status=200)=>route.fulfill({json:result,status})
     if (pathname==='/api/state') return json(state)
@@ -55,7 +65,12 @@ try {
       state.version++
       return json({id:project.id})
     }
-    if (pathname.startsWith('/vendor/')) return route.fulfill({contentType:'text/javascript',body:''})
+    if (pathname.startsWith('/api/media/')) {
+      mediaRequests.push(pathname)
+      return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg"/>'})
+    }
+    if (pathname.startsWith('/vendor/')) return route.fulfill({contentType:'text/javascript',
+      body:vendors.has(pathname) ? await readFile(vendors.get(pathname)) : ''})
     const asset = pathname==='/' ? '/index.html' : pathname
     if (!/^\/[a-z-]+\.(?:html|js|css|svg)$/.test(asset)) return route.abort()
     const contentType = asset.endsWith('.js')?'text/javascript':asset.endsWith('.css')?'text/css':
@@ -135,10 +150,83 @@ try {
   await modal.getByRole('button',{name:'本地成员',exact:true}).waitFor()
   assert.equal(await modal.getByRole('button',{name:/历史成员|已结束本地成员|运行示例/}).count(),0)
   await modal.getByRole('button',{name:'本地成员',exact:true}).click()
-  await composer.fill('给明确选择的成员留一条笔记。')
+  await composer.fill('给明确选择的成员留一条 **笔记**。')
   await composer.press('Enter')
-  await workers.getByText('给明确选择的成员留一条笔记。',{exact:true}).waitFor()
+  await workers.getByText('给明确选择的成员留一条 **笔记**。',{exact:true}).waitFor()
   assert.equal(requests.at(-1).threadId,'notes')
+  await workers.getByRole('button',{name:'返回子会话列表'}).click()
+  await workers.locator('.thread-row[data-id="notes"] .preview')
+    .getByText('给明确选择的成员留一条 **笔记**。',{exact:true}).waitFor()
+
+  const member = workers.locator('.thread-row[data-id="working"]')
+  const replyPrefix = '同步完成，详见工作说明 项目 结果 库存 通过 模拟截图 状态：已通过'
+  const attachment = '/api/media/'+'a'.repeat(64)
+  const reply = {id:'private-reply',threadId:'working',kind:'reply',source:'member-chat',provider:'codex-cli',
+    text:'### **同步完成**，详见[工作说明](https://fixture.invalid/docs)\n\n'+
+      '| 项目 | 结果 |\n| --- | --- |\n| 库存 | `通过` |\n\n'+
+      '![模拟截图](https://fixture.invalid/screenshot.png) <img src="https://fixture.invalid/raw.png">\n\n'+
+      '**状态：**已通过。'+'这是必须截断的长文。'.repeat(30),
+    attachments:[{url:attachment,alt:'本地图片'}],createdAt:Date.now()}
+  const refresh = async ()=>{
+    state.version++
+    const response = page.waitForResponse(response=>new URL(response.url()).pathname==='/api/state')
+    await page.evaluate(()=>window.syncProjects())
+    assert.equal((await (await response).json()).version,state.version)
+  }
+  blank.messages.push(reply)
+  await refresh()
+  const preview = member.locator('.preview')
+  await preview.waitFor()
+  const excerpt = await preview.textContent()
+  assert.ok(excerpt.startsWith(replyPrefix),excerpt)
+  assert.doesNotMatch(excerpt, /\*\*|\|\s*---|fixture\.invalid|<img/u)
+  assert.equal(Array.from(excerpt).length,101)
+  assert.equal(excerpt.at(-1),'…')
+  assert.equal(await member.locator('a,img,table,strong').count(),0)
+  assert.deepEqual(mediaRequests,[])
+  assert.deepEqual(externalRequests,[])
+  await member.click()
+  const body = workers.locator('[data-entry="private-reply"] .rich-message')
+  await body.locator('strong').getByText('同步完成',{exact:true}).waitFor()
+  await body.getByRole('table').getByRole('cell',{name:'通过'}).waitFor()
+  assert.equal(await body.getByRole('link',{name:'工作说明'}).getAttribute('href'),'https://fixture.invalid/docs')
+  assert.equal(await body.getByRole('img',{name:'本地图片'}).getAttribute('src'),attachment)
+  await workers.getByRole('button',{name:'返回子会话列表'}).click()
+
+  const assignment = (id,text,offset,threadId='working')=>({id,threadId,kind:'prompt',text,
+    createdAt:reply.createdAt+offset,exchange:{kind:'assignment',from:'Coordinator',to:'运行示例',
+      messageId:id,runId:id,threadId}})
+  const order = (messageId,title,threadId='working')=>({messageId,threadId,status:'running',job:{title,mode:'review'}})
+  const dispatch = assignment('current','必须保密的派单正文',2)
+  const impersonating = {...assignment('private-prompt','我在私聊里写了派单标头',3),exchange:undefined,source:'member-chat'}
+  const otherWorker = assignment('wrong-thread','错误归属',4,'notes')
+  blank.coordination = {turns:[],proposals:[],orders:[
+    order('prior','早期任务'),order('current','核对新库存'),order(null,'未派发的建议'),
+    order('private-prompt','仅私聊不算任务'),order('wrong-thread','其他成员的任务'),
+  ]}
+  state.leadRevision = 1
+  blank.messages.push(assignment('prior','早期任务正文',1),dispatch,impersonating,otherWorker,
+    {...reply,id:'internal-reply',attachments:undefined,text:'**内部回报正文**',createdAt:reply.createdAt+5,
+      exchange:{...dispatch.exchange,kind:'report',messageId:'internal-reply'}})
+  await refresh()
+  await member.getByText('最近任务 · 核对新库存',{exact:true}).waitFor()
+  await member.getByText('成员已回报，展开查看原文',{exact:true}).waitFor()
+  assert.doesNotMatch(await workers.locator('.thread-list').innerText(),
+    /早期任务|隐私|必须保密|未派发的建议|内部回报正文|仅私聊不算任务|其他成员的任务/u)
+  await member.click()
+  const report = workers.locator('[data-entry="internal-reply"]')
+  const exchangeToggle = report.locator('.exchange-toggle')
+  assert.equal(await exchangeToggle.getAttribute('aria-expanded'),'false')
+  await exchangeToggle.click()
+  await report.locator('strong').getByText('内部回报正文',{exact:true}).waitFor()
+  await workers.getByRole('button',{name:'返回子会话列表'}).click()
+
+  blank.messages.push(assignment('native-follow','只存在派单正文的续单',6))
+  blank.brief = {seq:1,tasks:[{threadId:'working',messageId:'native-follow',title:'只存在派单正文的续单',status:'running'}]}
+  await refresh()
+  await member.getByText('成员往来 · 展开查看',{exact:true}).waitFor()
+  assert.equal(await member.locator('.thread-dispatch').count(),0)
+  assert.doesNotMatch(await member.innerText(),/只存在派单正文|核对新库存/u)
 
   // Simulate a project being removed in another tab during a search.
   await page.keyboard.press('Control+k')
@@ -172,7 +260,8 @@ try {
   await create()
   await modal.getByRole('heading',{name:'新建项目'}).waitFor()
   assert.deepEqual(errors,[])
-  console.log('Offline project sources, member groups, mentions and deletion checks passed.')
+  assert.deepEqual(externalRequests,[])
+  console.log('Offline project sources, member list previews, mentions and deletion checks passed.')
 } finally {
   await browser.close()
 }

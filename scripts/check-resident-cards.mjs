@@ -28,6 +28,10 @@ function order(id,member,status='suggested',extra={}) {
     job:{mode:'desktop',agent:member.provider,member:member.id,title:'任务 '+id,
       goal:'核对合成样例',scope:'仅样例',deliverable:'核对记录',acceptance:'写明差异',after:[]},...extra}
 }
+function briefTask(row,extra={}) {
+  return {id:row.taskId,title:row.job.title,threadId:row.threadId,version:row.currentVersion??row.version,
+    runVersion:row.version,messageId:row.messageId,attempt:row.attempt,status:row.status,updatedAt:at,...extra}
+}
 
 async function fixture(t,orders,{threads=[codex,gravity],proposals=[],messages=[],reportEvents=[],tasks=[]}={}) {
   const context=await browser.newContext({viewport:{width:1420,height:860},serviceWorkers:'block'})
@@ -207,7 +211,12 @@ test('the card never substitutes another binding or approves an incomplete previ
 })
 
 test('desktop report evidence highlights the original reply even without a mirrored report',async t=>{
-  const rows=[order('codex-evidence',codex,'review',{replyId:'codex-reply'}),
+  const reused={...codex,title:'11 月盘点成员',sessionName:'11 月盘点原会话'}
+  const november=order('november-evidence',reused,'review',{replyId:'november-reply'})
+  const december=order('december-evidence',reused,'review',{replyId:'december-reply'})
+  november.job.title='11 月库存核对'
+  december.job.title='12 月库存核对'
+  const rows=[november,december,
     order('gravity-evidence',gravity,'review',{replyId:'gravity-reply'})]
   const messages=rows.flatMap(row=>[
     {id:row.messageId,threadId:row.threadId,provider:row.job.agent,kind:'prompt',text:'这条是派单正文。',createdAt:at},
@@ -215,11 +224,12 @@ test('desktop report evidence highlights the original reply even without a mirro
   ])
   const reportEvents=rows.map(row=>({kind:'answered',eventId:'event-'+row.id,messageId:row.messageId,orderId:row.id,
     threadId:row.threadId,taskKey:row.key}))
-  const {page,actions}=await fixture(t,rows,{messages,reportEvents})
+  const {page,actions}=await fixture(t,rows,{threads:[reused,gravity],messages,reportEvents})
   const report=page.locator('[data-entry="turn-report-turn"]')
   const log=page.locator('#workers .timeline')
   for(const row of rows) {
-    const link=report.getByRole('button',{name:new RegExp(row.targetName,'u')})
+    const link=report.getByRole('button',{name:row.job.title+' ↗',exact:true})
+    await link.locator('..').getByText(new RegExp(row.targetName,'u')).waitFor()
     assert.equal(await link.getAttribute('data-entry'),row.replyId)
     await link.click()
     await log.locator(`[data-entry="${row.replyId}"].highlight`).waitFor()
@@ -243,8 +253,7 @@ test('review displays second-version requirements for desktop and CLI without sh
   for(const row of [desktop,cli,fromBrief,missing]) row.job.acceptance=previous
   for(const row of [cli,fromBrief,missing]) row.job.mode='review'
   const messages=[{id:cli.messageId,threadId:claude.id,provider:claude.provider,kind:'prompt',text:cliText,createdAt:at}]
-  const tasks=[{id:fromBrief.taskId,title:'合成简报任务',threadId:claude.id,version:2,requirement:briefText,
-    status:'review',messageId:fromBrief.messageId,updatedAt:at}]
+  const tasks=[briefTask(fromBrief,{title:'合成简报任务',requirement:briefText})]
   const {card,dialog,actions}=await fixture(t,[desktop,cli,fromBrief,missing],{threads:[codex,claude],messages,tasks})
   for(const [row,text] of [[desktop,desktopText],[cli,cliText],[fromBrief,briefText],
     [missing,'暂无本次派单的要求，请在项目简报核对。']]) {
@@ -253,6 +262,73 @@ test('review displays second-version requirements for desktop and CLI without sh
     assert.equal(await dialog.locator('details[open] .lead-original').textContent(),text)
     assert.ok(!(await dialog.textContent()).includes(previous))
     await dialog.getByRole('button',{name:'关闭',exact:true}).click()
+  }
+  assert.deepEqual(actions,[])
+})
+
+test('dispatch details distinguish the current revised requirements and the original run',async t=>{
+  const firstVersion='第 1 版原派单正文，仅核对 11 月。'
+  const secondVersion='第 2 版当前要求，改为核对 12 月。'
+  const previousAcceptance='已过期的初次验收条件。'
+  const revision={version:1,currentVersion:2,attempt:1,currentAttempt:1,dispatchText:firstVersion}
+  const awaiting=order('awaiting-v2',codex,'stale',{...revision,taskId:'awaiting',delivery:'answered',supplement:'第 1 版补充说明。'})
+  const unmatched=order('missing-v2',gravity,'stale',{...revision,taskId:'missing',delivery:'answered'})
+  const original=order('original-v1',codex,'stale',{...revision,taskId:'retried',delivery:'answered'})
+  const rerun=order('dispatched-v2',codex,'accepted',{key:original.key,revision:2,taskId:original.taskId,
+    version:2,currentVersion:2,attempt:2,currentAttempt:2,dispatchText:secondVersion})
+  for(const row of [awaiting,unmatched,original,rerun]) row.job.acceptance=previousAcceptance
+  const tasks=[briefTask(awaiting,{requirement:secondVersion,evidence:'仅第 1 版旧结果的依据。'}),
+    briefTask(unmatched,{version:1,requirement:firstVersion}),briefTask(rerun,{requirement:secondVersion})]
+  const {card,actions}=await fixture(t,[awaiting,unmatched,original,rerun],{tasks})
+  for(const row of [awaiting,unmatched,original,rerun]) await card(row.id).getByText('派单详情',{exact:true}).click()
+
+  const current=card(awaiting.id)
+  await current.getByText('当前任务要求 · 第 2 版',{exact:true}).waitFor()
+  assert.equal(await current.locator('.lead-task-requirements .lead-original').textContent(),secondVersion)
+  await current.getByText('原派单补充说明',{exact:true}).waitFor()
+  assert.equal(await current.getByText(firstVersion,{exact:true}).isVisible(),false)
+  await current.getByText('原派单正文 · 第 1 版',{exact:true}).click()
+  await current.getByText(firstVersion,{exact:true}).waitFor()
+  assert.equal(await current.getByText('验收依据',{exact:true}).count(),0)
+
+  const missing=card(unmatched.id).locator('.lead-task-requirements')
+  await missing.getByText('当前任务要求 · 第 2 版',{exact:true}).waitFor()
+  await missing.getByText('暂无当前版本的任务要求，请在项目简报核对。',{exact:true}).waitFor()
+  assert.ok(!(await missing.textContent()).includes(firstVersion))
+  const old=card(original.id).locator('.lead-task-requirements')
+  await old.getByText('完整派单正文 · 第 1 版',{exact:true}).waitFor()
+  await old.getByText(firstVersion,{exact:true}).waitFor()
+  const currentRun=card(rerun.id).locator('.lead-task-requirements')
+  await currentRun.getByText('完整派单正文 · 第 2 版',{exact:true}).waitFor()
+  await currentRun.getByText(secondVersion,{exact:true}).waitFor()
+  assert.ok(!(await currentRun.textContent()).includes(previousAcceptance))
+  assert.deepEqual(actions,[])
+})
+
+test('accepted dispatch details show only the review note for the exact task version, delivery and attempt',async t=>{
+  const makeRow=id=>order(id,codex,'accepted',{taskId:'task-'+id,version:2,currentVersion:2,attempt:3,currentAttempt:3})
+  const current=makeRow('review-match')
+  const sameIdOtherAttempt=makeRow('different-attempt')
+  const sameIdOtherMessage=makeRow('different-message')
+  const sameIdOtherVersion=makeRow('different-version')
+  const sameIdOtherRun=makeRow('different-run-version')
+  const anotherTask=makeRow('different-task')
+  const variants=[[sameIdOtherAttempt,{attempt:4}],[sameIdOtherMessage,{messageId:'other-message'}],
+    [sameIdOtherVersion,{version:3}],[sameIdOtherRun,{runVersion:1}],[anotherTask,{id:'other-task'}]]
+  const evidence='已用 12 月原始账单逐项核对。\n<保留字面文字>。'
+  const borrowed='来自其他运行的依据不得显示。'
+  const tasks=[briefTask(current,{evidence}),...variants.map(([row,extras])=>briefTask(row,{evidence:borrowed,...extras}))]
+  const {card,actions}=await fixture(t,[current,...variants.map(([row])=>row)],{tasks})
+  const matching=card(current.id)
+  await matching.getByText('派单详情',{exact:true}).click()
+  const review=matching.locator('.lead-task-reference').filter({hasText:'验收依据'})
+  assert.equal(await review.locator('.lead-original').isVisible(),false)
+  await review.getByText('验收依据',{exact:true}).click()
+  assert.equal(await review.locator('.lead-original').textContent(),evidence)
+  for(const [row] of variants) {
+    await card(row.id).getByText('派单详情',{exact:true}).click()
+    assert.equal(await card(row.id).getByText('验收依据',{exact:true}).count(),0)
+    assert.ok(!(await card(row.id).textContent()).includes(borrowed))
   }
   assert.deepEqual(actions,[])
 })

@@ -26,20 +26,27 @@ function desktopMember(r,project) {
 const desktopTarget=(r,member)=>member?r.targetName+' · 会话尾号 '+r.targetSession.slice(-8):'成员绑定已变更'
 const approvable=(r,project)=>!desktopOrder(r) || !!(desktopMember(r,project) && r.dispatchText?.trim())
 const dispatchTitle='完整派单正文'
-const dispatchPreview=r=>`<div class="lead-original">${html(r.dispatchText)}</div>
+const noRequirements='暂无本次派单的要求，请在项目简报核对。'
+const versionLabel=version=>version?' · 第 '+html(version)+' 版':''
+const dispatchPreview=text=>`<div class="lead-original">${html(text)}</div>
   <p class="lead-dispatch-note">Threads 另附系统来源和关联标识，用于识别派单与回报。</p>`
 
 function desktopReply(project,r) {
   if(r.replyId) return project.messages.find(m=>m.id===r.replyId && m.threadId===r.job.member && m.kind==='reply')
 }
 
+function sentRequirements(project,r) {
+  return r.dispatchText || (r.messageId && r.threadId && project.messages.find(m=>
+    m.id===r.messageId && m.threadId===r.threadId && m.kind==='prompt')?.text)
+}
+
+const briefTask=(project,r)=>r.taskId && project.brief?.tasks?.find(task=>task.id===r.taskId)
+
 function reviewRequirements(project,r) {
   const version=r.version??r.currentVersion
-  const dispatch=r.dispatchText || (r.messageId && r.threadId && project.messages.find(m=>
-    m.id===r.messageId && m.threadId===r.threadId && m.kind==='prompt')?.text)
-  const current=project.brief?.tasks?.find(task=>task.id===r.taskId && task.version===version)?.requirement
-  const text=dispatch || current || (version===1 && r.job.acceptance) || '暂无本次派单的要求，请在项目简报核对。'
-  return `<details open><summary>本次派单要求${version?' · 第 '+html(version)+' 版':''}</summary>
+  const task=briefTask(project,r)
+  const text=sentRequirements(project,r) || (task?.version===version && task?.requirement) || noRequirements
+  return `<details open><summary>本次派单要求${versionLabel(version)}</summary>
     <div class="lead-original">${html(text)}</div></details>`
 }
 
@@ -62,7 +69,8 @@ export function projectRows(project) {
   const byTurn=Map.groupBy(c.orders,o=>o.turnId)
   const proposalsByTurn=Map.groupBy(c.proposals,p=>p.turnId)
   const ordersById=new Map(c.orders.map(o=>[o.id,o]))
-  const titles=new Map(project.threads.map(v=>[v.id,v.title]))
+  const ordersByMessage=new Map(c.orders.filter(o=>o.messageId).map(o=>[o.messageId,o]))
+  const memberNames=new Map(project.threads.map(v=>[v.id,v.title]))
   const latest=new Map()
   for(const o of c.orders) if(o.conversation===active) latest.set(o.key,Math.max(latest.get(o.key)||0,o.revision))
   for(const t of c.turns) {
@@ -77,12 +85,14 @@ export function projectRows(project) {
       return {...p,order,current:order && currentOrder(order)}
     })
     const events=t.events.map(e=>{
-      const order=ordersById.get(e.orderId)
-      if(!desktopOrder(order)) return {...e,title:titles.get(e.threadId)}
+      const linked=ordersById.get(e.orderId)
+      const order=linked?.messageId===e.messageId ? linked : ordersByMessage.get(e.messageId)
+      const taskTitle=order?.job.title
+      if(!desktopOrder(order)) return {...e,taskTitle,memberName:memberNames.get(e.threadId)}
       const member=desktopMember(order,project)
       const targetChanged=!member || !!e.threadId && e.threadId!==member.id
-      const reply=!targetChanged && order.messageId===e.messageId && desktopReply(project,order)
-      return {...e,desktop:true,title:desktopTarget(order,member),targetChanged,
+      const reply=!targetChanged && desktopReply(project,order)
+      return {...e,desktop:true,taskTitle,memberName:desktopTarget(order,member),targetChanged,
         ...(reply?{replyId:reply.id,threadId:member.id}:{})}
     })
     const showText=t.status==='completed' || t.status==='running' && t.partial
@@ -103,23 +113,44 @@ export function centerRows(project,rows,showEarlier) {
     m.exchange && relevant.has(m.exchange.runId))
 }
 function evidence(project,e) {
-  if(e.targetChanged) return '<span>成员绑定已变更</span>'
-  const name=e.title||e.taskKey||'成员'
+  const name=e.taskTitle || e.taskKey || e.memberName || '成员'
+  const member=e.memberName && e.memberName!==name?`<span class="lead-evidence-member">${html(e.memberName)}</span>`:''
+  if(e.targetChanged) return `<span class="lead-evidence">${html(name)}${member}</span>`
   const note=!e.desktop && project.messages.find(m=>m.id===(e.kind==='notice'?e.messageId:'report-'+e.messageId))
   if (!note && !e.threadId) return ''
   const action=`data-action="result" data-id="${html(project.id)}" data-child="${html(e.threadId)}" data-entry="${html(e.replyId??note?.exchange?.messageId??e.messageId)}"`
-  return `<button type="button" class="lead-trace" ${action}>${html(name)} ↗</button>`
+  return `<span class="lead-evidence"><button type="button" class="lead-trace" ${action}>${html(name)} ↗</button>${member}</span>`
 }
-function details(r) {
+
+const detailPairs=items=>`<dl>${items.filter(([,v])=>v).map(([k,v])=>`<dt>${k}</dt><dd>${html(v)}</dd>`).join('')}</dl>`
+
+function details(project,r) {
   const j=r.job
   const desktop=desktopOrder(r)
-  const items=[['目标',j.goal],['边界',j.scope],['交付',j.deliverable],['验收',j.acceptance],
-    ['依赖',j.after.join(' · ')],['资料',j.context && j.context.name+' v'+j.context.version],['补充说明',r.supplement],
+  const task=briefTask(project,r)
+  const sent=sentRequirements(project,r)
+  const revised=r.current && !!r.version && r.currentVersion>r.version
+  const version=revised?r.currentVersion:r.version??r.currentVersion
+  const body=(!revised && sent) || (task?.version===version && task?.requirement)
+  const initial=!r.messageId && r.revision===1 && !version && !body
+  const title=revised?'当前任务要求':desktop && sent?dispatchTitle:'本次派单要求'
+  const currentText=initial?detailPairs([['目标',j.goal],['边界',j.scope],['交付',j.deliverable],['验收',j.acceptance]]):
+    desktop && sent && !revised?dispatchPreview(sent):
+    `<div class="lead-original">${html(body || (revised?'暂无当前版本的任务要求，请在项目简报核对。':noRequirements))}</div>`
+  const originalText=revised && sent?`<details class="lead-task-reference" data-record="sent-${html(r.id)}">
+    <summary>原派单正文${versionLabel(r.version)}</summary>
+    ${desktop?dispatchPreview(sent):`<div class="lead-original">${html(sent)}</div>`}</details>`:''
+  const matchesReview=task?.evidence && r.messageId && r.version && r.attempt &&
+    task.version===r.version && task.runVersion===r.version && task.messageId===r.messageId && task.attempt===r.attempt
+  const review=matchesReview?`<details class="lead-task-reference" data-record="review-${html(r.id)}">
+    <summary>验收依据</summary><div class="lead-original">${html(task.evidence)}</div></details>`:''
+  const items=[['依赖',j.after.join(' · ')],['资料',j.context && j.context.name+' v'+j.context.version],
+    [revised?'原派单补充说明':'补充说明',r.supplement],
     ['成员设置',desktop?desktopPermissions:j.member?'沿用原会话设置':(j.model || (j.agent==='claude-cli'?'sonnet':'默认模型'))+' · '+(j.effort || (j.agent==='claude-cli'?'medium':'默认等级'))],
     ['启动设置',!desktop && r.launchedModel && r.launchedModel+' · '+r.launchedEffort],['项目回放',projectCheck(j)],
     ['本次派发',r.messageId],['任务编号',r.taskId],['回执',r.id]]
-  return `<dl>${items.filter(([,v])=>v).map(([k,v])=>`<dt>${k}</dt><dd>${html(v)}</dd>`).join('')}</dl>
-    ${desktop && r.dispatchText?`<p>${dispatchTitle}</p>${dispatchPreview(r)}`:''}`
+  return `<section class="lead-task-requirements"><p class="lead-detail-heading">${title}${versionLabel(version)}</p>${currentText}</section>
+    ${originalText}${review}${detailPairs(items)}`
 }
 function orderBlock(r,project) {
   const j=r.job
@@ -167,7 +198,7 @@ function orderBlock(r,project) {
     ${desktop && member && state==='suggested' && !r.dispatchText?.trim()?'<p class="lead-reason">派单文字待核对，请刷新。</p>':''}
     ${r.reason||r.error?`<p class="lead-reason">${html(r.error||r.reason)}</p>`:''}
     <div class="lead-task-actions">
-      <details data-record="${html(r.id)}"><summary>派单详情</summary>${details(r)}</details>
+      <details data-record="${html(r.id)}"><summary>派单详情</summary>${details(project,r)}</details>
       ${ops.join('')}
     </div>
   </section>`
@@ -269,7 +300,7 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
         if(desktopOrder(order)) return `<section class="lead-dispatch-preview">
           <p><strong>${html(job.title)}</strong> · ${html(desktopAgents[job.agent])}</p>
           <p>${html(desktopTarget(order,desktopMember(order,project)))} · ${desktopPermissions}</p>
-          <details open><summary>${dispatchTitle}</summary>${dispatchPreview(order)}</details>
+          <details open><summary>${dispatchTitle}</summary>${dispatchPreview(order.dispatchText)}</details>
         </section>`
         const check=projectCheck(job)
         return `<p><strong>${html(job.title)}</strong> · ${html(agents[job.agent])} · ${job.mode==='workspace'?'开发':'文本评审'}

@@ -28,6 +28,7 @@ function taskDisplay(task) {
   if (task?.status==='blocked' && Object.hasOwn(stoppedTasks,task.delivery)) {
     return {status:task.delivery,label:stoppedTasks[task.delivery]}
   }
+  if (task && Object.hasOwn(stoppedTasks,task.status)) return {status:task.status,label:stoppedTasks[task.status]}
   return {status:task?.status,label:task && Object.hasOwn(taskLabels,task.status)?taskLabels[task.status]:''}
 }
 const planLabels = {pending: '待开始', running: '进行中', blocked: '已阻塞', review: '待验收', done: '已完成'}
@@ -1079,6 +1080,55 @@ function latestMemberTasks() {
   }
   return latestTasks
 }
+function latestMemberDispatches() {
+  const orders = new Map(project.coordination?.orders.filter(order=>order.messageId && order.job?.title)
+    .map(order=>[order.messageId,order]))
+  const latest = new Map()
+  if (!orders.size) return latest
+  const members = new Map(project.threads.map(thread=>[thread.id,thread]))
+  for (const {id,threadId,kind,exchange} of project.messages) {
+    if (kind!=='prompt' || exchange?.kind!=='assignment' || exchange.runId!==id || exchange.threadId!==threadId) continue
+    const order = orders.get(id)
+    const member = members.get(threadId)
+    // A later native dispatch may have no separate title, and a Desktop
+    // order belongs to the original binding even if the member is reused.
+    if (order?.threadId===threadId && member && (order.job.mode!=='desktop' ||
+      (order.targetSession===member.sessionId && order.job.agent===member.provider))) latest.set(threadId,order)
+    else latest.delete(threadId)
+  }
+  return latest
+}
+function shortPreview(text, limit) {
+  const characters = Array.from(text.replace(/\s+/gu,' ').trim())
+  return characters.length>limit ? characters.slice(0,limit).join('').trimEnd()+'…' : characters.join('')
+}
+function markdownPreview(token) {
+  switch (token.type) {
+    case 'table': return [token.header,...token.rows].map(row=>
+      row.map(cell=>cell.tokens.map(markdownPreview).join('')).join(' ')).join(' ')
+    case 'list': return token.items.map(markdownPreview).join(' ')
+    case 'list_item': case 'blockquote': return token.tokens.map(markdownPreview).join(' ')
+    case 'image': return token.text || '[图片]'
+    case 'br': return ' '
+    case 'html': case 'def': return ''
+    case 'text': return token.tokens?.map(markdownPreview).join('') ??
+      token.text.replace(/\*\*([^\s*][^*\r\n]*?[：:])\*\*(?=[\p{L}\p{N}])/gu,'$1')
+    default: return token.tokens?.map(markdownPreview).join('') ?? token.text ?? ''
+  }
+}
+const replyPreviews = new WeakMap()
+function replyPreview(message) {
+  if (replyPreviews.has(message)) return replyPreviews.get(message)
+  let result = ''
+  // Read Markdown tokens as text. Rendering markup or attachments here can
+  // start image requests even before the conversation opens.
+  if (message.text && globalThis.marked?.lexer) {
+    try { result = shortPreview(globalThis.marked.lexer(message.text,{gfm:true}).map(markdownPreview).join(' '),100) } catch {}
+  }
+  result ||= message.attachments?.length ? '[图片]' : message.text ? '成员已回复' : ''
+  replyPreviews.set(message,result)
+  return result
+}
 const memberLabels = {
   working:'正在工作', idle:'空闲', waiting_user:'等你回复', waiting_peer:'等待成员', blocked:'受阻', archived:'已归档'
 }
@@ -1103,14 +1153,15 @@ function memberList(threads) {
   const sections = filter === 'archived' ? [['archived','已归档']]
     : [['working','正在工作'],['attention','需要关注'],['idle','空闲']]
   const latestTasks = latestMemberTasks()
+  const dispatches = latestMemberDispatches()
   const content = sections.filter(([key]) => groups[key].length).map(([key,label]) =>
     `<section class="member-group"><h3>${label}<span>${groups[key].length}</span></h3>
-      ${rows(groups[key], key, latestTasks)}</section>`).join('')
+      ${rows(groups[key], key, latestTasks, dispatches)}</section>`).join('')
   return `<nav class="tabs" aria-label="子会话范围">${tabs.map(([value,label,count]) =>
     `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label} ${count}</button>`).join('')}</nav>
     <div class="thread-list">${content || `<p class="hint">${filter === 'archived' ? '暂无归档记录' : '当前没有子会话'}</p>`}</div>`
 }
-function rows(threads, group, latestTasks) {
+function rows(threads, group, latestTasks, dispatches) {
   return threads.map(t => {
     const value = memberState(t)
     const attention = group === 'attention'
@@ -1119,11 +1170,14 @@ function rows(threads, group, latestTasks) {
     const candidate = batchReplies.get(latest?.id)
     const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
       : latest?.exchange ? (latest.exchange.kind==='report'?'成员已回报，展开查看原文':'成员往来 · 展开查看')
-      : candidate ? batchResultLabel(candidate) : latest && isConversationEntry(latest)
+      : candidate ? batchResultLabel(candidate) : latest?.kind==='reply' ? replyPreview(latest) : latest && isConversationEntry(latest)
         ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : ''
     const summary = t.lifecycleReason || preview
     const binding = childConnection(t)
-    const {status:taskState,label:taskLabel} = taskDisplay(latestTasks.get(t.id))
+    const dispatch = dispatches.get(t.id)
+    const heading = dispatch?.job.title
+    const briefTask = latestTasks.get(t.id)
+    const {status:taskState,label:taskLabel} = taskDisplay(dispatch && briefTask?.messageId!==dispatch.messageId ? dispatch : briefTask)
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${memberDot(value)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
       ${attention || binding || taskLabel ? `<span class="thread-row-meta">
@@ -1132,6 +1186,7 @@ function rows(threads, group, latestTasks) {
           data-connected="${binding.online}" data-waiting="${Boolean(binding.online && (binding.waiting || binding.busy))}">${binding.label}</span>` : ''}
         ${taskLabel ? `<span class="brief-status" data-status="${esc(taskState)}" title="最近任务 · ${taskLabel}">任务 · ${taskLabel}</span>` : ''}
       </span>` : ''}
+      ${heading && heading!==t.title ? `<span class="preview thread-dispatch" title="${esc(heading)}">最近任务 · ${esc(shortPreview(heading,40))}</span>` : ''}
       ${summary ? `<span class="preview">${esc(summary)}</span>` : ''}</button>`
   }).join('')
 }
