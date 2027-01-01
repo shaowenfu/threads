@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
-import {mkdtemp,rm} from 'node:fs/promises'
+import {mkdtemp,rm,chmod} from 'node:fs/promises'
+import {createServer} from 'node:http'
+import {WebSocketServer} from 'ws'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as wait} from 'node:timers/promises'
@@ -35,7 +37,7 @@ const job=(key,title,goal,extra={})=>({
   key,title,goal,agent:'claude-cli',mode:'review',scope:'仅使用合成文字样例。',
   deliverable:'逐项报告可核对的字段。',acceptance:'每个要求的字段均应有明确依据。',...extra,
 })
-const first=job('first','自动核对前置资料','核对样例是否有三个字段。')
+const first=job('first','自动核对前置资料','核对样例是否有三个字段。',{agent:'auto',difficulty:'routine'})
 const second=job('second','自动衔接后续资料','核对样例的结束日期。',{after:[first.key]})
 const manual=job('manual','切回人工核验','核对合成文本的结果字段。')
 const legacy=job('legacy','原项目逐项确认','核对原项目中的示例字段。')
@@ -110,7 +112,7 @@ async function upstream(url,settings) {
 }
 
 async function worker(task,show) {
-  launches.push({sessionId:task.sessionId,text:task.text,resume:task.resume})
+  launches.push({sessionId:task.sessionId,text:task.text,resume:task.resume,model:task.model,effort:task.effort})
   show('agent','模拟成员已就绪')
   if(task.text.includes(first.goal)) {
     await firstWork.promise
@@ -186,8 +188,27 @@ async function assertCleanChat() {
   }
 }
 
+const socket=join(home,'codex.sock'),server=createServer()
+const mock=new WebSocketServer({server})
+let probes=0
+mock.on('connection',client=>client.on('message',raw=>{
+  const {method,id}=JSON.parse(raw.toString())
+  if(id===undefined) return
+  const reply=result=>client.send(JSON.stringify({id,result}))
+  if(method==='model/list') {
+    probes++
+    return reply({data:[{model:'test-sol',supportedReasoningEfforts:[{reasoningEffort:'medium'}]}]})
+  }
+  if(method==='account/rateLimits/read') return reply({ordinaryUsageAllowed:false,accountId:'PRIVATE-ACCOUNT',
+    rateLimits:{primary:{usedPercent:100,windowDurationMins:300}}})
+  if(method==='thread/start'||method==='thread/resume') fixtureErrors.push('Quota limit bypassed')
+  return reply({})
+}))
 try {
-  app=createWorkbenchServer(home,join(home,'no-codex.sock'),{dir:join(home,'no-claude-registry')},
+  server.listen(socket)
+  await once(server,'listening')
+  await chmod(socket,0o600)
+  app=createWorkbenchServer(home,socket,{dir:join(home,'no-claude-registry')},
     {claudeProjects:join(home,'no-claude'),antigravityBrain:join(home,'no-antigravity')},
     worker,async()=>assert.fail('Unexpected executor'),
     (directory,options)=>createModelAccounts(directory,{...options,fetch:upstream}))
@@ -221,6 +242,18 @@ try {
   await settings().locator('#lead-policy').selectOption('cli')
   await settings().locator('[value=claude-cli]').check()
   await settings().locator('[name=maxParallel]').fill('1')
+  const resources=settings().locator('[name=shareResources]')
+  const codexProbe=settings().locator('[name=probeCodex]')
+  assert.equal(await resources.isChecked(),false)
+  assert.equal(await codexProbe.isDisabled(),true)
+  await settings().locator('[value=codex-cli]').check()
+  await settings().locator('[value=agy-cli]').uncheck()
+  await resources.check()
+  await codexProbe.check()
+  await settings().locator('[value=codex-cli]').uncheck()
+  assert.equal(await codexProbe.isChecked(),false)
+  await settings().locator('[value=codex-cli]').check()
+  await codexProbe.check()
   const autoReview=settings().locator('[name=autoReview]')
   assert.equal(await autoReview.isChecked(),false)
   assert.equal(await autoReview.isDisabled(),true)
@@ -233,6 +266,9 @@ try {
   assert.equal(enabled.autoReview,true)
   assert.equal(enabled.shareDetails,true)
   assert.equal(enabled.autoTest,'node')
+  assert.equal(enabled.shareResources,true)
+  assert.equal(enabled.probeCodex,true)
+  assert.equal(probes,0)
 
   await send(planned)
   const queued=await until('first task started and dependent task queued',p=>
@@ -240,6 +276,12 @@ try {
   const firstOrder=order(queued,first.key)
   const secondOrder=order(queued,second.key)
   assert.ok(firstOrder.threadId)
+  assert.equal(firstOrder.job.agent,'claude-cli')
+  assert.equal(firstOrder.job.selection.automatic,true)
+  assert.equal(launches[0].model,'default')
+  assert.equal(launches[0].effort,'default')
+  assert.ok(probes>0)
+  assert.doesNotMatch(JSON.stringify(queued),/PRIVATE-ACCOUNT/)
   assert.deepEqual(secondOrder.job.after,[first.key])
   assert.equal(launches.length,1)
   await member(firstOrder.threadId).waitFor()
@@ -272,6 +314,15 @@ try {
   assert.equal(held.threads.find(t=>t.id===firstOrder.threadId).sessionId,launches[0].sessionId)
   assert.equal(held.threads.find(t=>t.id===secondStarted.threadId).sessionId,launches[1].sessionId)
   await openDispatches(page)
+  const resourcePanel=page.locator('details.brief-resources')
+  await resourcePanel.locator(':scope > summary').click()
+  await resourcePanel.getByRole('button',{name:'刷新 Codex'}).click()
+  await resourcePanel.getByText('额度受限',{exact:true}).waitFor()
+  assert.match(await resourcePanel.textContent(),/test-sol/)
+  assert.match(await resourcePanel.textContent(),/MiniMax-M4/)
+  assert.doesNotMatch(await resourcePanel.textContent(),/PRIVATE-ACCOUNT/)
+  assert.match(await card(firstOrder.id).textContent(),/自动选择/)
+  await resourcePanel.locator(':scope > summary').click()
   for(const [assigned,label,evidence] of [
     [firstOrder,'Coordinator 自动核验 · 已通过',acceptedBecause],
     [secondStarted,'Coordinator 自动核验 · 留待人工核对',heldBecause],
@@ -285,6 +336,8 @@ try {
 
   await page.locator('[data-action=lead-setup]:visible').first().click()
   await settings().waitFor()
+  await settings().locator('[name=shareResources]').uncheck()
+  assert.equal(await settings().locator('[name=probeCodex]').isChecked(),false)
   await settings().locator('[name=shareDetails]').uncheck()
   assert.equal(await settings().locator('[name=autoReview]').isChecked(),false)
   assert.equal(await settings().locator('[name=autoReview]').isDisabled(),true)
@@ -293,12 +346,17 @@ try {
   const revoked=(await project()).lead
   assert.equal(revoked.policy,'cli')
   assert.ok(!revoked.autoReview && !revoked.autoTest && !revoked.shareDetails)
+  assert.ok(!revoked.shareResources && !revoked.probeCodex)
+  assert.equal((await project()).coordination.resources,undefined)
+  const before=probes
   await send(manualRequest)
   const review=await until('new delivery stays manual after changing project permissions',p=>{
     const current=order(p,manual.key)
     return current?.status==='review' && unreviewed.includes(current.messageId)
   })
   await openDispatches(page)
+  assert.equal(probes,before)
+  assert.equal(await resourcePanel.isVisible(),false)
   const manualCard=card(order(review,manual.key).id)
   await manualCard.getByRole('button',{name:'核验交付',exact:true}).waitFor()
   assert.equal(await manualCard.locator('[data-record^=assessment-]').count(),0)
@@ -330,5 +388,8 @@ try {
     app.server.closeAllConnections()
     await closed
   }
+  for(const socket of mock.clients) socket.terminate()
+  mock.close()
+  server.close()
   await rm(home,{recursive:true,force:true})
 }

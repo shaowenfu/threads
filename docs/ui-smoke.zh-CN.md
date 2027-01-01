@@ -25,6 +25,7 @@ THREADS_UI_CHROMIUM=/absolute/path/to/chromium npm --prefix scripts/ui-smoke tes
 | --- | --- |
 | [CLI 权限](../scripts/check-cli-permissions-ui.mjs) | 限定授权、单独审批、聊天继续、停止、验收、归档和恢复 |
 | [自动核验](../scripts/check-lead-automation.mjs) | 逐项目授权、按证据验收文本、保留待核对结果、继续依赖任务与撤回授权 |
+| [成员模型与额度](../scripts/check-worker-resources.mjs) | 显示预设、可见型号、未知或已用额度、项目统计及撤销授权 |
 | [聊天与模型](../scripts/check-handoff-ui.mjs) | 切换模型与会话角色时保留草稿和上下文 |
 | [贴图](../scripts/check-lead-images.mjs) | 粘贴、预览、移除、发送和找回草稿 |
 | [成员对话](../scripts/check-member-conversation.mjs) | 进入原会话、显示完整进度、回复任务提问和刷新续接 |

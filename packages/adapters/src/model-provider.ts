@@ -69,6 +69,7 @@ export const errorMessages={
   budget_exhausted:'本轮已到执行上限，请先查看已完成的派发。',
   invalid_clarification:'未收到完整的复述或 8 至 12 个不同的术语。请补充说明或重新提问，本轮没有派发任务。',
   invalid_tool:'未执行无效或未经授权的工具请求。',
+  worker_unavailable:'本次没有可供自动选择的 CLI 成员，请检查派单权限和额度。',
 } as const
 export type FailureCode=keyof typeof errorMessages
 export type ModelFailure={

@@ -8,17 +8,20 @@ export type ResidentAgentId=typeof residentAgentIds[number]
 export function isResidentAgent(agent:unknown):agent is ResidentAgentId {
   return agent==='codex-desktop'||agent==='antigravity'
 }
+type Routing={difficulty?:'simple'|'routine'|'complex';preference?:'quality'|'balanced'|'speed'}
 export type Assignment={
   key:string;title:string;agent:AgentId;mode:'review'|'research'|'workspace'|'desktop'
   goal:string;scope:string;deliverable:string;acceptance:string
   projectTest?:'node'|'npm';requireApproval?:boolean;oneShot?:boolean
   priority:number;after:string[];member?:string;model?:string;effort?:string
   context?:{name:string;version:number}
+  selection?:Routing&{automatic:boolean;reason:string;request:string}
 }
+export type RequestedAssignment=Omit<Assignment,'agent'|'selection'>&Routing&{agent:AgentId|'auto'}
 const inspectFields=['goal','scope','deliverable','acceptance','report','context','evidence'] as const
 export type InspectField=typeof inspectFields[number]
 export type Command=
-  | {type:'dispatch';job:Assignment}
+  | {type:'dispatch';job:RequestedAssignment}
   | {type:'inspect';key?:string;scope?:'tasks'|'members';before?:string;field?:InspectField;offset?:number}
   | {type:'cancel'|'archive';key:string;reason:string;requireApproval?:boolean}
 
@@ -61,7 +64,7 @@ const tools:ToolSpec[]=[
       requireApproval:{type:'boolean',description:'用户要求先确认时设为 true，只创建归档建议。'}
     }:{})},['key','reason'])}))
 ]
-export function coordinatorTools(readOnly:boolean,agents:readonly AgentId[]=cliAgentIds):ToolSpec[] {
+export function coordinatorTools(readOnly:boolean,agents:readonly AgentId[]=cliAgentIds,routing=false):ToolSpec[] {
   if(readOnly) return [inspect]
   // The advertised choices must match this project's grant. Never mutate the
   // shared schema while other projects are running.
@@ -70,9 +73,14 @@ export function coordinatorTools(readOnly:boolean,agents:readonly AgentId[]=cliA
     if(!agents.length) return []
     const modes=agents.some(a=>!isResidentAgent(a))?['review','research','workspace']:[]
     if(agents.some(isResidentAgent)) modes.push('desktop')
+    const choose=routing && agents.some(a=>!isResidentAgent(a))
     const inputSchema=tool.inputSchema
     return [{...tool,inputSchema:{...inputSchema,properties:{
-      ...inputSchema.properties as Record<string,unknown>,agent:{type:'string',enum:[...agents]},
+      ...inputSchema.properties as Record<string,unknown>,agent:{type:'string',enum:choose?[...agents,'auto']:[...agents]},
+      ...(choose?{
+        difficulty:{type:'string',enum:['simple','routine','complex'],description:'仅限新 CLI 成员，不能与 model 或 effort 共用'},
+        preference:{type:'string',enum:['quality','balanced','speed'],description:'按已有证据择优，默认 balanced'},
+      }:{}),
       mode:{type:'string',enum:modes}
     }}}]
   })
@@ -94,19 +102,29 @@ function id(s:unknown) {
 function number(v:unknown,min:number,max:number) {
   return typeof v==='number' && Number.isSafeInteger(v) && v>=min && v<=max?v:reject()
 }
-export function readJob(value:unknown):Assignment {
-  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest','requireApproval','oneShot'])
+export function readJob(value:unknown,routing=false):RequestedAssignment {
+  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest','requireApproval','oneShot','difficulty','preference'])
   const key=id(v.key)
-  if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='research' && v.mode!=='workspace' && v.mode!=='desktop')) reject()
+  const select=v.agent==='auto' || v.difficulty!==undefined || v.preference!==undefined
+  if(select && (!routing || v.member!==undefined || v.mode==='desktop' || v.model!==undefined || v.effort!==undefined)) reject()
+  if (v.agent!=='auto' && !agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='research' && v.mode!=='workspace' && v.mode!=='desktop')) reject()
   if ((v.mode==='desktop')!==isResidentAgent(v.agent)) reject()
   if (v.mode==='desktop' && (!v.member || v.context!==undefined)) reject()
   const after=v.after===undefined?[]:v.after
   if (!Array.isArray(after) || after.length>12) reject()
   const deps=after.map(id)
   if(deps.includes(key)||new Set(deps).size!==deps.length) reject()
-  const job:Assignment={key,title:text(v.title,100),agent:v.agent as AgentId,mode:v.mode,
+  const job:RequestedAssignment={key,title:text(v.title,100),agent:v.agent as RequestedAssignment['agent'],mode:v.mode,
     goal:text(v.goal,4000),scope:text(v.scope,2000),deliverable:text(v.deliverable,1200),acceptance:text(v.acceptance,1600),
     priority:v.priority===undefined?1:number(v.priority,0,3),after:deps.sort()}
+  if(v.difficulty!==undefined) {
+    if(v.difficulty!=='simple' && v.difficulty!=='routine' && v.difficulty!=='complex') reject()
+    job.difficulty=v.difficulty
+  }
+  if(v.preference!==undefined) {
+    if(v.preference!=='quality' && v.preference!=='balanced' && v.preference!=='speed') reject()
+    job.preference=v.preference
+  }
   if(v.oneShot!==undefined && typeof v.oneShot!=='boolean') reject()
   if(v.oneShot===true) {
     if(v.member || deps.length || job.mode==='desktop') reject()
@@ -160,7 +178,7 @@ export function parseAssessment(call:ToolCall,ids:readonly string[]):Assessment 
   return {messageId,verdict:record.verdict,evidence}
 }
 
-export function parseCommand(call:ToolCall,readOnly:boolean):Command {
+export function parseCommand(call:ToolCall,readOnly:boolean,routing=false):Command {
   if(call.arguments.length>20000) reject()
   let value:unknown
   try { value=JSON.parse(call.arguments) } catch { reject() }
@@ -179,7 +197,7 @@ export function parseCommand(call:ToolCall,readOnly:boolean):Command {
       ...(v.before!==undefined?{before:id(v.before)}:{})}
   }
   if(readOnly) reject()
-  if(call.name==='dispatch') return {type:'dispatch',job:readJob(value)}
+  if(call.name==='dispatch') return {type:'dispatch',job:readJob(value,routing)}
   if(call.name==='cancel'||call.name==='archive') {
     const v=object(value,call.name==='archive'?['key','reason','requireApproval']:['key','reason'])
     if(v.requireApproval!==undefined && typeof v.requireApproval!=='boolean') reject()

@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const checks = [
   'cli-permissions-ui',
   'lead-automation',
+  'worker-resources',
   'handoff-ui',
   'lead-images',
   'member-conversation',

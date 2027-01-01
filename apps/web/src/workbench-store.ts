@@ -1,5 +1,6 @@
 import {installExecution,execution} from './execution.ts'
 import {installLead} from './lead-schema.ts'
+import type {ResourceProbe} from './agent-resources.ts'
 import {leadStore,type Lead} from './lead-store.ts'
 import {exchangeIndex,type Exchange} from './exchange-index.ts'
 import {installLifecycle} from './member-lifecycle.ts'
@@ -297,7 +298,7 @@ export function lockWorkbenchServer(home: string) {
   }
 }
 
-export function openWorkbench(home: string, initialProjectPath = repoPath) {
+export function openWorkbench(home: string, initialProjectPath = repoPath, probe?:ResourceProbe) {
   const db = openDatabase(home)
   function transaction<T>(operation: () => T, begin = 'BEGIN IMMEDIATE'): T {
     db.exec(begin)
@@ -646,7 +647,7 @@ export function openWorkbench(home: string, initialProjectPath = repoPath) {
   brief.delivery.develop = (params,send)=>whileReviewing(readId(params.coordinatorId,'Coordinator'),()=>develop(params,send))
   const cli = cliTasks(db,transaction,createThread,record,brief,home)
   const lead=leadStore(db,transaction,home,createThread,projectId=>activeReviews.has(projectId) ||
-    !!projectBusy.get({$project:projectId}),brief.acceptInTransaction)
+    !!projectBusy.get({$project:projectId}),brief.acceptInTransaction,probe)
   function requireBridgeOwner(id:string) {
     requireUniqueCoordinator(id)
     const owner=ownersOf(id)[0]

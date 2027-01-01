@@ -1,6 +1,7 @@
 // Use the existing local Codex App Server. Never spawn a competing CLI or
 // import a Desktop ID. Only resume IDs issued to this workbench for this job.
 import {selectCodex,type Difficulty} from './worker-routing.ts'
+import {readCodexQuotaWindow,readCodexResourceModel} from './agent-resources.ts'
 import {resolve,join} from 'node:path'
 import {homedir} from 'node:os'
 import {existsSync,lstatSync,realpathSync} from 'node:fs'
@@ -13,7 +14,7 @@ type Native = {sandbox?:{type:string;networkAccess?:boolean;access?:{
   type?:string;includePlatformDefaults?:boolean;readableRoots?:unknown
 }};thread:{id:string;cwd:string;status?:{type:string}};model?:string}
 type TurnReceipt = {id:string;status:string;items?:unknown}
-type Model = {model:string;isDefault:boolean;supportedReasoningEfforts?:{reasoningEffort:string}[]}
+type Model = {model:string;isDefault:boolean;hidden?:boolean;supportedReasoningEfforts?:{reasoningEffort:string}[]}
 export type Assignment = {difficulty?:Difficulty;agent:'codex-cli'|'claude-cli'|'agy-cli';title:string;goal:string;model?:string;effort?:string;mode:'workspace'|'review';threadId?:string;projectTest?:'node'|'npm'}
 type Delegate = (request:Assignment, requestId:string)=>unknown
 const delegateTool = {
@@ -131,20 +132,60 @@ async function verifyResearchConnections(rpc:Call,threadId:string,beforeTurn:()=
   } while (cursor)
 }
 
-export async function codexCapabilities(rpc:Call) {
-  const result=await rpc<{data:Model[]}>('model/list',{})
-  const models=result.data.map(x=>({model:x.model,default:!!x.isDefault,efforts:x.supportedReasoningEfforts?.map(y=>y.reasoningEffort)??[]}))
-  type Window = {usedPercent:number;resetsAt?:number}
-  const limits=await rpc<{ordinaryUsageAllowed?:boolean;rateLimits?:{primary?:Window;secondary?:Window}}>('account/rateLimits/read',{}).catch(()=>null)
-  const windows=[limits?.rateLimits?.primary,limits?.rateLimits?.secondary].flatMap(w=>w && Number.isFinite(w.usedPercent)?[{usedPercent:w.usedPercent,resetsAt:w.resetsAt}]:[])
-  return {models,available:limits?.ordinaryUsageAllowed??null,windows,asOf:Date.now()}
+export async function codexCapabilities(rpc:Call,signal?:AbortSignal) {
+  signal?.throwIfAborted()
+  const models:{model:string;default:boolean;efforts:string[]}[]=[]
+  const seen=new Set<string>(),names=new Set<string>()
+  let cursor:string|undefined
+  let catalogComplete=false
+  let wellFormed=true
+  const pageDeadline=Date.now()+5_000
+  for(let page=0;page<8 && models.length<100 && Date.now()<pageDeadline;page++) {
+    signal?.throwIfAborted()
+    const result=await rpc<{data:Model[];nextCursor?:unknown}>('model/list',
+      {limit:50,includeHidden:false,...(cursor?{cursor}:{})}).catch(()=>undefined)
+    if (!Array.isArray(result?.data)) break
+    if (result.data.length>50) wellFormed=false
+    for(const item of result.data.slice(0,50)) {
+      if (item?.hidden===true) continue
+      const model=readCodexResourceModel({model:item?.model,default:item?.isDefault,
+        efforts:Array.isArray(item?.supportedReasoningEfforts)
+          ?item.supportedReasoningEfforts.slice(0,16).map(level=>level?.reasoningEffort):[]})
+      if (!model) {
+        wellFormed=false
+        continue
+      }
+      if(names.has(model.model)) continue
+      if (models.length>=100) {
+        wellFormed=false
+        break
+      }
+      names.add(model.model)
+      models.push(model)
+    }
+    if (result.nextCursor===undefined || result.nextCursor===null) {
+      catalogComplete=wellFormed
+      break
+    }
+    if (typeof result.nextCursor!=='string' || !result.nextCursor.length ||
+        result.nextCursor.length>512 || seen.has(result.nextCursor)) break
+    seen.add(result.nextCursor)
+    cursor=result.nextCursor
+  }
+  signal?.throwIfAborted()
+  const limits=await rpc<{ordinaryUsageAllowed?:unknown;rateLimits?:{primary?:unknown;secondary?:unknown}}>(
+    'account/rateLimits/read',{}).catch(()=>undefined)
+  signal?.throwIfAborted()
+  const windows=(['primary','secondary'] as const).flatMap(scope=>{
+    const window=readCodexQuotaWindow(scope,limits?.rateLimits?.[scope])
+    return window?[window]:[]
+  })
+  return {models,catalogComplete,available:typeof limits?.ordinaryUsageAllowed==='boolean'?limits.ordinaryUsageAllowed:null,
+    windows,asOf:Date.now()}
 }
 
 type TurnHooks = {lookup?:(args:unknown)=>object;delegate?:Delegate;manage?:(action:string,threadId:string,requestId:string,state?:string,reason?:string)=>unknown;started?:(turnId:string,rpc:Call)=>void}
-export function codexRunner(socket:string|undefined,connect=connectDesktop) {
-  // Cache per workbench, never across servers. The explicit capabilities
-  // endpoint still reads fresh data. Do not cache a denial or unknown result.
-  let recent:Awaited<ReturnType<typeof codexCapabilities>>|undefined
+export function codexRunner(socket:string|undefined,connect=connectDesktop,invalidate?:()=>void) {
   return async (job:ClaudeRun,progress:Progress,signal:AbortSignal,identify:(id:string)=>void,hooks:TurnHooks={})=>{
     if (job.execution==='research' && hooks.delegate) throw researchPermission()
     const kind=hooks.delegate?'lead':job.execution??'review'
@@ -174,6 +215,11 @@ export function codexRunner(socket:string|undefined,connect=connectDesktop) {
     }
     function event(frame:ServerFrame, reply:(result:object)=>void) {
       const {method,params:p}=frame
+      if(method==='account/updated' || method==='account/rateLimits/updated') {
+        capabilities=undefined
+        invalidate?.()
+        return
+      }
       if (complete || !threadId || p.threadId!==threadId) return
       const turn=p.turn as TurnReceipt|undefined
       const current=frameTurnId(frame)
@@ -278,8 +324,9 @@ export function codexRunner(socket:string|undefined,connect=connectDesktop) {
         }
       }
       beforeTurn()
-      capabilities=recent && Date.now()-recent.asOf<15_000?recent:await codexCapabilities(rpc).catch(()=>undefined)
-      recent=capabilities?.available===true?capabilities:undefined
+      // A fresh transport can belong to another account. Never reuse a
+      // previous transport's spending permission on the next native turn.
+      capabilities=await codexCapabilities(rpc,signal).catch(()=>undefined)
       if(capabilities?.available===false) throw new CodexFailure('当前 Codex 额度不可用。')
       beforeTurn()
       const path=kind==='research'?realpathSync(job.path):job.path
@@ -338,6 +385,6 @@ export function codexRunner(socket:string|undefined,connect=connectDesktop) {
         clearTimeout(stopDeadline)
         signal.removeEventListener('abort',cancel)
       }
-    },{frame:event,close:()=>finish()})
+    },{frame:event,close:()=>{if(!complete) invalidate?.();finish()}})
   }
 }

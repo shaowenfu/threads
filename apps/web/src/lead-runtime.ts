@@ -63,15 +63,21 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     try {
       // Discussion drafts never load background or carry it into the
       // model. Recheck the saved grant after asynchronous local reads.
-      const background=lead.background && !data.clarifications.context(row.id)?await data.backgrounds.resolve(lead):undefined
-      if(!valid()) return
-      if(background) {
-        if(data.get(key)?.version!==lead.version || data.work.paused(lead) || signal.aborted) {
-          data.finish(row.id,{error:failure({},'cancelled')})
-          return
-        }
-        data.recordBackground(row.id,background)
+      const draft=data.clarifications.context(row.id)
+      const pending=!draft && row.origin==='user' && data.resources.refresh(lead)
+      const background=lead.background && !draft?await data.backgrounds.resolve(lead):undefined
+      if(pending) {
+        void pending.then(()=>{if(!closed && data.get(key)?.version===lead.version) notify()})
+        // Do not let a missing or slow optional catalog block a conversation.
+        const timeout=AbortSignal.timeout(500)
+        await Promise.race([pending,new Promise<void>(resolve=>timeout.addEventListener('abort',()=>resolve(),{once:true}))])
       }
+      if(!valid()) return
+      if(data.get(key)?.version!==lead.version || data.work.paused(lead) || signal.aborted) {
+        data.finish(row.id,{error:failure({},'cancelled')})
+        return
+      }
+      if(background) data.recordBackground(row.id,background)
       // A turn whose pasted images cannot be read fails here. It never
       // continues as a text-only turn with the images quietly left out.
       if(data.images(row.id).length && (!selection(lead).imageInput || data.imageModel(row.id)!==lead.model)) {
@@ -81,10 +87,13 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const context=data.context(lead,row,background)
       const result=await coordinate({
         ...context,mode:store.brief.plans.mode(key),profileId:lead.profileId,model:lead.model,effort:lead.effort,
-        conversationId:lead.conversation,provider,signal,agents:orders.agents(lead),
+        // The provider may retire its lease *to report* an auth error.
+        // Forward user cancellation separately so the error can pause the
+        // queue. The combined signal still guards every side effect.
+        conversationId:lead.conversation,provider,signal:task.stop.signal,agents:orders.agents(lead),routing:lead.shareResources===true,
         trace:t=>{startedRequest=true;if(valid()) data.trace(row.id,t)},
         execute:commands=>{
-          if(!valid() || signal.aborted) return []
+          if(!valid() || signal.aborted) throw new ProviderError('cancelled')
           if(data.work.paused(lead)) throw new ProviderError('cancelled')
           const results=orders.execute(lead,row.id,commands)
           notify()
@@ -92,7 +101,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
           return results
         },
         publish:text=>{
-          if(!valid()) return
+          if(!valid() || signal.aborted) return
           task.partial=text
           if(Date.now()-task.last>100 || !text) {task.last=Date.now();notify()}
         }
@@ -299,6 +308,15 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     action(input:unknown,proof?:IdleProof) {
       if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查请求。')
       const p=input as Input
+      if(p.type==='refreshResources') {
+        const lead=check(readId(p.projectId,'项目编号'),p)
+        if(!started || closed || !lead.active || !lead.shareResources || !lead.probeCodex) return conflict('请先允许读取 Codex 目录和额度。')
+        return data.resources.refresh(lead)!.then(()=>{
+          if(closed || data.get(lead.projectId)?.version!==lead.version) return conflict('授权已变化。')
+          notify()
+          return {id:lead.projectId}
+        })
+      }
       if(p.type==='previewResearch') {
         const lead=check(readId(p.projectId,'项目编号'),p)
         const order=orders.expecting(lead,readId(p.id,'派发建议'))
@@ -337,11 +355,13 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const hold=lead && (data.pause(lead.conversation)??quotaHold(lead,provider))
       const queueChange=lead && (!provider || hold)?data.queueChange(lead):undefined
       return {lead:lead?{...lead,autoText:autoText(lead),connected:!!provider,modelMissing,imageInput:!!imageInput,hold,queueChange}:null,coordination:{...details,
+        ...(lead?.active && lead.shareResources?{resources:data.resources.view(lead)}:{}),
         turns:turns.map(t=>t.id===task?.id?{...t,partial:task.partial,stopping:task.stop.signal.aborted}:t)}}
     },
     close() {
       if(closed) return
       closed=true
+      data.resources.invalidate()
       for(const task of active.values()) {
         task.stop.abort()
         data.finish(task.id,{error:failure({},'delivery_unknown')})

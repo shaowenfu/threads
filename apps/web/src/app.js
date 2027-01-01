@@ -3,7 +3,7 @@ import {projectDialog,inviteDialog,memberOperation,memberButton,submitMemberOper
 import {mediaUrl, renderMessage} from '/rich.js'
 import {allowedPictures, clipboardImages, createPictureDrafts, encodePicture, pictureLimitMessage} from '/compose-images.js'
 
-let leadUI,goalsUI,sourcesUI,workUI,backgroundUI
+let leadUI,goalsUI,sourcesUI,workUI,backgroundUI,resourcesUI
 const earlier = new Set()
 const $ = selector => document.querySelector(selector)
 const app = $('#app'), modal = $('#modal')
@@ -221,6 +221,7 @@ async function refresh() {
   if (!goalsUI && next.projects.some(p=>p.coordination?.guide)) {
     ;[goalsUI,sourcesUI]=await Promise.all([import('/lead-goals.js'),import('/lead-sources.js')])
   }
+  if (!resourcesUI && next.projects.some(p=>p.coordination?.resources)) resourcesUI=await import('/worker-resources.js')
   if (!workUI && next.projects.some(p=>p.coordination?.work)) workUI=await import('/lead-work.js')
   if (leadUI) for (const row of next.projects) leadUI.projectRows(row)
   if (state && next.version < state.version) return
@@ -1719,6 +1720,14 @@ function showBrief(taskId) {
     <button type="button" data-action="brief-section" data-id="brief-inbox-title">成员来信</button>
   </nav><div class="brief-scroll">
     <p class="brief-project"></p>
+    <details class="brief-resources" hidden>
+      <summary>成员模型与额度</summary>
+      <div class="resource-actions">
+        <span>仅统计本项目各 CLI 最近 64 次派单。模型目录不代表调用权限。</span>
+        <button type="button" class="secondary" data-action="refresh-resources" hidden>刷新 Codex</button>
+      </div>
+      <div class="resource-cards"></div>
+    </details>
     <section id="brief-orders" hidden>
       <h3 id="brief-orders-title" tabindex="-1">派单详情与协调记录</h3>
       <details class="brief-steps" hidden><summary>任务进度与依赖</summary>
@@ -2015,6 +2024,18 @@ function renderBrief() {
   const inbox = project.brief?.inbox || []
   const threads = new Set(project.threads.map(thread => thread.id))
   briefText(modal, '.brief-project', project.name)
+  const box=modal.querySelector('.brief-resources')
+  const snapshot=project.lead?.active && project.lead.shareResources?project.coordination?.resources:undefined
+  box.hidden=!snapshot
+  if(!snapshot || box.dataset.project!==project.id) {
+    box.open=false
+    box.dataset.project=project.id
+    resourcesUI?.renderResources(box.querySelector('.resource-cards'),undefined)
+  }
+  if(snapshot) {
+    box.querySelector('button').hidden=!project.lead.probeCodex
+    resourcesUI?.renderResources(box.querySelector('.resource-cards'),snapshot)
+  }
   const restoreDispatch=syncDispatches()
   briefText(modal, '#brief-task-title .count', String(tasks.length))
   briefText(modal, '#brief-inbox-title .count', String(inbox.length))
@@ -2405,6 +2426,15 @@ async function handle(action, el) {
       const env = state.projects.find(p => p.id === id).environment
       dialog('环境中的项目', `<p>${esc(env)}</p><div class="results">${state.projects.filter(p => p.environment === env).map(p =>
         `<button data-action="result" data-id="${p.id}">${icon('folder')}${text(p.name)}</button>`).join('')}</div>`)
+      break
+    }
+    case 'refresh-resources': {
+      if(!project.lead?.active || !project.lead.probeCodex) break
+      el.disabled=true
+      el.textContent='查询中…'
+      try { await leadAction(project,'refreshResources',{}) }
+      catch(error) { notify(error.message) }
+      finally { el.disabled=false;el.textContent='刷新 Codex' }
       break
     }
     case 'dispatches':

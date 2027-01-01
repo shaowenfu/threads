@@ -170,6 +170,9 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
           ${project.projectBackground && project.lead?'<p>可在中栏「项目背景」查看并调整已授权的资料和自动派单权限。切换账号后需重新选择。</p>':''}
           <h3 id="lead-sharing-title">发送范围</h3>
           <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。已验收且引用匹配的调研会保留近期摘要和原提交位置。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
+          <label class="lead-checkbox"><input type="checkbox" name="shareResources">允许按任务难度选择新 CLI 成员，分享所选 CLI 的模型预设与本项目近期交付统计</label>
+          <label class="lead-checkbox"><input type="checkbox" name="probeCodex">另向本机 Codex 查询可见模型和账号额度，分享给主模型</label>
+          <p>在项目简报中查看。仅汇总每种 CLI 最近 64 次派单，不含私聊。目录不保证调用权限，选定后不会自动更换成员。Claude 默认不指定型号。使用 MiniMax 前，须为工作台配置兼容网关。</p>
           <label class="lead-checkbox"><input type="checkbox" name="shareDetails">允许按需查阅本次协调中已派任务的完整要求和回报</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareMembers">纳入本项目原有 CLI 成员${currentFlow?'代号':'名单'}及已发布资料的名称和版本</label>
           <label class="lead-checkbox" ${currentFlow?'':'hidden'}><input type="checkbox" name="shareSources">允许主模型按需读取已批准派单所附的资料正文。须同时勾选完整要求和资料索引，只开放相同任务的当前版本。</label>
@@ -236,8 +239,8 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     render()
   }):undefined
   if(background) dialog.addEventListener('close',background.close,{once:true})
-  const {autoTest,autoReview}=form.elements
-  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,shareSources,autoTest,autoReview,
+  const {autoTest,autoReview,shareResources,probeCodex}=form.elements
+  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,shareSources,autoTest,autoReview,shareResources,probeCodex,
     ...form.querySelectorAll('[name=agent]'),...residents.map(({input})=>input)]
   if (queueChange) {
     queueSummary.textContent = '原模型 '+lead.model+' · '+effortName(oldEffort)+'。未发送的用户消息 '+queueChange.users+
@@ -251,6 +254,8 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
   policy.value = lead?.policy ?? 'cli'
   autoTest.value=lead?.autoTest || ''
   autoReview.checked=Boolean(lead?.autoReview)
+  shareResources.checked=Boolean(lead?.shareResources)
+  probeCodex.checked=Boolean(lead?.probeCodex)
   maxParallel.value = lead?.maxParallel ?? 2
   shareMembers.checked = Boolean(lead?.shareMembers)
   shareReports.checked = Boolean(lead?.shareReports)
@@ -276,6 +281,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     const activeResidents = selectedResidents()
     return policy.value!==lead.policy || maxParallel.valueAsNumber!==lead.maxParallel ||
       autoTest.value!==(lead.autoTest||'') || autoReview.checked!==Boolean(lead.autoReview) ||
+      shareResources.checked!==Boolean(lead.shareResources) || probeCodex.checked!==Boolean(lead.probeCodex) ||
       shareReports.checked!==Boolean(lead.shareReports) || shareMembers.checked!==Boolean(lead.shareMembers) ||
       shareDetails.checked!==Boolean(lead.shareDetails) || shareSources.checked!==Boolean(lead.shareSources) ||
       activeAgents.length!==oldAgents.length || activeAgents.some(agent=>!oldAgents.includes(agent)) ||
@@ -354,6 +360,11 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     permissions.forEach(input=>{input.disabled=saving || (input.name==='resident' && (busy || !selected?.canInfer))})
     shareSources.disabled=saving || !currentFlow || !shareDetails.checked || !shareMembers.checked
     form.querySelector('[data-cli-policy]').hidden=policy.value!=='cli'
+    const authorized=selectedAgents()
+    if(!authorized.length) shareResources.checked=false
+    shareResources.disabled=saving || !authorized.length
+    if(!shareResources.checked || !authorized.includes('codex-cli')) probeCodex.checked=false
+    probeCodex.disabled=saving || !shareResources.checked || !authorized.includes('codex-cli')
     autoReview.disabled=saving || !shareDetails.checked || policy.value!=='cli'
     if(policy.value!=='cli') autoTest.value=''
     if(!shareDetails.checked || policy.value!=='cli') autoReview.checked=false
@@ -458,7 +469,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
   const resetSharing = () => {
     background?.reset()
     autoTest.value=''
-    autoReview.checked = shareSources.checked = shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
+    shareResources.checked = probeCodex.checked = autoReview.checked = shareSources.checked = shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
     if (acceptAdoption) acceptAdoption.checked = false
     if (review) review.input.checked = false
     residents.forEach(({input})=>{input.checked=false})
@@ -531,6 +542,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
       ...(autoTest.value?{autoTest:autoTest.value}:{}),...(autoReview.checked?{autoReview:true}:{}),
       agents:queueStamp.queueStamp ? oldAgents : selectedAgents(),
       shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked,
+      ...(shareResources.checked?{shareResources:true}:{}),...(probeCodex.checked?{probeCodex:true}:{}),
       ...(shareSources.checked ? {shareSources:true} : {}),
       ...(residentGrants.length ? {residents:residentGrants} : {})}
     const handoffStamp = review?.input.checked ? {handoffStamp:review.stamp} : {}

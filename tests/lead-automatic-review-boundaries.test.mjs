@@ -18,7 +18,7 @@ const job=(key,extra={})=>({
 const tool=(name,args)=>({name,callId:randomUUID(),arguments:JSON.stringify(args)})
 const reviewArgs=row=>({id:row.id,messageId:row.messageId,taskVersion:row.currentVersion})
 
-function fixture(t,{duplicate=false,deferAssessment=false,shareSources=false,deferIteratorClose=false}={}) {
+function fixture(t,{duplicate=false,deferAssessment=false,shareSources=false,deferIteratorClose=false,expire=false}={}) {
   const home=mkdtempSync(join(tmpdir(),'threads-automatic-review-boundaries-'))
   const store=openWorkbench(home)
   const projectId=store.state().projects[0].id
@@ -45,6 +45,11 @@ function fixture(t,{duplicate=false,deferAssessment=false,shareSources=false,def
     async *streamTurn({messages,tools}) {
       const last=messages.at(-1)
       calls.push(messages.slice())
+      if(expire) {
+        lease.abort()
+        yield {type:'failed',error:{code:'auth_invalid',message:'Authorization expired.'}}
+        return
+      }
       const assessmentContinuation=last.type==='tool_result' && JSON.parse(last.output).status==='staged'
       if(deferAssessment && assessmentContinuation) {
         staged=true
@@ -257,4 +262,13 @@ test('revoking the model account before its final iterator closes cannot commit 
   assert.equal(f.order('prerequisite').status,'review')
   assert.equal(f.order('dependent').status,'queued')
   assert.equal(f.workers.size,1)
+})
+
+test('retiring a provider lease to report a login failure pauses rather than cancelling the queue',async t=>{
+  const f=fixture(t,{expire:true})
+  await f.submit([job('prerequisite')])
+  const view=await f.settle()
+  assert.equal(view.turns.at(-1).status,'failed')
+  assert.equal(view.turns.at(-1).error.code,'auth_invalid')
+  assert.equal(f.workers.size,0)
 })

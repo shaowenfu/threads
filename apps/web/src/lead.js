@@ -182,7 +182,8 @@ function details(project,r,historicalVerdict) {
     <div class="lead-original">${html(task.evidence)}</div></details>`:''
   const items=[['依赖',j.after.join(' · ')],['资料',j.context && j.context.name+' v'+j.context.version],
     [revised?'原派单补充说明':'补充说明',r.supplement],
-    ['成员设置',desktop?desktopPermissions:j.member?'沿用原会话设置':(j.model || (j.agent==='claude-cli'?'sonnet':'默认模型'))+' · '+(j.effort || (j.agent==='claude-cli'?'medium':'默认等级'))],
+    ['成员设置',desktop?desktopPermissions:j.member?'沿用原会话设置':(!j.model || j.model==='default'?'本机默认模型':j.model)+' · '+(!j.effort || j.effort==='default'?'默认等级':j.effort)],
+    ['选型依据',j.selection && (j.selection.automatic?'自动选择。':'已指定执行器。')+j.selection.reason],
     ['启动设置',!desktop && r.launchedModel && r.launchedModel+' · '+r.launchedEffort],['项目回放',projectCheck(j)],
     ['项目要求',r.guideVersion?'v'+r.guideVersion:'未固定'],['最近核对',r.checkedGuide?'v'+r.checkedGuide:null],
     ['本次派发',r.messageId],['任务编号',r.taskId],['回执',r.id]]

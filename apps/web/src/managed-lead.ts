@@ -14,7 +14,7 @@ export function managedLeads(home:string,socket:string|undefined,store:Store,cli
   const creating=new Set<string>()
   const active=new Map<string,AbortController>()
   const owners=new Map<string,{projectId:string;messageId:string;turnId:string;rpc:Call}>()
-  const run=codexRunner(socket)
+  const run=codexRunner(socket,connectDesktop,()=>{store.lead.resources.invalidate();if(!closed) changed()})
   let closed=false
   async function create(projectId:string,request:ReturnType<typeof readRequest>) {
     if(creating.has(projectId)||store.coordinatorFor(projectId)) throw new WorkbenchError(409,'正在创建或已有 Coordinator，请刷新。')
@@ -46,9 +46,8 @@ export function managedLeads(home:string,socket:string|undefined,store:Store,cli
       }
       return cli.request('follow',{...params,threadId:job.threadId})
     }
-    const claude=job.agent==='claude-cli'
     return cli.request('start',{...params,provider:job.agent,title:job.title,execution:job.mode,projectTest:job.projectTest,
-      model:job.model??(claude?'sonnet':'default'),effort:job.effort??(claude?'medium':'default')})
+      model:job.model??'default',effort:job.effort??'default'})
   }
   async function deliver(d:Delivery,text:string,notice=false) {
     const {projectId,sessionId,messageId}=d

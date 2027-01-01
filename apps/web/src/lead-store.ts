@@ -16,6 +16,8 @@ import {workProgress} from './lead-progress.ts'
 import {projectWork} from './lead-work.ts'
 import {projectBackgrounds,hasBackground,type Background,type Prepared,type ProjectInfo} from './lead-background.ts'
 import {projectGuides} from './lead-guides.ts'
+import {createAgentResources,type ResourceProbe} from './agent-resources.ts'
+import {leadResources} from './lead-resources.ts'
 import {automaticReview} from './automatic-review.ts'
 import type {Assessment} from '../../../packages/coordinator/src/commands.ts'
 import {leadControl,type IdleProof,type Handoff} from './lead-control.ts'
@@ -24,7 +26,7 @@ export type LeadConfig={
   provider:ProviderId;profileId:string;model:string;effort:string
   policy:'confirm'|'auto'|'cli';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean;shareDetails:boolean
   residents?:ResidentGrant[];shareSources?:boolean
-  autoTest?:'node'|'npm';autoReview?:boolean
+  autoTest?:'node'|'npm';autoReview?:boolean;shareResources?:boolean;probeCodex?:boolean
 }
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
@@ -41,7 +43,7 @@ export const conflict=(message:string):never=>{throw new WorkbenchError(409,mess
 
 export function readConfig(input:unknown):LeadConfig {
   if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查主模型设置。')
-  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false,shareSources=false,autoTest,autoReview=false}=input as Input
+  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false,shareSources=false,autoTest,autoReview=false,shareResources=false,probeCodex=false}=input as Input
   if ((provider!=='codex-subscription' && provider!=='openrouter') ||
     (policy!=='confirm' && policy!=='auto' && policy!=='cli') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
     !Array.isArray(agents) || agents.some(a=>!cliAgentIds.includes(a)) || new Set(agents).size!==agents.length ||
@@ -49,12 +51,15 @@ export function readConfig(input:unknown):LeadConfig {
     typeof shareSources!=='boolean' || shareSources && (!shareMembers || !shareDetails) ||
     (autoTest!==undefined && (policy!=='cli' || (autoTest!=='node' && autoTest!=='npm'))) ||
     typeof autoReview!=='boolean' || (autoReview && (policy!=='cli'||!shareDetails)) ||
+    typeof shareResources!=='boolean' || shareResources && !agents.length ||
+    typeof probeCodex!=='boolean' || probeCodex && (!shareResources || !agents.includes('codex-cli')) ||
     !validModelId(model) ||
     typeof effort!=='string' || !/^[a-z]{1,20}$/u.test(effort)) {
     throw new WorkbenchError(400,'请核对模型、成员授权与并行上限。')
   }
   const residents=readResidents((input as Input).residents)
   return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,...(autoTest?{autoTest}:{}),...(autoReview?{autoReview:true}:{}),...(residents.length?{residents}:{}),
+    ...(shareResources?{shareResources:true}:{}),...(probeCodex?{probeCodex:true}:{}),
     maxParallel:Number(maxParallel),agents,shareReports,shareMembers,shareDetails,...(shareSources?{shareSources:true}:{})}
 }
 
@@ -87,7 +92,7 @@ function requestExcerpt(row:Record<string,unknown>|undefined,budget:number) {
 }
 
 export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(project:string,title:string)=>string,
-    nativeBusy:(project:string)=>boolean,accept:(p:Input)=>unknown) {
+    nativeBusy:(project:string)=>boolean,accept:(p:Input)=>unknown,probe?:ResourceProbe) {
   const query=db.prepare(`SELECT s.*,k.role FROM lead_settings s
     JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
     JOIN lead_control k ON k.project_id=s.project_id WHERE s.project_id=?
@@ -103,7 +108,8 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   const guides=projectGuides(db)
   const backgrounds=projectBackgrounds(db)
   const logBackground=db.prepare('INSERT INTO lead_background_checks VALUES(?,?)')
-  const orders=leadOrders(db,tx,guides)
+  const resources=leadResources(createAgentResources({db,probe}))
+  const orders=leadOrders(db,tx,guides,resources)
   const review=automaticReview(db,orders,guides,accept)
   const grants=residentPermissions(db)
   const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
@@ -174,6 +180,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     }
     const pending=!fresh && !!(backlog(project) || unclaimed.get(project))
     if(pending && (removed.length || (old.residents?.length??0)!==(config.residents?.length??0) ||
+       !!old.shareResources!==!!config.shareResources || !!old.probeCodex!==!!config.probeCodex ||
        old.autoTest!==config.autoTest || !!old.autoReview!==!!config.autoReview || old.shareReports!==config.shareReports ||
        old.shareMembers!==config.shareMembers || old.shareDetails!==config.shareDetails || !!old.shareSources!==!!config.shareSources || old.policy!==config.policy ||
        old.agents.length!==config.agents.length || old.agents.some(agent=>!config.agents.includes(agent)))) {
@@ -201,7 +208,8 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     control.configure(project,!!local,p,proof)
     const conversation=fresh?randomUUID():old.conversation
     if(!fresh && ((old.policy!==config.policy && (config.policy==='confirm' || old.policy==='cli')) ||
-        (old.autoTest && old.autoTest!==config.autoTest))) orders.confirmQueued(old)
+        (old.autoTest && old.autoTest!==config.autoTest) || old.shareResources && !config.shareResources ||
+        old.probeCodex && !config.probeCodex)) orders.confirmQueued(old)
     if(old) for(const grant of removed) grants.revoke(old,grant)
     if(fresh) {
       db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
@@ -211,7 +219,9 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     // After a reduction in scope, retain the local timeline and the user's
     // own requests, but don't replay old assistant text to the model.
     const reduced=!fresh && (removed.length || old.shareReports && !config.shareReports || old.shareMembers && !config.shareMembers ||
+      old.shareResources && !config.shareResources || old.probeCodex && !config.probeCodex ||
       old.shareDetails && !config.shareDetails || old.shareSources && !config.shareSources || old.agents.some(agent=>!config.agents.includes(agent)))
+    if(fresh || old?.probeCodex!==config.probeCodex) resources.invalidate(project)
     const assistantSince=fresh?undefined:reduced?version:old.assistantSince
     db.prepare('INSERT OR REPLACE INTO lead_settings VALUES (?,?,?,?,?,?)')
       .run(project,owner,local?1:0,conversation,version,JSON.stringify({...config,assistantSince,...(hasBackground(background)?{background}:{})}))
@@ -429,7 +439,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   }
   return {
     get,list,busy,orders,guides,current,receive,clarifications,retryUser,retryReports,configure,queueChange,finish,detachResident:grants.detach,
-    control,work,backgrounds,
+    control,work,backgrounds,resources,
     images:pictures,
     imageModel:(turn:string)=>storedPictures(turn)[0]?.model,
     imageIndex(project:string) {
@@ -572,7 +582,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
         :reports(lead,row.id,!!project?.stale)
       const prior=users.at(-1)
       const first=users.length===8 && prior?earliest.get(lead.projectId,lead.conversation,prior.seq,'user'):undefined
-      return {history,input,snapshot:{...orders.snapshot(lead,project),
+      return {history,input,snapshot:{...orders.snapshot(lead,project,row.origin==='user'),
         firstCompletedUserRequest:requestExcerpt(first,1150),lastCompletedUserRequest:requestExcerpt(users[0],600)}}
     },
     view(projectId:string) {

@@ -31,6 +31,8 @@ const assets = new Map([
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/compose-images.js', ['compose-images.js', 'text/javascript; charset=utf-8']],
+  ['/worker-resources.js', ['worker-resources.js','text/javascript; charset=utf-8']],
+  ['/worker-resources.css', ['worker-resources.css','text/css; charset=utf-8']],
   ['/lead.js', ['lead.js','text/javascript; charset=utf-8']],
   ['/lead-draft.js', ['lead-draft.js','text/javascript; charset=utf-8']],
   ['/dictation.js', ['dictation.js','text/javascript; charset=utf-8']],
@@ -200,7 +202,8 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
   const {home, server, release} = typeof source === 'string'
     ? {home:source, server:createServer(), release:undefined} : source
   // An installed desktop bundle is not a project directory.
-  const store = openWorkbench(home, process.env.THREADS_DESKTOP_EMBEDDED==='1'?'':undefined)
+  const store = openWorkbench(home, process.env.THREADS_DESKTOP_EMBEDDED==='1'?'':undefined,
+    (_,signal)=>connectDesktop(socketPath,rpc=>codexCapabilities(rpc,signal)))
   const media = createMedia(socketPath,home,store.lead.viewImage)
   const subscribers = new Set<ServerResponse>()
   function notifySubscribers(frame: string) {
@@ -217,8 +220,9 @@ export function createWorkbenchServer(source: string | Startup = defaultHome(),
   let coordinator:ReturnType<typeof createLeadRuntime>|undefined
   let accounts:ReturnType<typeof createModelAccounts>|undefined
   let accountRevision=0
-  const modelAccounts=()=>accounts??=models(home,{changed:()=>{accountRevision++;changed()}})
-  const cli = createCliRunner(store.cli,run,changed,agy,codexRunner(socketPath))
+  const clearResources=()=>{store.lead.resources.invalidate();if(!closed) changed()}
+  const modelAccounts=()=>accounts??=models(home,{changed:()=>{accountRevision++;clearResources()}})
+  const cli = createCliRunner(store.cli,run,changed,agy,codexRunner(socketPath,connectDesktop,clearResources))
   const runtime=coordinator=createLeadRuntime(store,cli,{
     state:()=>accounts?.state()??{accounts:[]},provider:(id,profile)=>accounts?.provider(id,profile)
   },changed)

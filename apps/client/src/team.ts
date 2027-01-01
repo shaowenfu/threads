@@ -116,7 +116,7 @@ try {
     }
     params.acceptanceScript=option('--acceptance')
     params.projectTest=option('--test')
-    const [model=agy||codex?'default':'sonnet',effort=agy||codex?'default':'medium'] = args
+    const [model='default',effort='default'] = args
     if (args.length>2) throw Error('请检查模型和推理等级。')
     Object.assign(params,{title:subject,model,effort,provider:codex?'codex-cli':agy?'agy-cli':'claude-cli'})
   }

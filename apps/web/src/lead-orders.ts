@@ -14,6 +14,7 @@ import {autoCli,autoText,type ProjectInfo} from './lead-background.ts'
 import type {projectGuides} from './lead-guides.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
 import {residentAlias,residentBinding} from './lead-residents.ts'
+import {resolveAssignment,modelResources,type leadResources} from './lead-resources.ts'
 import {hasMemberQuestion} from './member-questions.ts'
 
 type Order={
@@ -85,10 +86,9 @@ function summary(row:Order,modelText:ModelText) {
 }
 function modelFor(job:Assignment) {
   if(isResidentAgent(job.agent)) return invalid()
-  const claude=job.agent==='claude-cli'
-  return settings(job.model??(claude?'sonnet':'default'),job.effort??(claude?'medium':'default'),job.agent)
+  return settings(job.model??'default',job.effort??'default',job.agent)
 }
-export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projectGuides>) {
+export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projectGuides>,resources:ReturnType<typeof leadResources>) {
   const one=db.prepare(select+' WHERE o.id=?')
   const last=db.prepare(select+' WHERE o.conversation=? AND o.task_key=? ORDER BY o.revision DESC LIMIT 1')
   const byId=(id:string)=>{const row=one.get(id);return row?unpack(row):undefined}
@@ -367,9 +367,9 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       const pending=new Map<string,Assignment>()
       for(const {command:c} of batch) if(c.type==='dispatch') {
         const prior=pending.get(c.job.key)??byKey(lead,c.job.key)?.job
-        if(prior && JSON.stringify(prior)!==JSON.stringify(c.job)) throw new ProviderError('request_conflict')
-        try {validate(lead,c.job)} catch {invalid()}
-        pending.set(c.job.key,c.job)
+        const job=resolveAssignment(lead,c.job,prior,()=>resources.view(lead))
+        try {validate(lead,job)} catch {invalid()}
+        pending.set(job.key,job)
       }
       // Entire tool response is atomic including forward dependencies.
       const seen=new Set<string>()
@@ -388,7 +388,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       const result=batch.map(({command:c})=>{
         if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before,c.field,c.offset)
         if(c.type==='dispatch') {
-          const job=c.job
+          const job=pending.get(c.job.key)!
           const inheritedTest=job.mode==='workspace' && job.member &&
             members(lead).find(m=>m.id===job.member)?.projectTest
           const test=job.projectTest || inheritedTest
@@ -419,7 +419,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       return result
     })
   }
-  function snapshot(lead:Lead,project:ProjectInfo={sources:[],stale:0}) {
+  function snapshot(lead:Lead,project:ProjectInfo={sources:[],stale:0},includeResources=false) {
     const tasks=latestOrders.all(lead.conversation).map(unpack)
     const redact=modelFilter(lead)
     const pool=poolFor(lead,redact)
@@ -442,7 +442,9 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     }
     const counts:Record<string,number>={}
     for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
+    const catalog=includeResources?resources.view(lead):undefined
     const result={
+      ...(catalog?{resources:modelResources(catalog)}:{}),
       project,...(findings.length?{findings}:{}),
       ...(pinned.version?{pinned:{...pinned,source:'user'}}:{}),
       work:{total:progress.total,accepted:progress.accepted,attention:progress.attention,active:progress.active,
@@ -454,7 +456,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         :autoText(lead)?'文本自动，调研、资料及工作区须确认':'等待逐项或一键确认',
       archive:lead.policy==='cli'?'已验收且空闲可归档':'仅提议',
       agents:agents(lead),limits:{maxParallel:lead.maxParallel,capacity:96},
-      capabilities:'CLI 支持独立会话，区分文本评审、已提交快照的只读调研与开发副本。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
+      capabilities:'CLI 支持独立会话，区分文本评审、已提交快照的只读调研与开发副本。默认沿用各 CLI 本机配置，已有成员保持设置。仅用户明确指定时才覆盖 Claude 模型或推理，支持本机已配置的 MiniMax 网关。目录和预设不保证可调用，实际模型以回执为准。',
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
         (lead.shareDetails?'可按需用 field 分页核对当前派单的要求、回报原文和 evidence 执行依据。':'只允许使用摘录，不可用 field 读取原文。')+
@@ -474,6 +476,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     }
     while(JSON.stringify(result).length>15800 && result.shared.length) result.shared.pop()
     while(JSON.stringify(result).length>15800 && findings.length) findings.pop()
+    if(JSON.stringify(result).length>15800) delete result.resources
     return result
   }
   function approve(lead:Lead,ids:string[],confirmed=false,researchBase?:unknown) {
