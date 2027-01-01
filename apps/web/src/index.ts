@@ -37,6 +37,7 @@ const assets = new Map([
   ['/lead-work.css', ['lead-work.css','text/css; charset=utf-8']],
   ['/lead-sources.js', ['lead-sources.js','text/javascript; charset=utf-8']],
   ['/lead-sources.css', ['lead-sources.css','text/css; charset=utf-8']],
+  ['/project-background.js', ['project-background.js','text/javascript; charset=utf-8']],
   ['/lead-goals.js', ['lead-goals.js','text/javascript; charset=utf-8']],
   ['/lead-goals.css', ['lead-goals.css','text/css; charset=utf-8']],
   ['/lead-setup.js', ['lead-setup.js','text/javascript; charset=utf-8']],
@@ -710,7 +711,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         const input=await readJson(request,response)
         const target=store.lead.probe(input)
         const boundary=target && await connectDesktop(socketPath,rpc=>idleBoundary(rpc,target.path,target.owner,()=>closed)).catch(()=>undefined)
-        return sendJson(response,200,runtime.action(input,target && boundary && {...target,...boundary}))
+        return sendJson(response,200,await runtime.action(input,target && boundary && {...target,...boundary}))
       }
       if (request.method==='GET' && path==='/api/directories') {
         const folder=new URL(request.url!,origin).searchParams.get('path')
@@ -763,7 +764,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         }
         const visible=media.present(state)
         sendJson(response, 200, {...visible,leadRevision:runtime.revision()+accountRevision,
-          projects:visible.projects.map(p=>({...p,coordinationVersion:5,residentDispatch:true,
+          projects:visible.projects.map(p=>({...p,coordinationVersion:5,residentDispatch:true,projectBackground:true,
             historyNotice:historyNotice(p.id),handoffCheck:store.lead.control.pendingCheck(p.id),...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
         return
       }

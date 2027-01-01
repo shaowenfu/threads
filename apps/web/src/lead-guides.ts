@@ -33,11 +33,11 @@ export function projectGuides(db:DatabaseSync) {
   const receipt=db.prepare('INSERT INTO lead_order_guides VALUES(?,?,?)')
   const confirm=db.prepare(`INSERT INTO lead_order_guides VALUES(?,0,?)
     ON CONFLICT(order_id) DO UPDATE SET checked=excluded.checked`)
-  const recheck=db.prepare(`UPDATE lead_orders SET state='suggested',reason='项目要求已更新，请重新核对派单。',updated=?
+  const recheck=db.prepare(`UPDATE lead_orders SET state='suggested',reason='项目要求或背景已更新，请重新核对派单。',updated=?
     WHERE conversation=? AND state IN ('suggested','queued')`)
   // A Desktop assignment already in the local FIFO has a delivery receipt.
   // Preserve it as withdrawn instead of creating a second untracked request.
-  const withdraw=db.prepare(`UPDATE deliveries SET delivery='withdrawn',error='项目要求已更新。请检查原派单后决定是否重试。'
+  const withdraw=db.prepare(`UPDATE deliveries SET delivery='withdrawn',error='项目要求或背景已更新。请检查原派单后决定是否重试。'
     WHERE delivery='scheduled' AND message_id IN (
       SELECT r.result_id FROM lead_orders o JOIN receipts r ON r.request_id=o.id
       JOIN coordinator_requests cr ON cr.message_id=r.result_id
@@ -59,9 +59,12 @@ export function projectGuides(db:DatabaseSync) {
     }
     const version=old.version+1,now=Date.now()
     record.run(lead.projectId,lead.conversation,version,goal,constraints,acceptance,now)
-    recheck.run(now,lead.conversation)
+    return {id:lead.conversation,guideVersion:version,version:reconsider(lead)}
+  }
+  function reconsider(lead:Lead) {
+    recheck.run(Date.now(),lead.conversation)
     withdraw.run(lead.conversation,lead.owner)
-    return {id:lead.conversation,guideVersion:version,version:invalidate(lead)}
+    return invalidate(lead)
   }
   function invalidate(lead:Lead) {
     // A turn can be in flight during an edit. Old tool responses, consents
@@ -75,7 +78,7 @@ export function projectGuides(db:DatabaseSync) {
     return next
   }
   return {
-    save,current,
+    save,current,reconsider,
     readSource(lead:Lead,p:Input) {
       return materials.read(scope(lead),{name:p.name,version:p.sourceVersion})
     },

@@ -1,4 +1,5 @@
 import {coordinate} from '../../../packages/coordinator/src/index.ts'
+import {autoText,type Prepared} from './lead-background.ts'
 import type {IdleProof} from './lead-control.ts'
 import {errorMessages,failure,ProviderError,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
 import {readId,readRequest,readText,WorkbenchError,type openWorkbench} from './workbench-store.ts'
@@ -53,11 +54,23 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     active.set(key,task)
     notify()
     const valid=()=>!closed && active.get(key)===task
+    let startedRequest=false
     try {
+      // Discussion drafts never load background or carry it into the
+      // model. Recheck the saved grant after asynchronous local reads.
+      const background=lead.background && !data.clarifications.context(row.id)?await data.backgrounds.resolve(lead):undefined
+      if(!valid()) return
+      if(background) {
+        if(data.get(key)?.version!==lead.version || data.work.paused(lead) || task.stop.signal.aborted) {
+          data.finish(row.id,{error:failure({},'cancelled')})
+          return
+        }
+        data.recordBackground(row.id,background)
+      }
       const result=await coordinate({
-        ...data.context(lead,row),mode:store.brief.plans.mode(key),profileId:lead.profileId,model:lead.model,effort:lead.effort,
+        ...data.context(lead,row,background),mode:store.brief.plans.mode(key),profileId:lead.profileId,model:lead.model,effort:lead.effort,
         conversationId:lead.conversation,provider,signal:task.stop.signal,agents:orders.agents(lead),
-        trace:t=>{if(valid()) data.trace(row.id,t)},
+        trace:t=>{startedRequest=true;if(valid()) data.trace(row.id,t)},
         execute:commands=>{
           if(!valid() || task.stop.signal.aborted || provider.sessionSignal?.aborted) return []
           if(data.work.paused(lead)) throw new ProviderError('cancelled')
@@ -76,8 +89,8 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       data.finish(row.id,result,'error' in result && pauseOn.has(result.error.code))
     } catch {
       if(valid()) {
-        const error=failure({},'delivery_unknown')
-        data.finish(row.id,{error},true)
+        const error=failure({},startedRequest?'delivery_unknown':'cancelled')
+        data.finish(row.id,{error},startedRequest)
       }
     } finally {
       if(valid()) {active.delete(key);notify();kick()}
@@ -122,7 +135,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     }
     if(dirty) notify()
   }
-  function act(p:Input,proof?:IdleProof) {
+  function act(p:Input,proof?:IdleProof,prepared?:Prepared) {
     if(!started || closed) throw new WorkbenchError(503,'等待工作台取得运行权限。')
     const requestId=readId(p.requestId,'请求编号')
     const project=readId(p.projectId,'项目编号')
@@ -134,11 +147,26 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         const old=p.queueStamp!==undefined && data.get(project)
         const current=old?available(old):undefined
         const canMove=!!old && (!current || !!data.pause(old.conversation) || !!quotaHold(old,current))
-        return data.configure(project,p,cfg,canMove,proof)
+        return data.configure(project,p,cfg,canMove,proof,prepared)
       })
     }
     if(p.type==='holdProject' || p.type==='continueProject') {
       return data.transact(requestId,p,()=>data.work.change(check(project,p),p))
+    }
+    if(p.type==='saveBackground') {
+      let revoke:Active|undefined
+      const result=data.transact(requestId,p,()=>{
+        const previous=check(project,p)
+        const saved=data.saveBackground(previous,p,prepared)
+        const running=active.get(project)
+        if(running && previous.background && previous.version!==saved.version &&
+            !data.clarifications.context(running.id)) revoke=running
+        return saved
+      })
+      // Abort after commit, and never on an idempotent replay. This also
+      // stops requests still waiting for an account before their first send.
+      revoke?.stop.abort()
+      return result
     }
     if(p.type==='readSource') return data.guides.readSource(check(project,p),p)
     if(p.type==='saveSource') return data.transact(requestId,p,()=>data.guides.saveSource(check(project,p),p))
@@ -183,7 +211,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         return {id:lead.conversation}
       }
       if(p.type==='approve' && Array.isArray(p.ids)) {
-        return orders.approve(lead,p.ids.map(id=>readId(id,'派发建议')))
+        return orders.approve(lead,p.ids.map(id=>readId(id,'派发建议')),p.confirm===true)
       }
       const id=readId(p.id,'记录编号')
       if(p.type==='stop') {
@@ -233,11 +261,24 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     },
     action(input:unknown,proof?:IdleProof) {
       if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查请求。')
-      const result=act(input as Input,proof)
-      if((input as Input).type==='readSource') return result
-      notify()
-      kick()
-      return result
+      const p=input as Input
+      if(p.type==='previewBackground') return data.backgrounds.preview(p)
+      const apply=(prepared?:Prepared)=>{
+        const result=act(p,proof,prepared)
+        if(p.type==='readSource') return result
+        notify()
+        kick()
+        return result
+      }
+      // Resolve selected fingerprints before opening the SQLite transaction.
+      // A retried request must return its original receipt, even after edits.
+      if((p.type==='saveBackground' || p.type==='configure' && p.background!==undefined) &&
+          !data.hasReceipt(readId(p.requestId,'请求编号'))) {
+        if(p.type==='saveBackground'?p.confirm!==true:p.consent!==true) return conflict('请确认项目背景的发送范围。')
+        if(p.type==='saveBackground') check(readId(p.projectId,'项目编号'),p)
+        return data.backgrounds.prepare(p).then(apply)
+      }
+      return apply()
     },
     revision:()=>revision,
     view(project:string) {
@@ -248,7 +289,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const {provider,modelMissing}=lead?selection(lead):{}
       const hold=lead && (data.pause(lead.conversation)??quotaHold(lead,provider))
       const queueChange=lead && (!provider || hold)?data.queueChange(lead):undefined
-      return {lead:lead?{...lead,connected:!!provider,modelMissing,hold,queueChange}:null,coordination:{...details,
+      return {lead:lead?{...lead,autoText:autoText(lead),connected:!!provider,modelMissing,hold,queueChange}:null,coordination:{...details,
         turns:turns.map(t=>t.id===task?.id?{...t,partial:task.partial,stopping:task.stop.signal.aborted}:t)}}
     },
     close() {

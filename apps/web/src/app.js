@@ -1,7 +1,7 @@
 import {projectDialog,inviteDialog} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
 
-let leadUI,goalsUI,sourcesUI,workUI
+let leadUI,goalsUI,sourcesUI,workUI,backgroundUI
 const earlier = new Set()
 const $ = selector => document.querySelector(selector)
 const app = $('#app'), modal = $('#modal')
@@ -193,6 +193,7 @@ async function refresh() {
   if (!response.ok) throw Error('无法加载工作台')
   const next = await response.json()
   if ('leadRevision' in next && !leadUI) leadUI=await import('/lead.js')
+  if (!backgroundUI && next.projects.some(p=>p.projectBackground)) backgroundUI=await import('/project-background.js')
   if (!goalsUI && next.projects.some(p=>p.coordination?.guide)) {
     ;[goalsUI,sourcesUI]=await Promise.all([import('/lead-goals.js'),import('/lead-sources.js')])
   }
@@ -256,7 +257,7 @@ function setupLead(p) {
       render()
       return ()=>{if(p.id===projectId) $('#write textarea')?.focus()}
     }
-  })
+  },backgroundUI)
 }
 async function change(type, details, projectIdForSend = projectId, pictureKeys) {
   const data = {type, projectId:projectIdForSend, ...details}
@@ -419,6 +420,7 @@ function renderCoordinatorSetup(visible) {
 function renderProjectMode() {
   if (workUI && $('#lead-work')) workUI.renderWork($('#lead-work'),project,leadAction)
   if (goalsUI && $('#lead-goals')) goalsUI.renderGoals($('#lead-goals'),project,leadAction)
+  backgroundUI?.renderBackground($('#lead-goals'),project,leadAction)
   const bar = $('.project-mode-bar')
   const mode = projectMode(project)
   const busy = switchingModes.has(projectId)
@@ -441,7 +443,7 @@ function renderProjectMode() {
   const hint = $('#project-mode-hint')
   const lead=project.lead
   const handoff = leadHandoff(project)
-  const policy = lead?.policy==='confirm' ? '派单前确认' : '文本任务自动派发'
+  const policy = lead?.policy==='confirm' ? '派单前确认' : lead?.autoText===false ? '已分享背景，派单前确认' : '文本任务自动派发'
   const caption=handoff?.role==='coordinator' ? '原 Codex 临时担任主会话' : lead?.active
     ? (hasLeadFlow(project) ? (mode==='work' ? '下一轮按计划和验收推进' : '下一轮按创造模式推进')+' · ' : '')+
       policy+' · 最多 '+lead.maxParallel+' 项并行'

@@ -52,6 +52,10 @@ export function installLead(db:DatabaseSync) {
       id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE, trace TEXT NOT NULL
     ) STRICT;
     CREATE INDEX IF NOT EXISTS lead_calls_by_turn ON lead_calls(turn_id);
+    CREATE TABLE IF NOT EXISTS lead_background_checks (
+      turn_id TEXT PRIMARY KEY REFERENCES lead_turns(id) ON DELETE CASCADE,
+      receipt TEXT NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS lead_orders (
       id TEXT PRIMARY KEY, turn_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
       conversation TEXT NOT NULL, task_key TEXT NOT NULL, revision INTEGER NOT NULL,

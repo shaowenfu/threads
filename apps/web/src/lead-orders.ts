@@ -9,13 +9,14 @@ import {retryInstructions} from './project-brief.ts'
 import {readText,WorkbenchError} from './workbench-store.ts'
 import {workProgress} from './lead-progress.ts'
 import {readRunEvidence,readSharedSource} from './lead-evidence.ts'
+import {autoText,type ProjectInfo} from './lead-background.ts'
 import type {projectGuides} from './lead-guides.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
 import {residentAlias,residentBinding} from './lead-residents.ts'
 
 type Order={
   id:string;key:string;turnId:string;conversation:string;projectId:string;owner:string;revision:number
-  guideVersion:number;checkedGuide:number;basisChanged:boolean;job:Assignment;state:string;priority:number;reason:string|null;created:number;updated:number
+  guideVersion:number;checkedGuide:number;basisChanged:boolean;backgroundRevoked:number;privateBasis:number;job:Assignment;state:string;priority:number;reason:string|null;created:number;updated:number
   messageId:string|null;threadId:string|null;taskId:string|null;attempt:number|null;version:number|null;replyId:string|null
   targetSession?:string;targetName?:string
   delivery:string|null;verdict:string|null;stale:number;archived:number;confirmed:number;cancelling:number;error:string|null
@@ -28,6 +29,8 @@ const invalid=():never=>{throw new ProviderError('invalid_tool')}
 // The canonical run and verdict live in the existing dispatch tables. A
 // receipt joins the durable intent to its real run even across a process exit.
 const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o.revision,o.spec,o.state,o.priority,
+    coalesce(json_extract(bg.receipt,'$.revoked'),0) AS backgroundRevoked,
+    coalesce(json_extract(bg.receipt,'$.note') OR json_array_length(bg.receipt,'$.sources')>0,0) AS privateBasis,
     coalesce(g.original,0) AS guideVersion,coalesce(g.checked,0) AS checkedGuide,
     CASE WHEN d.message_id IS NOT NULL AND json_array_length(o.spec,'$.after')>0 THEN
       NOT EXISTS(SELECT 1 FROM lead_inputs i WHERE i.order_id=o.id) OR
@@ -44,6 +47,7 @@ const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o
       OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
   FROM lead_orders o JOIN lead_turns t ON t.id=o.turn_id
   LEFT JOIN lead_order_guides g ON g.order_id=o.id
+  LEFT JOIN lead_background_checks bg ON bg.turn_id=t.id
   LEFT JOIN receipts r ON r.request_id=o.id
   LEFT JOIN messages m ON m.id=r.result_id AND m.project_id=t.project_id
   LEFT JOIN coordinator_requests cr ON cr.message_id=m.id AND cr.coordinator_id=t.owner
@@ -69,6 +73,7 @@ function status(row:Order) {
 }
 type ModelText=(text:string)=>string
 function summary(row:Order,modelText:ModelText) {
+  if(row.backgroundRevoked) return {key:row.key,status:'withheld',reason:'原背景已撤回，需按新要求另行安排。'}
   const reason=row.reason??row.error
   return {id:row.id,key:row.key,title:modelText(row.job.title),agent:row.job.agent,mode:row.job.mode,
     after:row.job.after,priority:row.priority,member:row.threadId??row.job.member,runId:row.messageId,
@@ -91,7 +96,11 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         row.owner!==lead.owner || byKey(lead,row.key)?.id!==id) return conflict('请核对当前项目和最新派发。')
     return row
   }
-  const memberRows=db.prepare(`SELECT t.id,t.title,t.status,b.provider AS agent,x.model,x.effort,x.confirmed,
+  const memberRows=db.prepare(`SELECT t.id,CASE WHEN EXISTS(
+        SELECT 1 FROM messages m JOIN receipts r ON r.result_id=m.id JOIN lead_orders o ON o.id=r.request_id
+        JOIN lead_background_checks bg ON bg.turn_id=o.turn_id
+        WHERE m.thread_id=t.id AND json_extract(bg.receipt,'$.revoked')=1)
+        THEN '已撤回背景的成员' ELSE t.title END AS title,t.status,b.provider AS agent,x.model,x.effort,x.confirmed,
       CASE WHEN w.thread_id IS NULL THEN 'review' ELSE 'workspace' END AS mode,
       json_extract(w.options,'$.projectTest') AS projectTest,
       (SELECT d.delivery FROM deliveries d WHERE d.session_id=b.session_id AND d.delivery NOT IN ('scheduled','withdrawn')
@@ -217,6 +226,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     const row=byKey(lead,key)
     if(!row || row.projectId!==lead.projectId || row.owner!==lead.owner) return {key,status:'missing'}
     if(expectedId && row.id!==expectedId) return {key,status:'superseded'}
+    if(row.backgroundRevoked) return {key,status:'withheld'}
     if(row.stale) return field?{key,status:'stale'}:summary(row,redact)
     if(!allowed(lead,row.job,row.targetSession) || (row.job.context && !lead.shareMembers)) {
       return field?{key,status:'withheld'}:summary(row,redact)
@@ -326,7 +336,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before,c.field,c.offset)
         if(c.type==='dispatch') {
           const job=c.job
-          const auto=lead.policy==='auto' && job.mode==='review' && !job.context && !job.requireApproval
+          const auto=autoText(lead) && job.mode==='review' && !job.context && !job.requireApproval
           const row=byKey(lead,job.key)??create(lead,turn,job,auto)
           effect.run(turn,row.id,c.type)
           return summary(row,redact)
@@ -343,7 +353,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       return result
     })
   }
-  function snapshot(lead:Lead) {
+  function snapshot(lead:Lead,project:ProjectInfo={sources:[],stale:0}) {
     const tasks=latestOrders.all(lead.conversation).map(unpack)
     const redact=modelFilter(lead)
     const pool=poolFor(lead,redact)
@@ -352,17 +362,18 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     const counts:Record<string,number>={}
     for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
     const result={
+      project,
       ...(pinned.version?{pinned:{...pinned,source:'user'}}:{}),
       work:{total:progress.total,accepted:progress.accepted,attention:progress.attention,active:progress.active,
         waiting:progress.waiting,closed:progress.closed,next:progress.next},
-      dispatch:lead.policy==='auto'?'文本自动，资料及工作区须确认':'等待逐项或一键确认',
+      dispatch:autoText(lead)?'文本自动，资料及工作区须确认':'等待逐项或一键确认',
       agents:agents(lead),limits:{maxParallel:lead.maxParallel,capacity:96},
       capabilities:'CLI 支持独立会话，文本评审与工作副本分开。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
         (lead.shareDetails?'可按需用 field 分页核对当前派单的要求、回报原文和 evidence 执行依据。':'只允许使用摘录，不可用 field 读取原文。')+
         (lead.shareSources?'可用 context 查已授权且版本有效的派单资料。':''),
-      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:redact(r.job.title).slice(0,80),status:status(r),member:r.threadId,after:r.job.after,
+      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.backgroundRevoked?'[原背景已撤回]':redact(r.job.title).slice(0,80),status:status(r),member:r.threadId,after:r.job.after,
         ...(r.basisChanged?{basisChanged:true}:{}),
         ...(r.checkedGuide!==pinned.version?{checkAgainst:pinned.version,basedOn:r.checkedGuide}:{})})),
       members:pool.slice(0,32).map(m=>({...m,title:String(m.title).slice(0,64)}))
@@ -376,11 +387,12 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     while(JSON.stringify(result).length>15800 && result.shared.length) result.shared.pop()
     return result
   }
-  function approve(lead:Lead,ids:string[]) {
+  function approve(lead:Lead,ids:string[],confirmed=false) {
     if(!ids.length || ids.length>96) return conflict('请检查待确认任务。')
     for(const id of ids) {
       const row=expecting(lead,id)
-      if(row.state!=='suggested') return conflict('建议已更新，请刷新。')
+      if(row.backgroundRevoked || row.state!=='suggested') return conflict('建议已更新，请刷新。')
+      if(row.privateBasis && !confirmed) return conflict('请先核对将发给成员的任务正文。')
       if(row.job.mode==='desktop' && !preview(row)) return conflict('派发依据已变化，请重新核对。')
       try {validate(lead,row.job,row.targetSession)} catch {return conflict('成员范围、模型或资料版本已变化，请重新核对。')}
       guides.confirm(lead,row.id)
@@ -390,6 +402,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
   }
   function retry(lead:Lead,id:string,note:string,messageId:unknown,version:unknown,replace=false) {
     const row=expecting(lead,id)
+    if(row.backgroundRevoked) return conflict('原背景已撤回，请按新资料重新安排。')
     if(row.messageId && (messageId!==row.messageId || version!==row.currentVersion || row.currentAttempt!==row.attempt)) {
       return conflict('要求或派发已经更新，请先核对。')
     }
@@ -402,7 +415,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     if(row.threadId && !row.confirmed && !replace) return conflict('原生会话身份尚未确认，不能自动切换到新会话。')
     const job=row.threadId && !replace?{...row.job,member:row.threadId,model:undefined,effort:undefined}:row.job
     try {validate(lead,job,row.targetSession)} catch {return conflict('请核对原会话的状态、权限和资料版本。')}
-    const next=create(lead,row.turnId,job,true,row,note,replace)
+    const next=create(lead,row.turnId,job,!row.privateBasis,row,note,replace)
     // Preview and delivery use the same composed text. Roll back the card
     // before asking for approval if the full retry would exceed the limit.
     readText(preview(next),'当前要求和补充说明合计',32000)
@@ -634,7 +647,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
           inputs(row,row.job,guideVersion):undefined
         const reviewRequested=checked.has(row.messageId+':check:'+guideVersion)
         return {...fields,status:status(row),supplement:retry?.text,...(reviewRequested?{reviewRequested}:{}),...(basisReview?{basisReview}:{}),
-          ...(row.job.mode==='desktop'?{dispatchText:preview(row)}:{})}
+          ...(row.job.mode==='desktop' || row.privateBasis && row.state==='suggested'?{dispatchText:preview(row)}:{})}
       })
     },
     proposals(project:string) {

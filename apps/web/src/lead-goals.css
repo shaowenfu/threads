@@ -35,3 +35,41 @@
 
 #lead-goals:not(:empty) { max-width: 850px; margin: 5px auto 0 }
 #lead-goals .lead-goals details[open] { max-height: min(22vh, 220px); overflow: auto; overscroll-behavior: contain }
+
+.lead-goals:has([data-edit-background]) { grid-template-columns: minmax(0,1fr) auto auto; gap: 6px }
+.background-warning { color: var(--brief-alert) !important }
+.background-dialog { width: min(580px,calc(100vw - 24px)) }
+.background-dialog .project-background { border: 0; margin: 10px 0; padding: 0; min-width: 0 }
+.background-dialog .lead-goals-body { padding-top: 15px }
+.background-dialog .project-background { display: grid; gap: 9px }
+.project-background { min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.55 }
+.project-background .background-heading { display: flex; align-items: center; justify-content: space-between; gap: 5px }
+.project-background .background-heading h3 { min-width: 0; overflow-wrap: anywhere; margin: 0; font-size: 14px; font-weight: 620 }
+.project-background .background-heading button { flex: none; min-width: 0; font-size: 12px; padding: 5px 9px }
+.project-background :is(input[type=text],textarea) {
+  display: block; width: 100%; min-width: 0; padding: 7px 9px; margin: 5px 0 0;
+  font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--edge); border-radius: 8px;
+}
+.project-background textarea { resize: vertical; min-height: 55px; max-height: 36vh }
+.project-background input[type=checkbox] { margin: 3px 0 0; accent-color: var(--blue); width: 15px; height: 15px }
+.project-background [data-background-status],.project-background p { margin: 0; font-size: 12px; color: var(--low) }
+.project-background .background-list {
+  min-width: 0; max-height: min(310px,35dvh); padding: 2px 10px; overflow: auto;
+  overscroll-behavior: contain; border-radius: 8px; border: 1px solid var(--line); background: var(--paper)
+}
+.project-background label:is(.background-choice,.background-source) {
+  display: grid; grid-template-columns: 16px minmax(0,1fr); align-items: start; gap: 8px;
+  cursor: pointer; margin: 0; font-size: 13px; color: var(--ink); font-weight: 500
+}
+.project-background label.background-source { padding: 9px 0 }
+.background-source + .background-source { border-top: 1px solid var(--line) }
+.background-source strong { display: block; margin-bottom: 3px; font-size: 12px; font-weight: 620 }
+.background-source:has(:checked) strong { color: var(--blue) }
+.background-source span span { display: block; font-size: 12px; color: var(--low); font-weight: 400; white-space: pre-wrap }
+.background-list details { color: var(--low); font-size: 12px; padding-block: 6px }
+.background-list summary { cursor: pointer }
+@media (max-width: 440px) {
+  .lead-goals:has([data-edit-background]) { gap: 3px; padding-inline: 5px }
+  .lead-goals [data-edit-background] { padding-inline: 4px }
+  .lead-goals summary span { display: none }
+}

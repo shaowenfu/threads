@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
-import {chmodSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs'
+import {chmodSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
 import {createServer} from 'node:http'
 import {createConnection} from 'node:net'
 import {tmpdir} from 'node:os'
@@ -20,12 +20,13 @@ const job=(key,agent='claude-cli')=>({key,title:'Review '+key,agent,mode:'review
 const tool=(name,args)=>({callId:randomUUID(),name,arguments:JSON.stringify(args)})
 const loginTarget='https://auth.example.test/fixture'
 
-async function fixture(t) {
+async function fixture(t,secondProfile) {
   const home=mkdtempSync(join(tmpdir(),'threads-lead-http-'))
   const path=join(home,'fixture')
   mkdirSync(path)
   const socketPath=join(home,'codex.sock')
   const profileId=randomUUID(), desktopId=randomUUID(), childId=randomUUID()
+  const profiles=secondProfile?[profileId,secondProfile]:[profileId]
   const control=createServer()
   const ws=new WebSocketServer({server:control})
   const desktopCalls=[],childCalls=[],accountCalls=[],modelCalls=[],workers=[]
@@ -47,10 +48,10 @@ async function fixture(t) {
   function fakeAccounts(_home,{changed}) {
     let loginPath
     return {
-      state:()=>({accounts:[{profileId,provider,status:connected?'ready':'disconnected',canInfer:connected,
-        models:connected?catalog:[]}]}),
+      state:()=>({accounts:profiles.map(profileId=>({profileId,provider,status:connected?'ready':'disconnected',canInfer:connected,
+        models:connected?catalog:[]}))}),
       provider(id,profile) {
-        if (!connected || id!==provider || profile!==profileId) return
+        if (!connected || id!==provider || !profiles.includes(profile)) return
         const lease=registration
         return {id,async *streamTurn(turn) {
           const messages=structuredClone(turn.messages)
@@ -251,6 +252,102 @@ test('lead HTTP ties settings and receipts to the current project and account ve
   assert.deepEqual((await f.project(other)).coordination.turns,[])
 })
 
+async function backgroundProject(t,f,name,description) {
+  const path=mkdtempSync(join(tmpdir(),'threads-background-'))
+  t.after(()=>rmSync(path,{recursive:true,force:true}))
+  const readme=join(path,'README.md')
+  writeFileSync(readme,description)
+  writeFileSync(join(path,'AGENTS.md'),'Unselected guidance.')
+  writeFileSync(join(path,'notes.txt'),'Unrelated notes.')
+  const {id:projectId}=await f.direct({type:'createProject',name,path})
+  const preview=await f.lead({type:'previewBackground',projectId,version:0,expectedOwner:null})
+  assert.ok(Array.isArray(preview.skipped))
+  assert.ok(preview.sources.some(s=>s.text.includes('Unselected guidance.')))
+  assert.ok(!JSON.stringify(preview).includes('Unrelated notes.'))
+  const source=preview.sources.find(s=>s.text.includes(description))
+  assert.ok(source?.key && source.label)
+  const background={name,note:'A two-person inventory ledger.',reference:'Notion excerpt 17',sources:[source.key]}
+  return {projectId,path,readme,source,background}
+}
+
+// Inspect the actual provider input, not the local settings or preview.
+async function backgroundTurn(f,projectId,version,text) {
+  const {id}=await f.lead({type:'send',projectId,version,text})
+  const project=await f.until('background turn',p=>p.coordination.turns.some(t=>t.id===id && t.status==='completed'),projectId)
+  const call=f.modelCalls.find(c=>c.last.text===text)
+  const raw=call.messages.find(m=>m.text?.startsWith('[项目快照')).text
+  return {context:JSON.parse(raw.slice(raw.indexOf('{'))).project,payload:JSON.stringify(call.messages),
+    reply:project.coordination.turns.find(t=>t.id===id).output,call}
+}
+
+test('first project turn contains only approved evidence and drops stale assistant context',async t=>{
+  const f=await fixture(t)
+  await f.accounts()
+  const {projectId,path,readme,source,background}=await backgroundProject(t,f,'Inventory example','Count crates in pairs.')
+  await f.configure({projectId,background,consent:false},409)
+  await f.configure({projectId,background:{...background,name:'Wrong name'}},409)
+  const configured=await f.configure({projectId,background})
+  const initial=await f.project(projectId)
+  assert.deepEqual(initial.coordination.orders,[])
+  assert.equal(f.modelCalls.length,0)
+  const first=await backgroundTurn(f,projectId,configured.version,'What is this project?')
+  assert.equal(first.context.name,background.name)
+  assert.equal(first.context.note,background.note)
+  assert.equal(first.context.reference,background.reference)
+  assert.deepEqual(first.context.sources,[{label:source.label,text:source.text}])
+  assert.equal(first.context.stale,0)
+  assert.doesNotMatch(first.payload,/Unselected guidance|Unrelated notes/u)
+  assert.ok(!first.payload.includes(path))
+  const settings=await f.configure({projectId,version:configured.version,expectedOwner:initial.coordinator.id,
+    config:{...f.config,effort:'high'}})
+  await f.stop()
+  await f.start()
+  const retained=await backgroundTurn(f,projectId,settings.version,'Check after restart.')
+  assert.deepEqual(retained.context,first.context)
+  writeFileSync(readme,'Unapproved replacement.')
+  const stale=await backgroundTurn(f,projectId,settings.version,'Check again.')
+  assert.equal(stale.context.stale,1)
+  assert.deepEqual(stale.context.sources,[])
+  assert.doesNotMatch(stale.payload,/Count crates|Unapproved replacement/u)
+  assert.ok(retained.reply && !stale.payload.includes(retained.reply))
+  await f.lead({type:'saveBackground',projectId,version:settings.version,confirm:true,background},409)
+  const cleared=await f.lead({type:'saveBackground',projectId,version:settings.version,confirm:true,
+    background:{name:'',note:'',reference:'',sources:[]}})
+  const revoked=await backgroundTurn(f,projectId,cleared.version,'What remains?')
+  assert.doesNotMatch(revoked.payload,/Inventory example|inventory ledger|Notion excerpt|Count crates|Unapproved replacement/u)
+  assert.equal(f.workers.length,0)
+})
+
+test('background grants require the current project and version and never follow an account change',async t=>{
+  const second=randomUUID(),f=await fixture(t,second)
+  await f.accounts()
+  const other=await backgroundProject(t,f,'Other ledger','Other private description.')
+  const {projectId,background}=await backgroundProject(t,f,'Stock ledger','This private description.')
+  const {version}=await f.configure({projectId})
+  const {coordinator:{id:expectedOwner}}=await f.project(projectId)
+  const preview={type:'previewBackground',projectId,version,expectedOwner}
+  await f.lead({...preview,expectedOwner:randomUUID()},409)
+  await f.lead({...preview,version:0},409)
+  const {sources}=await f.lead(preview)
+  assert.deepEqual(sources.filter(s=>s.text.includes('This private description.')).map(s=>s.key),background.sources)
+  const omitted=await backgroundTurn(f,projectId,version,'No permission yet.')
+  const privateText=/Stock ledger|inventory ledger|Notion excerpt|private description|Unselected guidance/u
+  assert.doesNotMatch(omitted.payload,privateText)
+  const save={type:'saveBackground',projectId,version,confirm:true,background}
+  await f.lead({...save,confirm:false},409)
+  await f.lead({...save,background:{...background,sources:other.background.sources}},409)
+  const granted=await f.lead(save)
+  await f.lead(save,409)
+  const allowed=await backgroundTurn(f,projectId,granted.version,'Now identify the source.')
+  assert.match(allowed.payload,/This private description/u)
+  assert.doesNotMatch(allowed.payload,/Other private description/u)
+  const fresh=await f.configure({projectId,version:granted.version,expectedOwner,config:{...f.config,profileId:second}})
+  const isolated=await backgroundTurn(f,projectId,fresh.version,'New account.')
+  assert.equal(isolated.call.profileId,second)
+  assert.doesNotMatch(isolated.payload,privateText)
+  assert.equal(f.workers.length,0)
+})
+
 test('only confirmed dispatch runs, member mail is read-only, and direct chat stays outside the lead', {timeout:15000},async t=>{
   const f=await fixture(t)
   await f.accounts()
@@ -435,4 +532,104 @@ test('explicit report retry reuses receipts across restart without replaying tas
   assert.equal(f.workers.length,2)
   await f.lead({type:'retryTurn',id:again.id,confirm:true},409)
   await f.lead({...retry,requestId:randomUUID()},409)
+})
+
+test('replacing background aborts a pending request once, never a later turn on a replay',async t=>{
+  const f=await fixture(t)
+  await f.accounts()
+  const {projectId,background}=await backgroundProject(t,f,'Short-lived ledger','Original signed note.')
+  const {version}=await f.configure({projectId,background})
+  const text='Hold an earlier request.',resume=f.hold(text)
+  f.plans.set(text,[tool('dispatch',job('no-late-work'))])
+  const turn=await f.lead({type:'send',projectId,version,text})
+  await f.until('provider before send',()=>f.modelCalls.some(c=>c.last.text===text),projectId)
+  const save={type:'saveBackground',projectId,version,requestId:randomUUID(),confirm:true,
+    background:{name:'',note:'',reference:'',sources:[]}}
+  const saved=await f.lead(save)
+  assert.equal(f.modelCalls[0].signal.aborted,true)
+  resume()
+  const cancelled=await f.until('cancel after withdrawal',p=>p.coordination.turns[0].status==='cancelled',projectId)
+  assert.equal(cancelled.coordination.turns[0].id,turn.id)
+  assert.deepEqual(cancelled.coordination.orders,[])
+  const next='Ask without sources.',release=f.hold(next)
+  const later=backgroundTurn(f,projectId,saved.version,next)
+  await f.until('next independent request',()=>f.modelCalls.some(c=>c.last.text===next),projectId)
+  assert.deepEqual(await f.lead(save),saved)
+  assert.equal(f.modelCalls.at(-1).signal.aborted,false)
+  release()
+  assert.doesNotMatch((await later).payload,/Original signed note|Short-lived ledger/u)
+})
+
+test('one approved shared preview works without a task and expires independently of the task index',async t=>{
+  const f=await fixture(t)
+  await f.accounts()
+  const {id:projectId}=await f.direct({type:'createProject',name:'New client'})
+  const {version}=await f.configure({projectId})
+  const {coordinator}=await f.project(projectId)
+  const doc={type:'saveSource',projectId,name:'Notion excerpt',text:'A pre-approved rule.'+'x'.repeat(520)+'PRIVATE TAIL',confirm:true}
+  const source=await f.lead({...doc,sourceVersion:0,version})
+  const preview=await f.lead({type:'previewBackground',projectId,version:source.version,expectedOwner:coordinator.id})
+  const selected=preview.sources.find(s=>s.label.includes(doc.name))
+  assert.ok(selected?.text.startsWith('A pre-approved rule.'))
+  const saved=await f.lead({type:'saveBackground',projectId,version:source.version,confirm:true,
+    background:{name:'',note:'',reference:'',sources:[selected.key]}})
+  const one=await backgroundTurn(f,projectId,saved.version,'What is the shared rule?')
+  assert.match(one.payload,/A pre-approved rule/u)
+  assert.doesNotMatch(one.payload,/PRIVATE TAIL/u)
+  const next=await f.lead({...doc,version:saved.version,sourceVersion:1,text:'NEW UNAPPROVED TEXT'})
+  const again=await backgroundTurn(f,projectId,next.version,'Any updates?')
+  assert.doesNotMatch(again.payload,/A pre-approved rule|NEW UNAPPROVED TEXT|PRIVATE TAIL/u)
+  assert.equal(again.context.stale,1)
+  const view=await f.project(projectId)
+  assert.equal(view.coordination.turns.at(-1).revision,next.version)
+  assert.equal(view.coordination.turns.at(-1).backgroundCheck.stale,1)
+  assert.deepEqual(view.coordination.orders,[])
+})
+
+test('reviewing the background keeps text work behind confirmation unless separately authorized',async t=>{
+  const f=await fixture(t)
+  await f.accounts()
+  const {projectId,background}=await backgroundProject(t,f,'Crate ledger','Inspect only after approval.')
+  const {version}=await f.configure({projectId,background,config:{...f.config,policy:'auto'}})
+  const dispatch=async(key,version)=>{
+    f.plans.set(key,[tool('dispatch',job(key))])
+    await f.lead({type:'send',projectId,version,text:key})
+    return f.until('review decision',p=>p.coordination.orders.some(o=>o.key===key),projectId)
+  }
+  const held=await dispatch('hold-back',version)
+  assert.equal(held.coordination.orders[0].status,'suggested')
+  assert.equal(f.workers.length,0)
+  const saved=await f.lead({type:'saveBackground',projectId,confirm:true,version,background:{...background,allowAuto:true}})
+  await dispatch('live-review',saved.version)
+  await f.until('one automatic review',()=>f.workers.length===1,projectId)
+  assert.doesNotMatch(JSON.stringify(f.workers),/Inspect only after approval|Notion excerpt 17/u)
+})
+
+test('a former source cannot escape through an old unsent assignment, retry, title or summary',async t=>{
+  const f=await fixture(t)
+  await f.accounts()
+  const marker='Private ledger convention'
+  const {projectId,background}=await backgroundProject(t,f,'Stockroom',marker)
+  const {version}=await f.configure({projectId,background})
+  f.plans.set('Draft one card',[tool('dispatch',{...job('sensitive'),title:marker,goal:marker})])
+  const turn=await backgroundTurn(f,projectId,version,'Draft one card')
+  const p=await f.project(projectId)
+  const [order]=p.coordination.orders
+  assert.equal(order.state,'suggested')
+  assert.ok(order.dispatchText.includes(marker))
+  assert.ok(turn.payload.includes(marker))
+  const start={type:'approve',projectId,version,ids:[order.id]}
+  await f.lead(start,409)
+  const cleared=await f.lead({type:'saveBackground',projectId,version,confirm:true,
+    background:{name:'',note:'',reference:'',sources:[]}})
+  const {orders}= (await f.project(projectId)).coordination
+  assert.equal(orders[0].status,'withdrawn')
+  assert.equal(orders[0].job.goal,marker) // preserve the local history
+  await f.lead({...start,confirm:true,version:cleared.version},409)
+  await f.lead({type:'retry',projectId,version:cleared.version,id:order.id,confirm:true,text:'Try again.'},409)
+  f.plans.set('Check the prior card',[tool('inspect',{key:'sensitive'}),tool('inspect',{scope:'tasks'})])
+  const question=await backgroundTurn(f,projectId,cleared.version,'Check the prior card')
+  assert.ok(!question.payload.includes(marker))
+  assert.ok(!JSON.stringify(f.modelCalls.at(-1).messages).includes(marker))
+  assert.equal(f.workers.length,0)
 })

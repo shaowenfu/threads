@@ -68,7 +68,7 @@ export function handoffReview(project) {
   return {fieldset,input,stamp:check.stamp}
 }
 
-export function openLeadSetup({project,onSaved}) {
+export function openLeadSetup({project,onSaved,backgroundUI}) {
   if (activeDialog?.open) return activeDialog
   const restoreFocus = document.activeElement
   const currentFlow = project.coordinationVersion===5
@@ -156,7 +156,9 @@ export function openLeadSetup({project,onSaved}) {
             <div class="lead-resident-list"></div>
           </fieldset>` : ''}
         </section>
+        ${project.projectBackground && backgroundUI && !project.lead?'<section class="project-background"></section>':''}
         <section aria-labelledby="lead-sharing-title">
+          ${project.projectBackground && project.lead?'<p>可在中栏「项目背景」查看并调整已授权的资料和自动文本派单权限。切换账号后需重新选择。</p>':''}
           <h3 id="lead-sharing-title">发送范围</h3>
           <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
           <label class="lead-checkbox"><input type="checkbox" name="shareDetails">允许按需查阅本次协调中已派任务的完整要求和回报</label>
@@ -219,6 +221,12 @@ export function openLeadSetup({project,onSaved}) {
     residentList.append(label)
     return {grant,input}
   })
+  const panel=form.querySelector('.project-background')
+  const background=panel?backgroundUI.backgroundFields(panel,project,()=>{
+    consent.checked=false
+    render()
+  }):undefined
+  if(background) dialog.addEventListener('close',background.close,{once:true})
   const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,shareSources,
     ...form.querySelectorAll('[name=agent]'),...residents.map(({input})=>input)]
   if (queueChange) {
@@ -332,6 +340,10 @@ export function openLeadSetup({project,onSaved}) {
     provider.disabled = busy
     permissions.forEach(input=>{input.disabled=saving || (input.name==='resident' && (busy || !selected?.canInfer))})
     shareSources.disabled=saving || !currentFlow || !shareDetails.checked || !shareMembers.checked
+    if(background) {
+      panel.inert=saving
+      background.update()
+    }
     consent.disabled = saving
     if (acceptAdoption) acceptAdoption.disabled = saving
     if (review) review.input.disabled = saving
@@ -417,6 +429,7 @@ export function openLeadSetup({project,onSaved}) {
   }
 
   const resetSharing = () => {
+    background?.reset()
     shareSources.checked = shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
     if (acceptAdoption) acceptAdoption.checked = false
     if (review) review.input.checked = false
@@ -492,7 +505,8 @@ export function openLeadSetup({project,onSaved}) {
       ...(shareSources.checked ? {shareSources:true} : {}),
       ...(residentGrants.length ? {residents:residentGrants} : {})}
     const handoffStamp = review?.input.checked ? {handoffStamp:review.stamp} : {}
-    const signature = JSON.stringify({config,...queueStamp,...handoffStamp})
+    const selection=background?{background:background.selected()}:{}
+    const signature = JSON.stringify({config,...selection,...queueStamp,...handoffStamp})
     if (attempt?.signature!==signature) attempt = {signature,requestId:crypto.randomUUID()}
     busy = saving = true
     error()
@@ -500,7 +514,7 @@ export function openLeadSetup({project,onSaved}) {
     let result
     try {
       result = await request('/api/lead',stop.signal,{type:'configure',requestId:attempt.requestId,
-        projectId:project.id,expectedOwner:owner,version,config,consent:true,...queueStamp,...handoffStamp,
+        projectId:project.id,expectedOwner:owner,version,config,consent:true,...selection,...queueStamp,...handoffStamp,
         ...(acceptAdoption?.checked ? {adopt:true} : {})})
     } catch (issue) {
       if (!closed) {

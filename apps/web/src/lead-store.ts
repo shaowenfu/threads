@@ -12,6 +12,7 @@ import {WorkbenchError,readId,readText} from './workbench-store.ts'
 import {leadOrders} from './lead-orders.ts'
 import {workProgress} from './lead-progress.ts'
 import {projectWork} from './lead-work.ts'
+import {projectBackgrounds,hasBackground,type Background,type Prepared,type ProjectInfo} from './lead-background.ts'
 import {projectGuides} from './lead-guides.ts'
 import {leadControl,type IdleProof,type Handoff} from './lead-control.ts'
 
@@ -22,13 +23,14 @@ export type LeadConfig={
 }
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
+  background?:Background
   assistantSince?:number
   handoff?:Handoff
 }
 export type Input=Record<string,unknown>
 export type Tx=<T>(op:()=>T)=>T
 export type LeadTurn={id:string;seq:number;projectId:string;conversation:string;origin:'user'|'reports';input:string;status:string;
-  output:string|null;error:string|null;model:string|null;provider:string|null;created:number;updated:number}
+  output:string|null;error:string|null;model:string|null;provider:string|null;created:number;updated:number;revision?:number;backgroundCheck?:string|null}
 export const bump=(db:DatabaseSync)=>db.exec('UPDATE state SET version=version+1')
 export const conflict=(message:string):never=>{throw new WorkbenchError(409,message)}
 
@@ -92,6 +94,8 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   const clarifications=projectClarifications(db,post)
   const work=projectWork(db,queueChange)
   const guides=projectGuides(db)
+  const backgrounds=projectBackgrounds(db)
+  const logBackground=db.prepare('INSERT INTO lead_background_checks VALUES(?,?)')
   const orders=leadOrders(db,tx,guides)
   const grants=residentPermissions(db)
   const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
@@ -138,7 +142,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     const stamp=createHash('sha256').update(JSON.stringify([lead.conversation,lead.version,queued,records])).digest('hex')
     return {stamp,users:queued.filter(t=>t.origin==='user').length,reports:records.length}
   }
-  function configure(project:string,p:Input,config:LeadConfig,canMove=false,proof?:IdleProof) {
+  function configure(project:string,p:Input,config:LeadConfig,canMove=false,proof?:IdleProof,prepared?:Prepared) {
     const row=db.prepare('SELECT p.path,c.session_id FROM projects p LEFT JOIN coordinators c ON c.project_id=p.id WHERE p.id=?').get(project)
     if(!row) throw new WorkbenchError(404,'找不到项目。')
     const old=get(project)
@@ -150,6 +154,9 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       return conflict('此主会话仍绑定其他项目，无法使用。')
     }
     const fresh=!old || old.provider!==config.provider || old.profileId!==config.profileId
+    if(old && p.background!==undefined) return conflict('已有主会话，请在当前主对话单独确认项目背景。')
+    const background=p.background!==undefined?backgrounds.verified(prepared,project):fresh?undefined:old?.background
+    if(background?.allowAuto && config.policy!=='auto') delete background.allowAuto
     if(fresh && old && clarifications.open(old)) return conflict('请先结束需求讨论，再更换账号。')
     grants.check(project,config)
     const removed=(old?.residents??[]).filter(g=>!config.residents?.some(r=>sameGrant(g,r)))
@@ -197,7 +204,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       old.shareDetails && !config.shareDetails || old.shareSources && !config.shareSources || old.agents.some(agent=>!config.agents.includes(agent)))
     const assistantSince=fresh?undefined:reduced?version:old.assistantSince
     db.prepare('INSERT OR REPLACE INTO lead_settings VALUES (?,?,?,?,?,?)')
-      .run(project,owner,local?1:0,conversation,version,JSON.stringify({...config,assistantSince}))
+      .run(project,owner,local?1:0,conversation,version,JSON.stringify({...config,assistantSince,...(hasBackground(background)?{background}:{})}))
     return {id:conversation,version}
   }
 
@@ -325,13 +332,15 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   const current=(id:string)=>turnById.get(id) as LeadTurn|undefined
   function timeline(project:string) {
     const traces=db.prepare('SELECT trace FROM lead_calls WHERE turn_id=? ORDER BY rowid')
-    const entries=db.prepare(`SELECT ${turnFields},
+    const entries=db.prepare(`SELECT ${turnFields},revision,
+      (SELECT receipt FROM lead_background_checks WHERE turn_id=lead_turns.id) AS backgroundCheck,
       EXISTS(SELECT 1 FROM lead_effects WHERE turn_id=lead_turns.id) AS hasEffects,
       coalesce((SELECT version FROM lead_turn_guides WHERE turn_id=lead_turns.id),0) AS guideVersion,
       (SELECT previous_id FROM lead_report_retries WHERE turn_id=lead_turns.id) AS retryOf,
       (SELECT turn_id FROM lead_report_retries WHERE previous_id=lead_turns.id) AS retriedBy
       FROM lead_turns WHERE project_id=? ORDER BY seq`).all(project) as LeadTurn[]
-    return entries.map(row=>({...row,...clarifications.fields(row.id),error:row.error?JSON.parse(row.error) as ModelFailure:null,
+    return entries.map(row=>({...row,...clarifications.fields(row.id),
+      backgroundCheck:JSON.parse(String(row.backgroundCheck??'null')),error:row.error?JSON.parse(row.error) as ModelFailure:null,
       traces:traces.all(row.id).map(t=>JSON.parse(String(t.trace)) as ExchangeTrace),
       events:row.origin==='reports'?events(row.id):[]}))
   }
@@ -352,7 +361,38 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   }
   return {
     get,list,busy,orders,guides,current,receive,clarifications,retryUser,retryReports,configure,queueChange,finish,detachResident:grants.detach,
-    control,work,
+    control,work,backgrounds,
+    hasReceipt:(id:string)=>!!db.prepare('SELECT 1 FROM lead_receipts WHERE id=?').get(id),
+    saveBackground(lead:Lead,p:Input,prepared?:Prepared) {
+      if(p.confirm!==true) return conflict('请确认本次要交给主模型的背景。')
+      const grant=backgrounds.verified(prepared,lead.projectId)
+      if(grant.allowAuto && lead.policy!=='auto') return conflict('请先核对当前派单策略。')
+      const background=hasBackground(grant)?grant:undefined
+      if(JSON.stringify(background)===JSON.stringify(lead.background)) return {id:lead.conversation,version:lead.version}
+      const old=lead.background
+      if(old && (old.name && old.name!==grant.name || old.note && (old.note!==grant.note || old.reference!==grant.reference) ||
+          old.sources.some(key=>!grant.sources.includes(key)))) {
+        // Draft goals and titles can themselves quote a source. Keep them on
+        // the local timeline, but never launch or replay them after removal.
+        db.prepare(`UPDATE lead_background_checks SET receipt=json_set(receipt,'$.revoked',1)
+          WHERE turn_id IN (SELECT id FROM lead_turns WHERE conversation=?)`).run(lead.conversation)
+        db.prepare(`UPDATE lead_orders SET state='withdrawn',reason='项目背景已撤回，请依据当前资料重新安排。',updated=?
+          WHERE conversation=? AND state IN ('suggested','queued')
+          AND turn_id IN (SELECT turn_id FROM lead_background_checks WHERE json_extract(receipt,'$.revoked')=1)`)
+          .run(Date.now(),lead.conversation)
+      }
+      const version=guides.reconsider(lead)
+      db.prepare(`UPDATE lead_settings SET config=json_patch(config,?) WHERE project_id=? AND conversation=?`)
+        .run(JSON.stringify({background:background??null}),lead.projectId,lead.conversation)
+      return {id:lead.conversation,version}
+    },
+    recordBackground(id:string,project:ProjectInfo) {
+      if(project.name || project.note || project.sources.length || project.stale) {
+        // Retain references and checks, never a second copy of document bodies.
+        logBackground.run(id,JSON.stringify({name:!!project.name,note:!!project.note,stale:project.stale,
+          sources:project.sources.map(({label,text})=>({label,digest:createHash('sha256').update(text).digest('hex').slice(0,12)}))}))
+      }
+    },
     checkDelivery(lead:Lead,p:Input) {
       const row=orders.expecting(lead,readId(p.id,'任务编号'))
       if(p.confirm!==true || !row.messageId || p.messageId!==row.messageId || row.delivery!=='answered' ||
@@ -433,7 +473,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       db.prepare(`INSERT INTO lead_calls VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET trace=excluded.trace
         WHERE lead_calls.turn_id=excluded.turn_id`).run(value.requestId,id,JSON.stringify(value))
     },
-    context(lead:Lead,row:LeadTurn) {
+    context(lead:Lead,row:LeadTurn,project?:ProjectInfo) {
       const draft=clarifications.context(row.id)
       if(draft) return {history:[],snapshot:null,input:{origin:'user' as const,text:draft.draft,clarification:draft.kind}}
       // A burst of member summaries must not evict all user decisions. These
@@ -442,11 +482,11 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       const summaries=recent.all(lead.projectId,lead.conversation,row.seq,'reports',4)
       const history=[...users,...summaries].sort((a,b)=>Number(a.seq)-Number(b.seq)).flatMap(item=>[
         ...(item.input?[{role:'user' as const,text:String(item.input)}]:[]),
-        ...(Number(item.revision)>=Number(lead.assistantSince??0)?[{role:'assistant' as const,text:orders.modelText(lead,String(item.output))}]:[])])
+        ...(!project?.stale && Number(item.revision)>=Number(lead.assistantSince??0)?[{role:'assistant' as const,text:orders.modelText(lead,String(item.output))}]:[])])
       const input=row.origin==='user'?{origin:'user' as const,text:row.input}:{origin:'reports' as const,reports:reports(lead,row.id)}
       const prior=users.at(-1)
       const first=users.length===8 && prior?earliest.get(lead.projectId,lead.conversation,prior.seq,'user'):undefined
-      return {history,input,snapshot:{...orders.snapshot(lead),
+      return {history,input,snapshot:{...orders.snapshot(lead,project),
         firstCompletedUserRequest:requestExcerpt(first,1150),lastCompletedUserRequest:requestExcerpt(users[0],600)}}
     },
     view(projectId:string) {
