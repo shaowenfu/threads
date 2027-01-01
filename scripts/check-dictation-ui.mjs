@@ -110,6 +110,32 @@ test('only the dedicated download button can install a local Chinese language pa
   await noMessages(f)
 })
 
+test('a pending language pack never locks typed messages or starts the microphone on completion',async t=>{
+  const f=await mockDictation(t,'downloadable')
+  await f.record.click()
+  await f.region.getByRole('button',{name:'下载本机中文语音包',exact:true}).click()
+  await f.region.getByText(/正在准备本机中文语音包/u).waitFor()
+  const text='先帮我复述库存规则。'
+  await f.area.fill(text)
+  assert.equal(await f.send.isEnabled(),true)
+  assert.equal(await f.record.isDisabled(),true)
+  assert.equal(await f.record.getAttribute('aria-pressed'),'false')
+  await f.form.locator('.draft-intent').selectOption('in-your-own-words')
+  await f.area.press('Enter')
+  await f.count(1)
+  const [{action,reply}]=f.calls
+  assert.equal(action.text,text)
+  assert.equal(action.clarification,'in-your-own-words')
+  reply(200)
+  await f.region.getByRole('button',{name:'关闭',exact:true}).click()
+  await f.area.fill('下一条消息')
+  await f.page.evaluate(()=>window.dictationFixture.finishInstall())
+  assert.equal(await f.area.inputValue(),'下一条消息')
+  assert.equal(await f.region.isHidden(),true)
+  assert.equal(f.calls.length,1)
+  assert.deepEqual(await f.speechState(),{probes:[locale],installs:[locale],instances:[]})
+})
+
 test('during dictation neither shortcuts nor submit route a message, and only final editable text can be sent explicitly',async t=>{
   const f=await mockDictation(t)
   await f.area.fill('已有的备件说明。')

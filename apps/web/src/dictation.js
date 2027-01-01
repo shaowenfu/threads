@@ -122,10 +122,12 @@ export function createDictation({onChange,onText,win=window}) {
   async function install() {
     if(!installer || current || installing || destroyed) return
     const Recognition=installer
-    const session={phase:'checking'}
+    // Preparing an optional pack captures no audio. Keep the text composer
+    // usable even if the browser waits indefinitely for a download prompt.
+    const session={phase:'installing'}
     current=session
     installer=null
-    publish('checking','浏览器正在准备本机中文语音包。')
+    publish(session.phase,'浏览器正在准备本机中文语音包，可以继续发送文字。')
     if(current!==session) return
     installing=true
     let installed=false

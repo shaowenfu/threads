@@ -99,7 +99,7 @@ test('only an explicit request installs the local language pack, and a fresh sta
   assert.deepEqual(f.instances,[])
 
   const installing=controls.install()
-  assert.equal(last().phase,'checking')
+  assert.equal(last().phase,'installing')
   assert.equal(last().canInstall,undefined)
   await controls.install()
   await controls.start()

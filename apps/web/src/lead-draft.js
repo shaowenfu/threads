@@ -160,7 +160,7 @@ function microphone(view) {
     end.hidden=!listening
     cancel.hidden=region.hidden
     cancel.textContent=busy?'取消':'关闭'
-    record.disabled=busy && !listening
+    record.disabled=phase==='installing' || (busy && !listening)
     record.setAttribute('aria-pressed',String(busy))
     record.title=listening?'完成听写':'中文本地听写 · 只放入草稿'
     record.setAttribute('aria-label',listening?'结束本地听写':'中文本地听写')
