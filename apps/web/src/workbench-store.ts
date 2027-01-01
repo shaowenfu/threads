@@ -288,12 +288,14 @@ function openDatabase(home: string, name = 'workbench.sqlite', timeout = 5000) {
   return new DatabaseSync(path, {timeout})
 }
 
-// Take an OS-backed SQLite lock on a separate, empty file. Never unlink it:
-// replacing its inode would let a second server lock a different file.
+// Hold SQLite's sole writer reservation on a separate, empty file. An
+// exclusive upgrade could fail while a competing startup briefly has a read
+// lock, allowing both starters to give up before either owns the workbench.
+// Never unlink this file: a replacement inode would have independent locks.
 export function lockWorkbenchServer(home: string) {
   const lock = openDatabase(home, '.workbench-lock.sqlite', 0)
   try {
-    lock.exec('BEGIN EXCLUSIVE')
+    lock.exec('BEGIN IMMEDIATE')
     return () => lock.close()
   } catch (error) {
     lock.close()

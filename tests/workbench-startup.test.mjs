@@ -4,6 +4,7 @@ import {once} from 'node:events'
 import {existsSync,mkdtempSync,readFileSync,readdirSync,rmSync,symlinkSync,writeFileSync} from 'node:fs'
 import {createServer,createConnection,Socket} from 'node:net'
 import {tmpdir} from 'node:os'
+import {createInterface} from 'node:readline'
 import {join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
 import {text} from 'node:stream/consumers'
@@ -14,20 +15,24 @@ import {lockWorkbenchServer,openWorkbench} from '../apps/web/src/workbench-store
 
 const options={skip:process.platform==='win32',timeout:15000}
 const entry=fileURLToPath(new URL('../apps/web/src/index.ts',import.meta.url))
+const readyLine=/^Threads 工作台 (http:\/\/127\.0\.0\.1:\d+)$/u
 function fixture(t) {
   const home=mkdtempSync(join(tmpdir(),'threads-start-'))
   const bridge=join(home,'antigravity-bridge.sock')
   const db=join(home,'workbench.sqlite')
   const children=[]
-  function run() {
+  function run(embedded=false) {
     const child=spawn(process.execPath,[entry],{env:{
       PATH:process.env.PATH,HOME:home,THREADS_HOME:home,CODEX_HOME:home,CLAUDE_CONFIG_DIR:home,PORT:'0',
+      ...(embedded?{THREADS_DESKTOP_EMBEDDED:'1'}:{}),
     }})
-    const exit=once(child,'exit')
-    const result={child,exit,stderr:text(child.stderr),ready:Promise.race([
-      once(child.stdout,'data').then(([data])=>new URL(String(data).match(/http:\/\/127\.0\.0\.1:\d+/u)[0]).origin),
-      exit.then(()=>null),
-    ])}
+    const exit=once(child,'close')
+    const listening=Promise.withResolvers()
+    createInterface({input:child.stdout,crlfDelay:Infinity}).on('line',line=>{
+      const origin=readyLine.exec(line)?.[1]
+      if(origin) listening.resolve(origin)
+    })
+    const result={child,exit,stderr:text(child.stderr),ready:Promise.race([listening.promise,exit.then(()=>null)])}
     children.push(result)
     return result
   }
@@ -39,6 +44,32 @@ function fixture(t) {
     rmSync(home,{recursive:true,force:true})
   })
   return {home,bridge,db,run}
+}
+
+function startupProblem(stderr) {
+  if(stderr.includes('已有服务')) return 'directory busy'
+  if(stderr.includes('已被占用')) return 'port busy'
+  if(stderr.includes('桥接')) return 'bridge check failed'
+  if(stderr.includes('无法打开工作台数据或启动服务')) return 'data or startup failure'
+  return /\b(?:ERR_[A-Z_]+|EACCES|EPERM|ENOENT)\b/u.exec(stderr)?.[0] ??
+    (stderr.trim()?'unclassified startup error':'no startup error')
+}
+
+async function winningAttempt(attempts) {
+  const origins=await Promise.all(attempts.map(item=>item.ready))
+  const readyCount=origins.filter(Boolean).length
+  if(readyCount!==1) {
+    const diagnostics=await Promise.all(attempts.map(async ({child,stderr},index)=>({
+      ready:!!origins[index],code:child.exitCode,signal:child.signalCode,
+      problem:child.exitCode!==null || child.signalCode!==null?startupProblem(await stderr):'still running',
+    })))
+    assert.equal(readyCount,1,'Concurrent CLI startup: '+JSON.stringify(diagnostics))
+  }
+  const winner=attempts[origins.findIndex(Boolean)]
+  const loser=attempts[origins.indexOf(null)]
+  assert.deepEqual(await loser.exit,[1,null])
+  assert.equal(startupProblem(await loser.stderr),'directory busy')
+  return winner
 }
 
 async function stop(service) {
@@ -142,13 +173,7 @@ test('a separate process holds the directory lock before bridge startup, direct 
 
 test('only one CLI wins concurrent startup, then restart recovers the socket and lock after SIGKILL',options,async t=>{
   const {home,bridge,run}=fixture(t)
-  const attempts=[run(),run()]
-  const results=await Promise.all(attempts.map(item=>item.ready))
-  assert.equal(results.filter(Boolean).length,1)
-  const winner=attempts[results.findIndex(Boolean)]
-  const loser=attempts[results.indexOf(null)]
-  assert.deepEqual(await loser.exit,[1,null])
-  assert.match(await loser.stderr,/已有服务/u)
+  const winner=await winningAttempt([run(),run()])
   assert.equal((await fetch(await winner.ready+'/api/desktop')).status,200)
   winner.child.kill('SIGKILL')
   await winner.exit
@@ -162,4 +187,20 @@ test('only one CLI wins concurrent startup, then restart recovers the socket and
     client.destroy()
   } finally {await stop(next)}
   assert.equal(existsSync(bridge),false)
+})
+
+test('concurrent CLI startup elects one writer while the lock database has a reader',options,async t=>{
+  const {home,run}=fixture(t)
+  const path=join(home,'.workbench-lock.sqlite')
+  writeFileSync(path,'',{mode:0o600})
+  const reader=new DatabaseSync(path,{readOnly:true})
+  try {
+    reader.exec('BEGIN')
+    reader.prepare('SELECT count(*) FROM sqlite_schema').get()
+    const winner=await winningAttempt([run(),run(true)])
+    assert.equal((await fetch(await winner.ready+'/api/desktop')).status,200)
+    assert.throws(()=>lockWorkbenchServer(home),/已有服务/u)
+  } finally {
+    reader.close()
+  }
 })
