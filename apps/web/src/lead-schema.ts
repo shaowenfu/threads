@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite'
+import {installGuides} from './lead-guides.ts'
 
 // Each project can have one active model binding. Its identity is separate
 // from both the CLI owner and native Desktop conversation. An account change
@@ -140,4 +141,5 @@ export function installLead(db:DatabaseSync) {
       WHERE m.id=NEW.message_id;
     END;
   `)
+  installGuides(db)
 }

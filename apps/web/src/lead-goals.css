@@ -1,0 +1,37 @@
+.lead-goals {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px 10px; align-items: start;
+  padding: 6px 9px; border: 1px solid var(--line); border-radius: 9px; color: var(--low); font-size: 12px;
+}
+.lead-goals summary { cursor: pointer; padding-block: 4px; overflow-wrap: anywhere }
+.lead-goals summary span { margin-inline-start: 6px; color: var(--muted); font-size: 11px }
+.lead-goals .secondary { min-width: 0; padding: 3px 7px; font-size: 12px }
+.lead-goals dl { margin: 4px 0 1px; padding: 0 0 0 14px; line-height: 1.55 }
+.lead-goals dt { font-weight: 600 }
+.lead-goals dd { margin: 0 0 5px; white-space: pre-wrap; overflow-wrap: anywhere }
+
+.lead-goals-dialog { width: min(550px,calc(100vw - 24px)); max-height: min(790px,calc(100dvh - 24px)); padding: 0; overflow: hidden }
+.lead-goals-dialog [hidden] { display: none !important }
+.lead-goals-dialog form { display: flex; flex-direction: column; min-height: 0; max-height: inherit }
+.lead-goals-dialog header, .lead-goals-dialog footer { flex: none; padding: 12px clamp(12px,4vw,21px); margin: 0 }
+.lead-goals-dialog header { border-bottom: 1px solid var(--line) }
+.lead-goals-dialog header h2 { font-size: 18px; font-weight: 620 }
+.lead-goals-dialog footer { border-top: 1px solid var(--line); background: var(--paper) }
+.lead-goals-close { width: 31px; height: 31px; font-size: 21px; justify-content: center; flex: none; color: var(--low) }
+.lead-goals-body { min-height: 0; padding: 12px clamp(12px,4vw,21px); overflow-y: auto; overscroll-behavior: contain }
+.lead-goals-dialog p { margin: 0 0 6px; line-height: 1.5; font-size: 12px }
+.lead-goals-project { color: var(--ink); font-weight: 600 }
+.lead-goals-dialog label { margin: 9px 0 3px; font-weight: 560 }
+.lead-goals-dialog textarea { margin: 0 0 6px; min-height: 48px; max-height: 45vh; resize: vertical; font: inherit; font-size: 14px }
+.lead-goals-dialog :is(textarea,select,button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+.lead-goals-history { margin-block: 8px 11px }
+.lead-goals-history > div { display: flex; gap: 6px }
+.lead-goals-history select {
+  flex: 1; min-width: 0; padding: 5px 7px; border: 1px solid var(--edge); border-radius: 7px;
+  background: var(--paper); color: inherit; font: inherit; font-size: 13px;
+}
+.lead-goals-history button { flex: none; font-size: 12px }
+.lead-goals-dialog .lead-goals-error { color: var(--brief-alert) }
+.lead-goals-clear { margin-block: 8px 2px; padding: 8px; border: 1px solid var(--edge); border-radius: 8px }
+
+#lead-goals:not(:empty) { max-width: 850px; margin: 5px auto 0 }
+#lead-goals .lead-goals details[open] { max-height: min(22vh, 220px); overflow: auto; overscroll-behavior: contain }

@@ -26,9 +26,10 @@ async function fixture(t) {
   const original={id:randomUUID(),name:'原有 Codex 会话',cwd:path,source:'vscode',status:{type:'idle'}}
   const deliveries=[], turns=[], uncertainInputs=[], modelCalls=[], requests=[], unexpected=[], pageErrors=[]
   const hold=Promise.withResolvers()
-  let browser,app,connected=false,heldText
+  let browser,app,connected=false,heldText,delayedRead
   t.after(async()=>{
     hold.resolve()
+    delayedRead?.release()
     await browser?.close()
     if(app?.server.listening) {
       const closed=once(app.server,'close')
@@ -134,14 +135,25 @@ async function fixture(t) {
   const page=await context.newPage()
   page.setDefaultTimeout(12_000)
   page.on('pageerror',error=>pageErrors.push(error.message))
-  await context.route('**/*',route=>{
+  await context.route('**/*',async route=>{
     const request=route.request()
     const url=new URL(request.url())
     if(url.origin!==origin) {
       unexpected.push(url.origin)
       return route.abort()
     }
-    if(request.method()==='POST') requests.push({route:url.pathname,action:request.postDataJSON()})
+    if(request.method()==='POST') {
+      const action=request.postDataJSON()
+      requests.push({route:url.pathname,action})
+      if(action.type==='readSource' && action.name===delayedRead?.name) {
+        const gate=delayedRead
+        const response=await route.fetch({maxRedirects:0})
+        gate.arrive(response.status())
+        await gate.ready
+        delayedRead=undefined
+        return route.fulfill({response})
+      }
+    }
     return route.continue()
   })
   const modal=page.getByRole('dialog')
@@ -178,7 +190,13 @@ async function fixture(t) {
   const send=async (input,text)=>{await input.fill(text);await input.press('Enter')}
   await page.goto(origin)
   return {page,composer,center,child,workers,modal,modelDialog,handoff,row,create,configure,find,post,until,
-    send,original,deliveries,record,finish,uncertainInputs,modelCalls,requests,holdModel(text){heldText=text;return hold.resolve}}
+    send,original,deliveries,record,finish,uncertainInputs,modelCalls,requests,holdModel(text){heldText=text;return hold.resolve},
+    holdSourceRead(name) {
+      const response=Promise.withResolvers(),pending=Promise.withResolvers()
+      delayedRead={name,arrive:response.resolve,ready:pending.promise,release:pending.resolve}
+      return {response:response.promise,release:pending.resolve}
+    }}
+
 }
 
 test('phase 5 keeps project drafts, model and conversation across mode and Codex role changes',{timeout:70_000},async t=>{
@@ -330,4 +348,273 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   assert.ok(!JSON.stringify(modelCalls).includes(uncertain))
   assert.ok(!JSON.stringify(modelCalls).includes(privateText))
   assert.ok(!JSON.stringify(modelCalls).includes(privateReply))
+})
+
+test('project requirements reach only the authorized conversation after saving',{timeout:60_000},async t=>{
+  const f=await fixture(t)
+  const {page,composer,center,modelDialog,modelCalls,requests,deliveries}=f
+  const name='固定要求的合成项目'
+  const otherName='同账号的独立合成项目'
+  const created=await f.create(name)
+  const requirements=page.getByRole('region',{name:'项目要求',exact:true})
+  const editor=page.getByRole('dialog',{name:'固定项目要求',exact:true})
+  const save=editor.getByRole('button',{name:'保存要求',exact:true})
+  const goal=editor.getByLabel('目标',{exact:true})
+  const constraints=editor.getByLabel('不得违反的约束',{exact:true})
+  const acceptance=editor.getByLabel('验收条件',{exact:true})
+  const summary=requirements.locator('summary')
+  const open=()=>requirements.getByRole('button',{name:/^(设置|编辑)要求$/u}).click()
+  const first={goal:'第一版合成目标·样例库存',constraints:'第一版合成约束·只做复算',
+    acceptance:'第一版合成验收·结果须为 14'}
+  const revised={goal:'第二版合成目标·修订库存',constraints:'第二版合成约束·只核对新样例',
+    acceptance:'第二版合成验收·结果须为 29'}
+  const scratch='仅编辑器内可见且没有保存的文字'
+  const rejected='未单独确认的合成要求'
+  const empty={goal:'',constraints:'',acceptance:''}
+  const readPinned=call=>{
+    const prefix='[项目快照 · 仅供核对] '
+    const message=call.messages.find(row=>row.text?.startsWith(prefix))
+    assert.ok(message,'the synthetic model must see an actual project snapshot')
+    return JSON.parse(message.text.slice(prefix.length)).pinned
+  }
+  const assertGuide=(guide,version,content)=>{
+    assert.equal(guide.version,version)
+    assert.deepEqual({goal:guide.goal,constraints:guide.constraints,acceptance:guide.acceptance},content)
+  }
+  const fill=async content=>{
+    await goal.fill(content.goal)
+    await constraints.fill(content.constraints)
+    await acceptance.fill(content.acceptance)
+  }
+  async function authorize(first=false) {
+    await page.getByRole('button',{name:'设置自建 Coordinator',exact:true}).click()
+    await (await f.configure(first)).click()
+    await modelDialog.waitFor({state:'hidden'})
+    await summary.getByText('未设置',{exact:true}).waitFor()
+  }
+  async function ask(text) {
+    await f.send(composer,text)
+    await center.getByText(answer(text),{exact:true}).waitFor()
+    const call=modelCalls.at(-1)
+    assert.equal(call.text,text)
+    return call
+  }
+
+  await page.locator('#write [data-setup-draft]').waitFor()
+  assert.equal(await requirements.count(),0)
+  assert.deepEqual(modelCalls,[])
+  await authorize(true)
+  const configured=await f.find(name)
+  await f.post('/api/lead',{type:'saveGuide',projectId:created.id,version:configured.lead.version,
+    guideVersion:0,confirm:false,...empty,goal:rejected},409)
+  assertGuide((await f.find(name)).coordination.guide,0,empty)
+  assert.deepEqual(modelCalls,[])
+
+  await open()
+  await fill(first)
+  await save.click()
+  await editor.waitFor({state:'hidden'})
+  await summary.getByText('v1',{exact:true}).waitFor()
+  assertGuide((await f.find(name)).coordination.guide,1,first)
+  assert.deepEqual(modelCalls,[])
+  const firstSave=requests.findLast(row=>row.action.type==='saveGuide')
+  assert.equal(firstSave.route,'/api/lead')
+  assert.equal(firstSave.action.confirm,true)
+  assert.equal(firstSave.action.guideVersion,0)
+
+  await open()
+  await goal.fill(scratch)
+  await page.keyboard.press('Escape')
+  await editor.waitFor({state:'hidden'})
+  const originalPrompt='用保存的第一版核对这个合成例子'
+  const release=f.holdModel(originalPrompt)
+  await f.send(composer,originalPrompt)
+  const originalCall=await f.until('first fixed requirements were not delivered',()=>modelCalls[0])
+  assertGuide(readPinned(originalCall),1,first)
+  assert.equal(readPinned(originalCall).source,'user')
+  assert.ok(!JSON.stringify(originalCall.messages).includes(scratch))
+  assert.ok(!JSON.stringify(originalCall.messages).includes(rejected))
+
+  await open()
+  assert.equal(await goal.inputValue(),scratch)
+  await fill(revised)
+  await save.click()
+  await editor.waitFor({state:'hidden'})
+  await summary.getByText('v2',{exact:true}).waitFor()
+  assertGuide((await f.find(name)).coordination.guide,2,revised)
+  assert.equal(modelCalls.length,1)
+  release()
+  await center.getByText(answer(originalPrompt),{exact:true}).waitFor()
+  await page.reload()
+  await summary.getByText('v2',{exact:true}).waitFor()
+  await summary.click()
+  await requirements.getByText(revised.goal,{exact:true}).waitFor()
+  assert.equal(await requirements.getByText(first.goal,{exact:true}).count(),0)
+  await open()
+  assert.equal(await goal.inputValue(),revised.goal)
+  await editor.getByLabel('载入版本').selectOption('1')
+  await editor.getByRole('button',{name:'载入草稿'}).click()
+  assert.equal(await goal.inputValue(),first.goal)
+  await editor.getByRole('button',{name:'关闭',exact:true}).last().click()
+  await editor.waitFor({state:'hidden'})
+  assert.equal(modelCalls.length,1)
+
+  const revisedCall=await ask('请按照新版要求核对')
+  assertGuide(readPinned(revisedCall),2,revised)
+  assert.equal(revisedCall.conversation,configured.lead.conversation)
+  assert.doesNotMatch(JSON.stringify(revisedCall.messages),/第一版合成|仅编辑器内可见|未单独确认/u)
+
+  await f.create(otherName)
+  await authorize()
+  const unrelatedCall=await ask('请在另一个项目独立问候')
+  assert.notEqual(unrelatedCall.conversation,configured.lead.conversation)
+  assert.equal(readPinned(unrelatedCall),undefined)
+  assert.doesNotMatch(JSON.stringify(unrelatedCall.messages),/版合成目标|版合成约束|版合成验收/u)
+
+  await f.row(name).getByRole('button',{name,exact:true}).click()
+  await summary.getByText('v2',{exact:true}).waitFor()
+  await open()
+  await fill(empty)
+  await save.click()
+  await editor.getByRole('button',{name:'确认清空',exact:true}).waitFor()
+  assertGuide((await f.find(name)).coordination.guide,2,revised)
+  assert.equal(modelCalls.length,3)
+  await editor.getByRole('button',{name:'确认清空',exact:true}).click()
+  await editor.waitFor({state:'hidden'})
+  assert.equal(modelCalls.length,3)
+  await page.reload()
+  await summary.getByText('v3',{exact:true}).waitFor()
+  await summary.click()
+  await requirements.getByText('暂无固定要求',{exact:true}).waitFor()
+  assertGuide((await f.find(name)).coordination.guide,3,empty)
+  const clearedCall=await ask('清空后检查下一轮')
+  assertGuide(readPinned(clearedCall),3,empty)
+  assert.doesNotMatch(JSON.stringify(clearedCall.messages),/版合成目标|版合成约束|版合成验收|仅编辑器内可见|未单独确认/u)
+  assert.deepEqual(deliveries,[])
+})
+
+test('brief sources preserve previews and require the current full version and confirmation to edit',{timeout:55_000},async t=>{
+  const f=await fixture(t)
+  const {page,composer,center,modal,modelDialog,modelCalls,requests,deliveries}=f
+  const projectName='按任务共享资料的项目'
+  const otherName='另一份简报'
+  const sourceName='库存-接口约定_1'
+  const first='模拟共享资料第一版。'+ '样例字段和范围。'.repeat(90)+'初版全文尾部，只允许本机查看。'
+  const second='来自其他标签页的第二版合成全文。'
+  const third='本页明确确认后发布的第三版合成全文。'
+  const privateDraft='另一项目里尚未保存的资料正文。'
+  const section=modal.locator('.brief-contexts')
+  const editor=section.locator('.lead-sources')
+  const list=section.locator('.brief-context-list')
+  const picker=editor.getByLabel('资料',{exact:true})
+  const name=editor.getByLabel('资料名称',{exact:true})
+  const body=editor.getByLabel('共享资料正文',{exact:true})
+  const confirm=editor.getByRole('checkbox',{name:/确认发布新版本/u})
+  const close=()=>modal.getByRole('button',{name:'关闭',exact:true}).click()
+  async function authorize(first=false) {
+    await page.getByRole('button',{name:'设置自建 Coordinator',exact:true}).click()
+    await (await f.configure(first)).click()
+    await modelDialog.waitFor({state:'hidden'})
+    await page.locator('#write form[data-lead]:not([data-lead=""])').waitFor()
+  }
+  async function openBrief() {
+    await page.getByRole('button',{name:/^项目简报/u}).click()
+    await section.locator(':scope > summary').click()
+    await editor.getByText('管理资料',{exact:true}).click()
+  }
+  const created=await f.create(projectName)
+  await authorize(true)
+  await openBrief()
+  assert.equal(await editor.evaluate(element=>element.nextElementSibling.classList.contains('brief-context-list')),true)
+  await editor.getByText(/只在确认派单后/u).waitFor()
+  await name.fill('!非法条目')
+  await body.fill(first)
+  assert.equal(await editor.getByRole('button',{name:'保存资料',exact:true}).isDisabled(),true)
+  await name.fill(sourceName)
+  await editor.getByRole('button',{name:'保存资料',exact:true}).click()
+  const original=list.locator('li')
+  await original.getByText('v1',{exact:true}).waitFor()
+  assert.match(await original.innerText(),/节选/u)
+  assert.doesNotMatch(await original.innerText(),/初版全文尾部/u)
+  assert.deepEqual(modelCalls,[])
+  const createRequest=requests.findLast(row=>row.action.type==='saveSource').action
+  assert.equal(createRequest.sourceVersion,0)
+  assert.equal(createRequest.confirm,true)
+  assert.equal(createRequest.text,first)
+
+  await picker.selectOption(sourceName)
+  assert.equal(await body.isVisible(),false)
+  const late=f.holdSourceRead(sourceName)
+  await editor.getByRole('button',{name:'载入全文',exact:true}).click()
+  assert.equal(await late.response,200)
+  await close()
+  await f.create(otherName)
+  await authorize()
+  await openBrief()
+  await name.fill('另一项目草稿')
+  await body.fill(privateDraft)
+  const lateResponse=page.waitForResponse(response=>response.request().method()==='POST' &&
+    response.request().postDataJSON()?.type==='readSource')
+  late.release()
+  await (await lateResponse).finished()
+  assert.equal(await body.inputValue(),privateDraft)
+  assert.equal(await name.inputValue(),'另一项目草稿')
+  assert.equal(await list.locator('li').count(),0)
+  await close()
+
+  await f.row(projectName).getByRole('button',{name:projectName,exact:true}).click()
+  await openBrief()
+  await picker.selectOption(sourceName)
+  await editor.getByRole('button',{name:'载入全文',exact:true}).click()
+  await editor.getByText('已载入 v1',{exact:true}).waitFor()
+  assert.equal(await body.inputValue(),first)
+  const unsaved='基于旧版的本机草稿。'
+  await body.fill(unsaved)
+  assert.equal(await confirm.isChecked(),false)
+  assert.equal(await editor.getByRole('button',{name:'保存新版本'}).isDisabled(),true)
+  await confirm.check()
+  const before=await f.find(projectName)
+  await f.post('/api/lead',{type:'saveSource',projectId:created.id,version:before.lead.version,
+    sourceVersion:1,name:sourceName,text:second,confirm:true})
+  await list.getByText('v2',{exact:true}).waitFor()
+  await editor.getByText(/资料版本已更新/u).waitFor()
+  assert.equal(await body.inputValue(),unsaved)
+  assert.equal(await editor.getByRole('button',{name:'保存新版本'}).isDisabled(),true)
+  const updated=await f.find(projectName)
+  await f.post('/api/lead',{type:'saveSource',projectId:created.id,version:updated.lead.version,
+    sourceVersion:1,name:sourceName,text:unsaved,confirm:true},409)
+  await editor.getByRole('button',{name:'查看最新版',exact:true}).click()
+  const latest=editor.getByLabel('最新版正文',{exact:true})
+  await latest.waitFor()
+  assert.equal(await latest.inputValue(),second)
+  assert.equal(await body.inputValue(),unsaved)
+  await editor.getByRole('button',{name:'用最新版替换草稿',exact:true}).click()
+  assert.equal(await body.inputValue(),second)
+  await body.fill(third)
+  assert.equal(await confirm.isChecked(),false)
+  await confirm.check()
+  await editor.getByRole('button',{name:'保存新版本',exact:true}).click()
+  await list.getByText('v3',{exact:true}).waitFor()
+  const revisedRequest=requests.findLast(row=>row.action.type==='saveSource').action
+  assert.equal(revisedRequest.sourceVersion,2)
+  assert.equal(revisedRequest.confirm,true)
+  assert.equal(revisedRequest.text,third)
+  const final=await f.find(projectName)
+  const historic=await f.post('/api/lead',{type:'readSource',projectId:created.id,version:final.lead.version,
+    sourceVersion:1,name:sourceName})
+  assert.equal(historic.text,first)
+  assert.deepEqual(modelCalls,[])
+
+  await close()
+  await page.reload()
+  await openBrief()
+  await list.getByText(third,{exact:true}).waitFor()
+  await close()
+  const question='用普通主会话交流，但没有授权发送资料'
+  await f.send(composer,question)
+  await center.getByText(answer(question),{exact:true}).waitFor()
+  assert.equal(modelCalls.length,1)
+  const outbound=JSON.stringify(modelCalls[0].messages)
+  for(const local of [sourceName,first,second,third,privateDraft,unsaved]) assert.ok(!outbound.includes(local),local)
+  assert.deepEqual(deliveries,[])
 })

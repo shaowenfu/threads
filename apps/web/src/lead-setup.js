@@ -161,6 +161,7 @@ export function openLeadSetup({project,onSaved}) {
           <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
           <label class="lead-checkbox"><input type="checkbox" name="shareDetails">允许按需查阅本次协调中已派任务的完整要求和回报</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareMembers">纳入本项目原有 CLI 成员${currentFlow?'代号':'名单'}及已发布资料的名称和版本</label>
+          <label class="lead-checkbox" ${currentFlow?'':'hidden'}><input type="checkbox" name="shareSources">允许主模型按需读取已批准派单所附的资料正文。须同时勾选完整要求和资料索引，只开放相同任务的当前版本。</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareReports">纳入已绑定 Desktop 成员主动来信的摘录</label>
           <label class="lead-checkbox lead-consent"><input type="checkbox" name="consent">我同意发送上述内容，允许所选模型在后台处理已授权的回报</label>
         </section>
@@ -174,7 +175,7 @@ export function openLeadSetup({project,onSaved}) {
   dialog.querySelector('.lead-project').textContent = project.name || ''
   if (adopt) dialog.querySelector('.lead-adopt-name').textContent = project.coordinator.name || '原 Codex'
   const form = dialog.querySelector('form')
-  const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,shareDetails,consent,carryQueue} = form.elements
+  const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,shareDetails,shareSources,consent,carryQueue} = form.elements
   const acceptAdoption = form.elements.adopt
   const review = adopt ? handoffReview(project) : null
   if (review) form.querySelector('.lead-adopt').append(review.fieldset)
@@ -218,7 +219,7 @@ export function openLeadSetup({project,onSaved}) {
     residentList.append(label)
     return {grant,input}
   })
-  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,
+  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,shareSources,
     ...form.querySelectorAll('[name=agent]'),...residents.map(({input})=>input)]
   if (queueChange) {
     queueSummary.textContent = '原模型 '+lead.model+' · '+effortName(oldEffort)+'。未发送的用户消息 '+queueChange.users+
@@ -234,6 +235,7 @@ export function openLeadSetup({project,onSaved}) {
   shareMembers.checked = Boolean(lead?.shareMembers)
   shareReports.checked = Boolean(lead?.shareReports)
   shareDetails.checked = Boolean(lead?.shareDetails)
+  shareSources.checked = Boolean(lead?.shareSources)
   form.querySelectorAll('[name=agent]').forEach(input=>{input.checked = lead?.agents?.includes(input.value) ?? false})
   let selectedProfile = lead?.profileId ?? ''
   let selectedModel = lead?.model ?? ''
@@ -254,7 +256,7 @@ export function openLeadSetup({project,onSaved}) {
     const activeResidents = selectedResidents()
     return policy.value!==lead.policy || maxParallel.valueAsNumber!==lead.maxParallel ||
       shareReports.checked!==Boolean(lead.shareReports) || shareMembers.checked!==Boolean(lead.shareMembers) ||
-      shareDetails.checked!==Boolean(lead.shareDetails) ||
+      shareDetails.checked!==Boolean(lead.shareDetails) || shareSources.checked!==Boolean(lead.shareSources) ||
       activeAgents.length!==oldAgents.length || activeAgents.some(agent=>!oldAgents.includes(agent)) ||
       activeResidents.length!==oldResidents.length ||
       activeResidents.some(grant=>!oldResidents.some(previous=>sameResident(grant,previous)))
@@ -329,6 +331,7 @@ export function openLeadSetup({project,onSaved}) {
     buttons.connect.disabled = busy || !keyField.value.trim()
     provider.disabled = busy
     permissions.forEach(input=>{input.disabled=saving || (input.name==='resident' && (busy || !selected?.canInfer))})
+    shareSources.disabled=saving || !currentFlow || !shareDetails.checked || !shareMembers.checked
     consent.disabled = saving
     if (acceptAdoption) acceptAdoption.disabled = saving
     if (review) review.input.disabled = saving
@@ -414,7 +417,7 @@ export function openLeadSetup({project,onSaved}) {
   }
 
   const resetSharing = () => {
-    shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
+    shareSources.checked = shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
     if (acceptAdoption) acceptAdoption.checked = false
     if (review) review.input.checked = false
     residents.forEach(({input})=>{input.checked=false})
@@ -455,6 +458,7 @@ export function openLeadSetup({project,onSaved}) {
   if (acceptAdoption) acceptAdoption.onchange = render
   if (review) review.input.onchange = render
   for (const control of permissions) control.addEventListener(control===maxParallel?'input':'change',()=>{
+    if(!shareMembers.checked || !shareDetails.checked) shareSources.checked=false
     consent.checked = carryQueue.checked = false
     render()
   })
@@ -485,6 +489,7 @@ export function openLeadSetup({project,onSaved}) {
       policy:policy.value,maxParallel:maxParallel.valueAsNumber,
       agents:queueStamp.queueStamp ? oldAgents : selectedAgents(),
       shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked,
+      ...(shareSources.checked ? {shareSources:true} : {}),
       ...(residentGrants.length ? {residents:residentGrants} : {})}
     const handoffStamp = review?.input.checked ? {handoffStamp:review.stamp} : {}
     const signature = JSON.stringify({config,...queueStamp,...handoffStamp})
@@ -506,8 +511,19 @@ export function openLeadSetup({project,onSaved}) {
       return
     }
     if (dialog.open) {
-      dialog.close()
-      onSaved?.(result)
+      // Keep the old composer inert until the new conversation and its
+      // controls are ready. Never submit a draft on successful setup.
+      let afterClose
+      try { afterClose=await onSaved?.(result) }
+      catch {
+        error('设置已保存。页面更新失败，请关闭窗口并刷新，无需重新保存。')
+        for(const button of form.querySelectorAll('.lead-close,.lead-cancel')) button.disabled=false
+        return
+      }
+      if(dialog.open) {
+        dialog.close()
+        if(typeof afterClose==='function') afterClose()
+      }
     }
   }
   form.querySelectorAll('.lead-close,.lead-cancel').forEach(button=>{button.onclick=()=>dialog.close()})

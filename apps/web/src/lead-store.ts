@@ -8,12 +8,13 @@ import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
 import {errorMessages,validModelId,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
 import {WorkbenchError,readId,readText} from './workbench-store.ts'
 import {leadOrders} from './lead-orders.ts'
+import {projectGuides} from './lead-guides.ts'
 import {leadControl,type IdleProof,type Handoff} from './lead-control.ts'
 
 export type LeadConfig={
   provider:ProviderId;profileId:string;model:string;effort:string
   policy:'confirm'|'auto';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean;shareDetails:boolean
-  residents?:ResidentGrant[]
+  residents?:ResidentGrant[];shareSources?:boolean
 }
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
@@ -29,18 +30,19 @@ export const conflict=(message:string):never=>{throw new WorkbenchError(409,mess
 
 export function readConfig(input:unknown):LeadConfig {
   if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查主模型设置。')
-  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false}=input as Input
+  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false,shareSources=false}=input as Input
   if ((provider!=='codex-subscription' && provider!=='openrouter') ||
     (policy!=='confirm' && policy!=='auto') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
     !Array.isArray(agents) || agents.some(a=>!cliAgentIds.includes(a)) || new Set(agents).size!==agents.length ||
     typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' || typeof shareDetails!=='boolean' ||
+    typeof shareSources!=='boolean' || shareSources && (!shareMembers || !shareDetails) ||
     !validModelId(model) ||
     typeof effort!=='string' || !/^[a-z]{1,20}$/u.test(effort)) {
     throw new WorkbenchError(400,'请核对模型、成员授权与并行上限。')
   }
   const residents=readResidents((input as Input).residents)
   return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,...(residents.length?{residents}:{}),
-    maxParallel:Number(maxParallel),agents,shareReports,shareMembers,shareDetails}
+    maxParallel:Number(maxParallel),agents,shareReports,shareMembers,shareDetails,...(shareSources?{shareSources:true}:{})}
 }
 
 function workspace(home:string) {
@@ -83,7 +85,8 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     return {shareDetails:false,...JSON.parse(String(row.config)),projectId,owner:String(row.owner),version:Number(row.version),
       local:!!row.local,conversation:String(row.conversation),active:row.role==='member',handoff:control.describe(projectId)}
   }
-  const orders=leadOrders(db,tx)
+  const guides=projectGuides(db)
+  const orders=leadOrders(db,tx,guides)
   const grants=residentPermissions(db)
   const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
   const completed=` FROM lead_turns WHERE project_id=? AND conversation=? AND seq<?
@@ -148,7 +151,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     const pending=!fresh && !!(backlog(project) || unclaimed.get(project))
     if(pending && (removed.length || (old.residents?.length??0)!==(config.residents?.length??0) ||
        old.shareReports!==config.shareReports ||
-       old.shareMembers!==config.shareMembers || old.shareDetails!==config.shareDetails || old.policy!==config.policy ||
+       old.shareMembers!==config.shareMembers || old.shareDetails!==config.shareDetails || !!old.shareSources!==!!config.shareSources || old.policy!==config.policy ||
        old.agents.length!==config.agents.length || old.agents.some(agent=>!config.agents.includes(agent)))) {
       return conflict('主会话有未结消息，请先处理队列再更换授权。')
     }
@@ -180,7 +183,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     // After a reduction in scope, retain the local timeline and the user's
     // own requests, but don't replay old assistant text to the model.
     const reduced=!fresh && (removed.length || old.shareReports && !config.shareReports || old.shareMembers && !config.shareMembers ||
-      old.shareDetails && !config.shareDetails || old.agents.some(agent=>!config.agents.includes(agent)))
+      old.shareDetails && !config.shareDetails || old.shareSources && !config.shareSources || old.agents.some(agent=>!config.agents.includes(agent)))
     const assistantSince=fresh?undefined:reduced?version:old.assistantSince
     db.prepare('INSERT OR REPLACE INTO lead_settings VALUES (?,?,?,?,?,?)')
       .run(project,owner,local?1:0,conversation,version,JSON.stringify({...config,assistantSince}))
@@ -258,6 +261,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
   function timeline(project:string) {
     const traces=db.prepare('SELECT trace FROM lead_calls WHERE turn_id=? ORDER BY rowid')
     const entries=db.prepare(`SELECT ${turnFields},
+      coalesce((SELECT version FROM lead_turn_guides WHERE turn_id=lead_turns.id),0) AS guideVersion,
       (SELECT previous_id FROM lead_report_retries WHERE turn_id=lead_turns.id) AS retryOf,
       (SELECT turn_id FROM lead_report_retries WHERE previous_id=lead_turns.id) AS retriedBy
       FROM lead_turns WHERE project_id=? ORDER BY seq`).all(project) as LeadTurn[]
@@ -280,7 +284,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     })
   }
   return {
-    get,list,busy,orders,current,receive,enqueue,retryReports,configure,queueChange,finish,detachResident:grants.detach,
+    get,list,busy,orders,guides,current,receive,enqueue,retryReports,configure,queueChange,finish,detachResident:grants.detach,
     control,
     handoff(project:string,p:Input,proof?:IdleProof) {
       const lead=get(project)
@@ -333,6 +337,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
         db.prepare(`UPDATE lead_turns SET status='running',model=?,provider=?,revision=?,updated=? WHERE id=?`)
           .run(lead.model,lead.provider,lead.version,Date.now(),row.id)
         bump(db)
+        guides.trackTurn(lead,row.id)
         return row
       })
     },
@@ -365,7 +370,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       if(!lead && !turns.length) return
       const noticeIds=lead?db.prepare("SELECT message_id FROM lead_inbox WHERE conversation=? AND kind IN ('notice','local')")
         .all(lead.conversation).map(row=>String(row.message_id)):[]
-      return {lead,turns,orders:orders.view(projectId),proposals:orders.proposals(projectId),noticeIds}
+      return {lead,turns,...(lead?{guide:guides.current(lead),guideHistory:guides.history(lead)}:{}),orders:orders.view(projectId),proposals:orders.proposals(projectId),noticeIds}
     },
   }
 }

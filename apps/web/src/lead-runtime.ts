@@ -136,6 +136,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         return data.configure(project,p,cfg,canMove,proof)
       })
     }
+    if(p.type==='readSource') return data.guides.readSource(check(project,p),p)
+    if(p.type==='saveSource') return data.transact(requestId,p,()=>data.guides.saveSource(check(project,p),p))
+    if(p.type==='saveGuide') return data.transact(requestId,p,()=>data.guides.save(check(project,p),p))
     const lead=check(project,p)
     // Existing review and CLI actions already own their transactions and
     // idempotence checks. Bind them to the selected run, never caller IDs.
@@ -165,6 +168,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     }
     return data.transact(requestId,p,()=>{
       if(p.type==='send') return data.enqueue(lead,readText(p.text,'消息',32000))
+      if(p.type==='confirmBasis') return orders.confirmBasis(lead,p)
       if(p.type==='resume') {
         const provider=available(lead)
         if(!provider) return conflict('请先重新连接并核对原账号。')
@@ -221,6 +225,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     action(input:unknown,proof?:IdleProof) {
       if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查请求。')
       const result=act(input as Input,proof)
+      if((input as Input).type==='readSource') return result
       notify()
       kick()
       return result

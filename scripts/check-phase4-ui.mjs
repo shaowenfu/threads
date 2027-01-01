@@ -138,7 +138,7 @@ try {
     body:JSON.stringify({type:'editProject',requestId:randomUUID(),projectId:p.id,path:work,name:'库存核算 · 隔离验收',environment:'示例'})})
   assert.ok(change.ok)
   await page.goto(origin)
-  await click('#write [data-action=lead-setup]:visible, #write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible:visible')
+  await click('#write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible')
   await page.selectOption('#lead-provider','openrouter')
   await click('.lead-setup [data-account=add]')
   await page.locator('.lead-setup input[type=password]').fill('sk-or-only-local-fixture')

@@ -7,12 +7,14 @@ import {settings} from './cli-tasks.ts'
 import {contextRef} from './shared-context.ts'
 import {retryInstructions} from './project-brief.ts'
 import {readText,WorkbenchError} from './workbench-store.ts'
+import {readRunEvidence,readSharedSource} from './lead-evidence.ts'
+import type {projectGuides} from './lead-guides.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
 import {residentAlias,residentBinding} from './lead-residents.ts'
 
 type Order={
   id:string;key:string;turnId:string;conversation:string;projectId:string;owner:string;revision:number
-  job:Assignment;state:string;priority:number;reason:string|null;created:number;updated:number
+  guideVersion:number;checkedGuide:number;job:Assignment;state:string;priority:number;reason:string|null;created:number;updated:number
   messageId:string|null;threadId:string|null;taskId:string|null;attempt:number|null;version:number|null;replyId:string|null
   targetSession?:string;targetName?:string
   delivery:string|null;verdict:string|null;stale:number;archived:number;confirmed:number;cancelling:number;error:string|null
@@ -25,6 +27,7 @@ const invalid=():never=>{throw new ProviderError('invalid_tool')}
 // The canonical run and verdict live in the existing dispatch tables. A
 // receipt joins the durable intent to its real run even across a process exit.
 const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o.revision,o.spec,o.state,o.priority,
+    coalesce(g.original,0) AS guideVersion,coalesce(g.checked,0) AS checkedGuide,
     o.reason,o.created,o.updated,o.retry,t.project_id AS projectId,t.owner,d.delivery,d.error,d.message_id AS messageId,d.reply_id AS replyId,
     a.task_id AS taskId,a.attempt,a.version,a.verdict,p.version AS currentVersion,p.attempt AS currentAttempt,
     ml.model AS launchedModel,ml.effort AS launchedEffort,m.thread_id AS threadId,
@@ -33,6 +36,7 @@ const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o
     (a.attempt<>p.attempt OR a.version<>p.version OR ctx.latest IS NOT ctx.version
       OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
   FROM lead_orders o JOIN lead_turns t ON t.id=o.turn_id
+  LEFT JOIN lead_order_guides g ON g.order_id=o.id
   LEFT JOIN receipts r ON r.request_id=o.id
   LEFT JOIN messages m ON m.id=r.result_id AND m.project_id=t.project_id
   LEFT JOIN coordinator_requests cr ON cr.message_id=m.id AND cr.coordinator_id=t.owner
@@ -61,14 +65,15 @@ function summary(row:Order,modelText:ModelText) {
   const reason=row.reason??row.error
   return {id:row.id,key:row.key,title:modelText(row.job.title),agent:row.job.agent,mode:row.job.mode,
     after:row.job.after,priority:row.priority,member:row.threadId??row.job.member,runId:row.messageId,
-    taskId:row.taskId,version:row.version,attempt:row.attempt,status:status(row),reason:reason===null?null:modelText(reason)}
+    taskId:row.taskId,version:row.version,attempt:row.attempt,status:status(row),
+    guideVersion:row.guideVersion,checkedGuide:row.checkedGuide,reason:reason===null?null:modelText(reason)}
 }
 function modelFor(job:Assignment) {
   if(isResidentAgent(job.agent)) return invalid()
   const claude=job.agent==='claude-cli'
   return settings(job.model??(claude?'sonnet':'default'),job.effort??(claude?'medium':'default'),job.agent)
 }
-export function leadOrders(db:DatabaseSync,tx:Tx) {
+export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projectGuides>) {
   const one=db.prepare(select+' WHERE o.id=?')
   const last=db.prepare(select+' WHERE o.conversation=? AND o.task_key=? ORDER BY o.revision DESC LIMIT 1')
   const byId=(id:string)=>{const row=one.get(id);return row?unpack(row):undefined}
@@ -169,6 +174,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     }
     add.run(id,turnId,lead.conversation,job.key,(prior?.revision??0)+1,JSON.stringify(spec),prior?.priority??job.priority,
       auto && job.mode!=='desktop'?'queued':'suggested',retry,now,now)
+    guides.trackOrder(lead,id)
     return byId(id)!
   }
   function validate(lead:Lead,job:Assignment,sessionId?:string) {
@@ -217,6 +223,10 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       .get(lead.projectId,lead.owner,lead.conversation,lead.version,lead.profileId,lead.provider))) {
       return {key,status:'withheld'}
     }
+    if(field==='evidence') {
+      const evidence=row.messageId && readRunEvidence(db,lead,row.messageId)
+      return evidence?{key,status:status(row),...evidence}:{key,status:'withheld'}
+    }
     // Only this dispatch's answer is eligible. Never substitute a later
     // member chat or infer revised requirements from the original job.
     const data=row.messageId?db.prepare(`SELECT
@@ -237,7 +247,9 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     const amended=typeof revised==='string'
     const goal=amended?revised:row.job.goal
     if(field) {
-      const value=field==='report'?report:field==='goal'?goal:amended?undefined:row.job[field]
+      const value=field==='context' && row.messageId?readSharedSource(db,lead,row.messageId)
+        :field==='report'?report:field==='goal'?goal:amended?undefined:row.job[field]
+      if(field==='context' && typeof value!=='string') return {key,status:'withheld'}
       if(typeof value!=='string') return {key,status:'unavailable',revised:amended}
       const source=redact(value)
       const head={key,field,offset,status:status(row),version:row.version,attempt:row.attempt,runId:row.messageId,revised:amended}
@@ -324,16 +336,20 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     const tasks=latestOrders.all(lead.conversation).map(unpack)
     const redact=modelFilter(lead)
     const pool=poolFor(lead,redact)
+    const pinned=guides.current(lead)
     const counts:Record<string,number>={}
     for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
     const result={
+      ...(pinned.version?{pinned:{...pinned,source:'user'}}:{}),
       dispatch:lead.policy==='auto'?'文本自动，资料及工作区须确认':'等待逐项或一键确认',
       agents:agents(lead),limits:{maxParallel:lead.maxParallel,capacity:96},
       capabilities:'CLI 支持独立会话，文本评审与工作副本分开。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
-        (lead.shareDetails?'可按需用 field 分页核对当前派单的要求与回报原文。':'只允许使用摘录，不可用 field 读取原文。'),
-      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:redact(r.job.title).slice(0,80),status:status(r),member:r.threadId,after:r.job.after})),
+        (lead.shareDetails?'可按需用 field 分页核对当前派单的要求、回报原文和 evidence 执行依据。':'只允许使用摘录，不可用 field 读取原文。')+
+        (lead.shareSources?'可用 context 查已授权且版本有效的派单资料。':''),
+      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:redact(r.job.title).slice(0,80),status:status(r),member:r.threadId,after:r.job.after,
+        ...(r.checkedGuide!==pinned.version?{checkAgainst:pinned.version,basedOn:r.checkedGuide}:{})})),
       members:pool.slice(0,32).map(m=>({...m,title:String(m.title).slice(0,64)}))
     }
     // Preserve valid JSON, field names, totals and permission boundaries when
@@ -342,6 +358,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       if(result.members.length>result.tasks.length) result.members.pop()
       else result.tasks.pop()
     }
+    while(JSON.stringify(result).length>15800 && result.shared.length) result.shared.pop()
     return result
   }
   function approve(lead:Lead,ids:string[]) {
@@ -351,6 +368,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       if(row.state!=='suggested') return conflict('建议已更新，请刷新。')
       if(row.job.mode==='desktop' && !preview(row)) return conflict('派发依据已变化，请重新核对。')
       try {validate(lead,row.job,row.targetSession)} catch {return conflict('成员范围、模型或资料版本已变化，请重新核对。')}
+      guides.confirm(lead,row.id)
       mark(id,'queued')
     }
     return {id:ids[0]}
@@ -403,11 +421,12 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
   const scheduled=db.prepare(`SELECT o.id FROM lead_orders o JOIN receipts r ON r.request_id=o.id WHERE r.result_id=?`)
   function waitingOn(lead:Lead,spec:Assignment) {
     const pending=[...spec.after],seen=new Set<string>()
+    const version=guides.current(lead).version
     for(const key of pending) {
       if(seen.has(key)) continue
       seen.add(key)
       const dep=byKey(lead,key)
-      if(!dep || dep.verdict!=='accepted' || dep.stale) return key
+      if(!dep || dep.verdict!=='accepted' || dep.stale || dep.checkedGuide!==version) return key
       pending.push(...dep.job.after)
     }
   }
@@ -416,7 +435,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     if(!id) return true
     const row=byId(String(id))
     return !!(lead?.active && online?.(lead) && row && row.conversation===lead.conversation && row.owner===lead.owner &&
-      row.delivery==='scheduled' && !row.stale && allowed(lead,row.job,row.targetSession) &&
+      row.delivery==='scheduled' && !row.stale && row.checkedGuide===guides.current(lead).version && allowed(lead,row.job,row.targetSession) &&
       !waitingOn(lead,row.job) &&
       !db.prepare('SELECT 1 FROM lead_pauses WHERE conversation=?').get(lead.conversation) &&
       capacity()(lead,row.job.agent,'default'))
@@ -437,6 +456,11 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
         const lead=leads.find(l=>l.conversation===row.conversation && l.projectId===row.projectId && l.owner===row.owner)
         const defer=(reason:string)=>{if(mark(row.id,'queued',reason)) changed=true}
         if(!lead?.active) {defer('等待恢复原主会话');continue}
+        if(row.checkedGuide!==guides.current(lead).version) {
+          mark(row.id,'suggested','项目要求已更新，请重新确认。')
+          changed=true
+          continue
+        }
         const spec=row.job
         if(!allowed(lead,spec,row.targetSession)) {
           failed(row,'此类成员的派发权限已收回。')
@@ -486,6 +510,15 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
   }
   return {
     execute,inspect,snapshot,take,settled,expecting,approve,retry,agents,canDeliver,modelText,
+    confirmBasis(lead:Lead,p:Input) {
+      const row=expecting(lead,String(p.id))
+      const version=guides.current(lead).version
+      if(p.confirm!==true || p.guideVersion!==version || row.checkedGuide>=version ||
+        row.stale || !row.messageId || row.messageId!==p.messageId || p.taskVersion!==row.version ||
+        row.verdict!=='accepted' || row.delivery!=='answered') return conflict('请核对本次交付和当前项目要求。')
+      guides.confirm(lead,row.id)
+      return {id:row.id}
+    },
     closeResident(row:Order,resolve:boolean) {
       if(row.job.mode!=='desktop' || !row.messageId) return conflict('请核对原桌面派发。')
       // Delivery may have left the local queue after the dialog opened.

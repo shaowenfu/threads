@@ -140,6 +140,8 @@ test('one invalid tool request invalidates the whole batch without a retry',asyn
     ['test outside workspace',stream(complete('response-1',[call('bad','dispatch',{...job,projectTest:'node'})])),'invalid_tool'],
     ['arbitrary test command',stream(complete('response-1',[call('bad','dispatch',{...job,mode:'workspace',projectTest:'other'})])),'invalid_tool'],
     ['model chooses local script path',stream(complete('response-1',[call('bad','dispatch',{...job,mode:'workspace',acceptanceScript:'local.js'})])),'invalid_tool'],
+    ['evidence has no text cursor',stream(complete('response-1',[call('bad','inspect',{key:job.key,field:'evidence',offset:5})])),'invalid_tool'],
+    ['context needs a specific assignment',stream(complete('response-1',[call('bad','inspect',{field:'context'})])),'invalid_tool'],
     ['ambiguous inspection page',stream(complete('response-1',[call('bad','inspect',{key:job.key,scope:'members'})])),'invalid_tool'],
     ['too many tools in one batch',stream(complete('response-1',
       Array.from({length:13},(_,i)=>call('inspect-'+i,'inspect',{})))),'budget_exhausted'],

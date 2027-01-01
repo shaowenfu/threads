@@ -1,7 +1,7 @@
 import {projectDialog,inviteDialog} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
 
-let leadUI
+let leadUI,goalsUI,sourcesUI
 const earlier = new Set()
 const $ = selector => document.querySelector(selector)
 const app = $('#app'), modal = $('#modal')
@@ -193,6 +193,9 @@ async function refresh() {
   if (!response.ok) throw Error('无法加载工作台')
   const next = await response.json()
   if ('leadRevision' in next && !leadUI) leadUI=await import('/lead.js')
+  if (!goalsUI && next.projects.some(p=>p.coordination?.guide)) {
+    ;[goalsUI,sourcesUI]=await Promise.all([import('/lead-goals.js'),import('/lead-sources.js')])
+  }
   if (leadUI) for (const row of next.projects) leadUI.projectRows(row)
   if (state && next.version < state.version) return
   if (state && next.version === state.version) {
@@ -235,6 +238,13 @@ const pending = new Map()
 function leadAction(p,operation,fields) {
   return change('lead',{type:operation,version:p.lead.version,...fields},p.id)
 }
+async function readSource(p,name,sourceVersion) {
+  const response=await fetch('/api/lead',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({type:'readSource',requestId:crypto.randomUUID(),projectId:p.id,version:p.lead.version,name,sourceVersion})})
+  const result=await response.json()
+  if(!response.ok) throw Error(result.error || '读取资料失败')
+  return result
+}
 function setupLead(p) {
   if (modal.open) modal.close()
   leadUI.setupProject(p,async ()=>{
@@ -243,7 +253,7 @@ function setupLead(p) {
       target=null
       sessionStorage.removeItem('target:'+p.id)
       render()
-      $('#write textarea')?.focus()
+      return ()=>{if(p.id===projectId) $('#write textarea')?.focus()}
     }
   })
 }
@@ -400,6 +410,7 @@ function renderCoordinatorSetup(visible) {
   setup.querySelectorAll('button').forEach(button => {button.disabled = pending})
 }
 function renderProjectMode() {
+  if (goalsUI && $('#lead-goals')) goalsUI.renderGoals($('#lead-goals'),project,leadAction)
   const bar = $('.project-mode-bar')
   const mode = projectMode(project)
   const busy = switchingModes.has(projectId)
@@ -1696,7 +1707,7 @@ function syncBriefItems(id, entries, task, threads) {
 function syncBriefContexts(contexts) {
   const section = modal.querySelector('.brief-contexts')
   const list = section.querySelector('.brief-context-list')
-  section.hidden = contexts.length === 0
+  section.hidden = !contexts.length && !(sourcesUI && project.lead?.active && project.coordination?.guide)
   briefText(section, '.count', String(contexts.length))
   const remaining = new Map([...list.children].map(row => [row.dataset.name, row]))
   let cursor = list.firstElementChild
@@ -1715,6 +1726,7 @@ function syncBriefContexts(contexts) {
     remaining.delete(name)
   }
   for (const row of remaining.values()) row.remove()
+  if(sourcesUI) sourcesUI.renderSources(section,project,leadAction,readSource)
 }
 function renderBrief() {
   const tasks = project.brief?.tasks || []
