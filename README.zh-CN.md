@@ -6,6 +6,8 @@ Threads 希望把 Claude Code Projects 的 Project Coordinator 体验带给不�
 
 **[桌面预览](docs/desktop.zh-CN.md)** · Linux x64 内置 Node 24 和 SQLite 工作台。Windows x64 连接已运行的 WSL 工作台，默认端口 4317。可在 [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) 查看构建。预览包尚未签名，请核对 SHA-256 并保留完整解压目录。
 
+升级前请[备份工作台数据库和粘贴图片](docs/backup.zh-CN.md)，另行保留原数据目录、工作副本和项目文件。桌面端登录订阅时，在本机确认后由系统浏览器继续。
+
 ## 本地工作台
 
 使用 Node.js 24 和 npm，在仓库根目录启动。

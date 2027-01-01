@@ -6,6 +6,8 @@ Threads brings the project-level Coordinator experience to local coding agents. 
 
 **[Desktop preview](docs/desktop.zh-CN.md)** · Linux x64 includes Node 24 and the SQLite workbench. Windows x64 connects to an existing WSL workbench on port 4317. Use [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) to inspect builds. Preview archives are unsigned. Verify the matching SHA-256 checksum and keep the entire extracted directory together.
 
+Before upgrading, see [backing up your database and pasted images](docs/backup.zh-CN.md). Keep project files, active workspaces and the original data directory separately. Desktop subscription sign-in opens the system browser after a local confirmation.
+
 ## Local workbench
 
 Run these commands at the repository root with Node.js 24 and npm.

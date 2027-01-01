@@ -22,7 +22,8 @@ const server = createServer((request, response) => {
   } else if (request.url === '/check.js') {
     response.writeHead(200, {'Content-Type': 'text/javascript'}).end(
       'if (typeof require === "undefined" && typeof process === "undefined" && window.open("https://example.invalid") === null)' +
-      ' fetch("/ok").then(() => window.close())')
+      ' window.threadsDesktop.beginLogin().then(result => {' +
+      ' if (result === "blocked") fetch("/ok").then(() => window.close()) })')
   } else {
     if (request.url === '/ok') rendered = true
     response.end()

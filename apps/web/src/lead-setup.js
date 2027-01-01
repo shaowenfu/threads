@@ -394,6 +394,14 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     clearTimeout(timer)
     render()
     try {
+      if (body.type==='begin' && !popup) {
+        const outcome = await window.threadsDesktop.beginLogin(body.profileId)
+        if (outcome==='cancelled' || !dialog.open) return
+        if (outcome==='blocked') throw new Error('请确认工作台在线，并在桌面窗口中点击登录。')
+        if (outcome!=='opened') throw new Error('登录请求超时或系统浏览器无法打开。请检查连接和默认浏览器，待当前登录结束后重试。')
+        login = {status:'pending'}
+        return
+      }
       const result = await request('/api/lead/accounts',stop.signal,body)
       if (!dialog.open) return
       if (popup) {
@@ -419,6 +427,8 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
 
   function startLogin(profileId) {
     if (busy || login?.status==='pending') return
+    const body = {type:'begin',...(profileId?{profileId}:{})}
+    if (typeof window.threadsDesktop?.beginLogin==='function') return void accountAction(body)
     const popup = window.open('about:blank','_blank','popup,width=560,height=720')
     if (!popup) {
       error('浏览器拦截了登录窗口，请允许工作台打开弹窗后重试。')
@@ -426,7 +436,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     }
     popup.opener = null
     pendingPopup = popup
-    void accountAction({type:'begin',...(profileId?{profileId}:{})},popup)
+    void accountAction(body,popup)
   }
 
   const resetSharing = () => {

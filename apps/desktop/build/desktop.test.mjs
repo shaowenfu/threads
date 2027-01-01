@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {once} from 'node:events'
 import {createServer} from 'node:http'
 import test from 'node:test'
+import {loginHandler} from '../src/login.mjs'
 import {allowRequest, connect, probe, workbenchOrigin} from '../src/workbench.mjs'
 
 const headers = {
@@ -76,4 +77,86 @@ test('a wrong service, malformed protocol or redirect never starts an embedded s
 test('a stalled response blocks startup', async t => {
   const origin = await fixture(t, r => r.writeHead(200, headers).write('{'))
   assert.equal(await probe(origin, 100), 'incompatible')
+})
+
+const profile = '77777777-1111-4111-8111-222222222222'
+const path = '/api/lead/login/77777777-9999-4999-8999-999999999999'
+
+async function loginFixture(t) {
+  const requests = [], opened = []
+  let confirmed = true, confirmations = 0, focused = true, reply = {path}, status = 200
+  const server = createServer(async (request, response) => {
+    assert.equal(request.headers.origin, origin)
+    if (request.url === '/api/desktop') return response.writeHead(200, headers).end(body)
+    assert.equal(request.method, 'POST')
+    assert.equal(request.url, '/api/lead/accounts')
+    let input = ''
+    for await (const chunk of request) input += chunk
+    requests.push(JSON.parse(input))
+    response.writeHead(status, status === 302 ? {...headers, Location: '/'} : headers).end(JSON.stringify(reply))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  const origin = workbenchOrigin(String(server.address().port))
+  const frame = {url: origin + '/'}
+  const contents = {mainFrame: frame, isFocused: () => focused, isDestroyed: () => false}
+  const event = {sender: contents, senderFrame: frame}
+  const login = loginHandler({origin, contents, disconnected: () => false,
+    confirm: async () => { confirmations++; return confirmed },
+    openBrowser: async target => opened.push(target)
+  })
+  return {origin, requests, opened, event, login, confirmations: () => confirmations,
+    respond(data, code = 200) { reply = data; status = code },
+    focus(value) { focused = value }, confirm(value) { confirmed = value }}
+}
+
+test('desktop login requires focused top frame and native confirmation, then opens only one local link', async t => {
+  const f = await loginFixture(t)
+  assert.equal(await f.login({...f.event, sender: {}}), 'blocked')
+  assert.equal(await f.login({...f.event, senderFrame: {...f.event.senderFrame}}), 'blocked')
+  f.focus(false)
+  assert.equal(await f.login(f.event), 'blocked')
+  f.focus(true)
+  for (const bad of [null, {url: path}, path, 'https://example.invalid', profile + '?']) {
+    assert.equal(await f.login(f.event, bad), 'blocked')
+  }
+  assert.equal(f.confirmations(), 0)
+  f.confirm(false)
+  assert.equal(await f.login(f.event), 'cancelled')
+  assert.equal(f.requests.length, 0)
+  f.confirm(true)
+  const first = f.login(f.event)
+  assert.equal(await f.login(f.event), 'blocked')
+  assert.equal(await first, 'opened')
+  assert.deepEqual(f.opened, [f.origin + path])
+  assert.deepEqual(f.requests, [{type:'begin'}])
+  assert.equal(await f.login(f.event, profile), 'opened')
+  assert.deepEqual(f.requests[1], {type:'begin', profileId:profile})
+})
+
+test('desktop login refuses URL, fragment, query, malformed path, redirect and a changed frame', async t => {
+  const f = await loginFixture(t)
+  for (const target of ['https://example.invalid' + path, f.origin + path, '//' + path,
+    path + '?next=https://example.invalid', path + '#x', path + '/', path + '%2f', path + '\n',
+    path.replace('4999', '0999'), path.replace('/api/', '/other/'), path.replace('7777', '../x')]) {
+    f.respond({path: target})
+    assert.equal(await f.login(f.event), 'failed')
+  }
+  f.respond({path, target: 'extra'})
+  assert.equal(await f.login(f.event), 'failed')
+  f.respond({path}, 302)
+  assert.equal(await f.login(f.event), 'failed')
+  f.respond({path})
+  const login = f.login(f.event)
+  f.event.sender.mainFrame = {...f.event.senderFrame}
+  assert.equal(await login, 'blocked')
+  assert.deepEqual(f.opened, [])
+})
+
+test('login origin must be the canonical loopback origin', () => {
+  for (const origin of ['https://example.invalid', 'http://127.0.0.1:80/', 'http://localhost:8080',
+    'http://127.0.0.1:8080?url=bad', 'http://127.0.0.1:8080@example.invalid']) {
+    assert.throws(() => loginHandler({origin}), /origin/u)
+  }
 })

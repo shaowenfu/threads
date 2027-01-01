@@ -214,7 +214,8 @@ try {
   thread.status = 'done'
   state.version++
   await page.reload()
-  await managed.getByText('归档记录，由 Coordinator 恢复').waitFor()
+  await managed.getByText('已归档，恢复后可在这里继续对话').waitFor()
+  assert.equal(await managed.locator('.member-controls [data-action=member-status]').isDisabled(),true)
   assert.equal(await managed.getByRole('button',{name:'默认模型 · 默认等级'}).isDisabled(),true)
   thread.status = 'open'
   thread.execution = 'review'

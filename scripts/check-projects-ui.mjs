@@ -139,7 +139,8 @@ try {
   }
   await workers.getByText('需要确认样例').waitFor()
   await workers.getByRole('button',{name:/^已归档 1$/}).click()
-  await workers.getByRole('button',{name:/历史成员/}).waitFor()
+  await workers.getByRole('button',{name:/^历史成员/}).waitFor()
+  assert.equal(await workers.getByRole('button',{name:'恢复「历史成员」',exact:true}).isDisabled(),true)
   assert.equal(await workers.getByRole('button',{name:/运行示例/}).count(),0)
   await workers.getByRole('button',{name:/^当前 5$/}).click()
   assert.equal(await workers.getByRole('button',{name:/历史成员/}).count(),0)
@@ -210,15 +211,20 @@ try {
       exchange:{...dispatch.exchange,kind:'report',messageId:'internal-reply'}})
   await refresh()
   await member.getByText('最近任务 · 核对新库存',{exact:true}).waitFor()
-  await member.getByText('成员已回报，展开查看原文',{exact:true}).waitFor()
+  await member.getByText('成员已回报，进入查看原文',{exact:true}).waitFor()
   assert.doesNotMatch(await workers.locator('.thread-list').innerText(),
     /早期任务|隐私|必须保密|未派发的建议|内部回报正文|仅私聊不算任务|其他成员的任务/u)
   await member.click()
   const report = workers.locator('[data-entry="internal-reply"]')
-  const exchangeToggle = report.locator('.exchange-toggle')
+  // The member's own answer is readable inside the thread. Private dispatch
+  // instructions stay collapsed until the reader requests them.
+  assert.equal(await report.locator('.exchange-toggle').count(),0)
+  await report.locator('strong').getByText('内部回报正文',{exact:true}).waitFor()
+  const assignmentEntry = workers.locator('[data-entry="current"]')
+  const exchangeToggle = assignmentEntry.locator('.exchange-toggle')
   assert.equal(await exchangeToggle.getAttribute('aria-expanded'),'false')
   await exchangeToggle.click()
-  await report.locator('strong').getByText('内部回报正文',{exact:true}).waitFor()
+  await assignmentEntry.getByText('必须保密的派单正文',{exact:true}).waitFor()
   await workers.getByRole('button',{name:'返回子会话列表'}).click()
 
   blank.messages.push(assignment('native-follow','只存在派单正文的续单',6))

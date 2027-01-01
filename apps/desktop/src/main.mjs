@@ -1,4 +1,5 @@
-import {app, BrowserWindow, dialog, Menu, session} from 'electron'
+import {app, BrowserWindow, dialog, Menu, session, shell} from 'electron'
+import {loginHandler} from './login.mjs'
 import {join} from 'node:path'
 import {allowRequest, connect, probe, workbenchOrigin} from './workbench.mjs'
 
@@ -6,6 +7,18 @@ app.enableSandbox()
 let window, owned, quitting = false
 
 function protect(contents, origin, disconnected) {
+  contents.ipc.handle('threads:begin-login', loginHandler({
+    contents, origin, disconnected,
+    async confirm() {
+      const {response} = await dialog.showMessageBox(window, {
+        message: '在系统浏览器中登录 ChatGPT？',
+        detail: '仅打开 ' + origin + ' 的一次性登录入口。请在浏览器中核对账号并完成授权。',
+        buttons: ['取消', '继续登录'], cancelId: 0, defaultId: 0, noLink: true
+      })
+      return response === 1
+    },
+    openBrowser: target => shell.openExternal(target)
+  }))
   const network = contents.session
   const canCopy = (sender, permission) => permission === 'clipboard-sanitized-write' &&
     sender === contents && !contents.isDestroyed() && contents.getURL() === origin + '/' && contents.isFocused()
@@ -66,6 +79,7 @@ async function start() {
     title, width: 1440, height: 930, minWidth: 680, minHeight: 500,
     icon: join(app.getAppPath(), 'icon.png'),
     webPreferences: {
+      preload: join(app.getAppPath(), 'preload.cjs'),
       session: network, sandbox: true, nodeIntegration: false, contextIsolation: true,
       webSecurity: true, webviewTag: false, navigateOnDragDrop: false, devTools: false
     }
