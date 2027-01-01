@@ -120,7 +120,7 @@ try {
   const button = name => dialog.getByRole('button',{name,exact:true})
   const save = button('保存设置')
   const search = label('搜索模型')
-  const consent = label('我同意发送上述内容，允许所选模型在后台处理已授权的回报')
+  const consent = dialog.locator('[name=consent]')
   const waitOption = (field,value) => label(field).locator('option').filter({hasText:value}).first().waitFor({state:'attached'})
   const connectPopup = async name => {
     const window = page.waitForEvent('popup')
@@ -141,7 +141,7 @@ try {
   assert.equal(await label('模型').isDisabled(),true)
   assert.equal(await search.isVisible(),false)
   assert.equal(await save.isDisabled(),true)
-  assert.equal(await label('执行策略').inputValue(),'confirm')
+  assert.equal(await label('执行策略').inputValue(),'cli')
   assert.equal(await label('并行任务上限').inputValue(),'2')
   assert.equal(await dialog.getByRole('checkbox',{checked:true}).count(),0)
   assert.equal(await dialog.locator('.lead-residents').count(),0)
@@ -156,28 +156,30 @@ try {
   assert.deepEqual(await label('推理等级').locator('option').allTextContents(),['默认','低','高'])
   await label('推理等级').selectOption('high')
   assert.equal(await save.isDisabled(),true)
-  await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').check()
+  await consent.check()
   await save.click()
   await dialog.waitFor({state:'hidden'})
   assert.match(await saved.textContent(),/configured/u)
   assert.deepEqual(mutations.map(({action})=>action.type),['begin','configure'])
   assert.deepEqual(mutations[0].action,{type:'begin'})
   const defaults = {provider:'codex-subscription',profileId:nativeId,model:'codex-fixture',effort:'high',
-    policy:'confirm',maxParallel:2,agents:[],shareReports:false,shareMembers:false,shareDetails:false}
+    policy:'cli',maxParallel:2,agents:[],shareReports:false,shareMembers:false,shareDetails:false}
   const first = mutations[1].action
   assert.match(first.requestId,/^[a-f\d-]{36}$/u)
   assert.deepEqual(first,{type:'configure',requestId:first.requestId,projectId:'example',
     expectedOwner:null,version:0,config:defaults,consent:true})
 
   await page.setViewportSize({width:320,height:570})
+  const existing={...defaults,policy:'confirm'}
   await page.evaluate(config=>Object.assign(window.project,{
     coordinator:{id:'original-owner'},lead:{version:7,...config},
-  }),defaults)
+  }),existing)
   await open.click()
   await waitOption('模型','Codex synthetic')
   assert.equal(await label('模型').inputValue(),'codex-fixture')
   assert.equal(await label('推理等级').inputValue(),'high')
-  assert.equal(await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').isChecked(),false)
+  assert.equal(await consent.isChecked(),false)
+  assert.equal(await label('执行策略').inputValue(),'confirm')
   const sizing = await dialog.evaluate(element=>{
     const bounds = element.getBoundingClientRect()
     const content = element.querySelector('.lead-setup-body')
@@ -273,10 +275,10 @@ try {
   await label('Antigravity').check()
   await label('纳入本项目原有 CLI 成员名单及已发布资料的名称和版本').check()
   await label('纳入已绑定 Desktop 成员主动来信的摘录').check()
-  await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').check()
+  await consent.check()
   await label('允许按需查阅本次协调中已派任务的完整要求和回报').check()
   assert.equal(await save.isDisabled(),true)
-  await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').check()
+  await consent.check()
   conflicts = 1
   await save.click()
   await dialog.getByText('设置已变化，请重试。').waitFor()
@@ -300,7 +302,7 @@ try {
   await page.locator('dialog.lead-setup').waitFor({state:'detached'})
   assert.equal(await retainedInput.evaluate(input=>input.value),'')
 
-  const queued = {...defaults,version:12,agents:['agy-cli','claude-cli'],shareDetails:true,shareMembers:true,
+  const queued = {...existing,version:12,agents:['agy-cli','claude-cli'],shareDetails:true,shareMembers:true,
     modelMissing:true,queueChange:{stamp:'first-queue-stamp',users:3,reports:2}}
   const carryQueue = dialog.locator('[name=carryQueue]')
   const queuePanel = dialog.locator('.lead-queue-change')
@@ -365,7 +367,7 @@ try {
   assert.deepEqual(mutations.at(-2),mutations.at(-1))
   assert.deepEqual(switchedQueue,{type:'configure',requestId:switchedQueue.requestId,
     projectId:'example',expectedOwner:'original-owner',version:queued.version,consent:true,queueStamp:queued.queueChange.stamp,
-    config:{...defaults,model:'codex-replacement',effort:'low',agents:queued.agents,shareDetails:true,shareMembers:true}})
+    config:{...existing,model:'codex-replacement',effort:'low',agents:queued.agents,shareDetails:true,shareMembers:true}})
 
   nativeCatalog = [{id:'codex-fixture',label:'Codex synthetic'}]
   const effortQueue = {...queued,version:13,queueChange:{stamp:'effort-queue-stamp',users:1,reports:0}}
@@ -387,7 +389,7 @@ try {
   const switchedEffort = mutations.at(-1).action
   assert.deepEqual(switchedEffort,{type:'configure',requestId:switchedEffort.requestId,
     projectId:'example',expectedOwner:'original-owner',version:effortQueue.version,consent:true,queueStamp:effortQueue.queueChange.stamp,
-    config:{...defaults,effort:'default',agents:queued.agents,shareDetails:true,shareMembers:true}})
+    config:{...existing,effort:'default',agents:queued.agents,shareDetails:true,shareMembers:true}})
 
   await open.click()
   await label('账号').selectOption('')

@@ -143,10 +143,10 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
         <section aria-labelledby="lead-work-title">
           <h3 id="lead-work-title">派单权限</h3>
           <div class="lead-grid">
-            <div><label for="lead-policy">执行策略</label><select id="lead-policy" name="policy"><option value="confirm">逐项确认</option><option value="auto">自动执行文本任务</option></select></div>
+            <div><label for="lead-policy">执行策略</label><select id="lead-policy" name="policy"><option value="cli">授权范围内自动执行 CLI 任务</option><option value="confirm">逐项确认</option><option value="auto">自动执行文本任务</option></select></div>
             <label>并行任务上限<input name="maxParallel" type="number" min="1" max="24" step="1" required></label>
           </div>
-          <p>仅 CLI 文本任务可自动执行。只读调研、工作副本、常驻派单和归档都要先确认。</p>
+          <p>CLI 自动策略允许所选成员评审文本、只读调研当前提交、在隔离副本开发和归档已验收的空闲成员。共享附件、项目测试和常驻派单仍需确认。</p>
           <fieldset>
             <legend>可派发的成员</legend>
             <div class="lead-agents">${agents.map(([value,label])=>`<label><input type="checkbox" name="agent" value="${value}">${label}</label>`).join('')}</div>
@@ -166,7 +166,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
           <label class="lead-checkbox"><input type="checkbox" name="shareMembers">纳入本项目原有 CLI 成员${currentFlow?'代号':'名单'}及已发布资料的名称和版本</label>
           <label class="lead-checkbox" ${currentFlow?'':'hidden'}><input type="checkbox" name="shareSources">允许主模型按需读取已批准派单所附的资料正文。须同时勾选完整要求和资料索引，只开放相同任务的当前版本。</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareReports">纳入已绑定 Desktop 成员主动来信的摘录</label>
-          <label class="lead-checkbox lead-consent"><input type="checkbox" name="consent">我同意发送上述内容，允许所选模型在后台处理已授权的回报</label>
+          <label class="lead-checkbox lead-consent"><input type="checkbox" name="consent">我同意按所选执行策略派单和管理成员，发送上述内容，并允许所选模型在后台处理已授权的回报</label>
         </section>
         <p class="error lead-error" role="alert" hidden></p>
       </div>
@@ -239,7 +239,7 @@ export function openLeadSetup({project,onSaved,backgroundUI}) {
     if(waiting) queueSummary.textContent+='继续队列也会恢复 '+waiting+' 项待派任务的调度。'
   }
   provider.value = Object.hasOwn(providers,lead?.provider) ? lead.provider : 'codex-subscription'
-  policy.value = lead?.policy === 'auto' ? 'auto' : 'confirm'
+  policy.value = lead?.policy ?? 'cli'
   maxParallel.value = lead?.maxParallel ?? 2
   shareMembers.checked = Boolean(lead?.shareMembers)
   shareReports.checked = Boolean(lead?.shareReports)

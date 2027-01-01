@@ -292,3 +292,53 @@ function residentMembers(form,project,{change,select,modal,esc,notify},standalon
   if (standalone) panel.querySelector('[data-service]').click()
   else details.ontoggle=()=>{if(details.open && !provider) panel.querySelector('[data-service]').click()}
 }
+
+// Resolve only the current member's receipt. A managed session must never
+// fall back to the local setStatus route, even after an account switch.
+export function memberOperation(project,thread,managed,busy=false) {
+  const id=thread.id
+  const restore=thread.status==='done'
+  const label=restore?'恢复':'归档'
+  const blocked=reason=>({label,reason})
+  if(project.lead?.handoff?.threadId===id) return blocked('原主会话由项目切换功能管理')
+  const orders=project.coordination?.orders || []
+  const order=managed && orders.findLast(o=>o.threadId===id && o.messageId)
+  if(managed && (!project.lead?.active || !order || order.conversation!==project.lead.conversation ||
+      order.job.mode==='desktop' || order.job.agent!==thread.provider)) return blocked('当前主会话无管理权限')
+  if(!restore) {
+    if(busy || thread.sessionStatus==='active' || thread.lastDelivery==='running' || thread.lifecycle==='working') return blocked('执行中或有消息排队')
+    if(thread.lifecycle && thread.lifecycle!=='idle') return blocked(thread.lifecycleReason || '请先处理待答问题或阻塞')
+    if(thread.lastDelivery==='unknown') return blocked('请先核对中断回执')
+    if(project.brief?.tasks?.some(t=>t.threadId===id && t.status!=='accepted') ||
+        orders.some(o=>(o.threadId===id || o.job.member===id) && !['accepted','withdrawn','cancelled'].includes(o.status)))
+      return blocked('请先处理未完成任务或验收交付')
+    if(managed && (order.verdict!=='accepted' || order.stale || order.basisChanged || !thread.confirmed))
+      return blocked('请先核对成员身份和最新验收')
+    if(order && orders.some(o=>o.conversation===order.conversation && o.job.after?.includes(order.key) &&
+        !['accepted','withdrawn','cancelled'].includes(o.status))) return blocked('依赖任务尚未结束')
+  }
+  return managed
+    ? {label,type:restore?'restore':'archive',fields:{id:order.id,messageId:order.messageId,confirm:true}}
+    : {label,type:'setStatus',fields:{threadId:id,status:restore?'open':'done',
+        expectedSessionId:thread.sessionId??null,expectedProvider:thread.provider??undefined}}
+}
+
+export function memberButton(thread,operation,esc,compact=false) {
+  const {label,reason}=operation
+  return `<button type="button" class="secondary member-status-action" data-action="member-status"
+    data-id="${esc(thread.id)}" aria-haspopup="dialog" aria-label="${label}「${esc(thread.title)}」"
+    ${reason?`disabled title="${esc(reason)}" aria-description="${esc(reason)}"`:''}>${label}</button>${reason && !compact?`<small class="member-status-reason">${esc(reason)}</small>`:''}`
+}
+
+const changingMembers=new Set()
+export async function submitMemberOperation(id,expected,current,send) {
+  if(changingMembers.has(id)) throw Error('正在处理该会话，请稍候。')
+  if(!current || current.reason || JSON.stringify(current)!==JSON.stringify(expected))
+    throw Error(current?.reason || '会话或权限已变化，请关闭后重新核对。')
+  changingMembers.add(id)
+  try {
+    await send(expected.type,expected.fields)
+  } finally {
+    changingMembers.delete(id)
+  }
+}

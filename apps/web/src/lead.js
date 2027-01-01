@@ -66,8 +66,10 @@ export const leadName=lead=>providerName(lead.provider)+' · '+lead.model+(lead.
 // delivery IDs in the original timeline and never become a user bubble.
 export function projectRows(project) {
   const c=project.coordination
-  if(!c) return
+  const original=project.messages.filter(m=>m.source!=='lead' || !m.turnId)
+  if(!c) {project.messages=original;project.dispatchRecords=[];return}
   const changes=[]
+  const records=[]
   const active=project.lead?.active && project.lead.conversation
   const byTurn=Map.groupBy(c.orders,o=>o.turnId)
   const proposalsByTurn=Map.groupBy(c.proposals,p=>p.turnId)
@@ -87,7 +89,7 @@ export function projectRows(project) {
       const order=ordersById.get(p.orderId)
       return {...p,order,current:order && currentOrder(order)}
     })
-    const events=t.events.map(e=>{
+    const events=(t.events??[]).map(e=>{
       const linked=ordersById.get(e.orderId)
       const order=linked?.messageId===e.messageId ? linked : ordersByMessage.get(e.messageId)
       const taskTitle=order?.job.title
@@ -103,22 +105,37 @@ export function projectRows(project) {
     const visible=discussion && current && c.clarification?.id===t.id
     const detail=discussion?{clarification:discussion,visible,revision:visible?project.lead.version:null,
       requestedVersion:visible?c.clarification.version:null}:undefined
-    if(showText) changes.push({...base,id:'answer-'+t.id,kind:'reply',text:t.output||t.partial,createdAt:t.updated,detail})
+    if(showText && ((t.output||t.partial)?.trim() || detail)) changes.push({...base,id:'answer-'+t.id,kind:'reply',text:t.output||t.partial,createdAt:t.updated,detail})
     const data={discussion:discussion?.kind,canRetry:discussion?visible:!c.clarification || t.origin==='reports'||!!t.hasEffects,
       hasEffects:t.hasEffects,status:t.status,stopping:t.stopping,origin:t.origin,error:t.error,current,orders:rows,events,proposals,
-      model:t.model,provider:t.provider,guideVersion:t.guideVersion,backgroundCheck:t.backgroundCheck,traces:t.traces,retryOf:t.retryOf,retriedBy:t.retriedBy}
-    changes.push({...base,id:'turn-'+t.id,kind:'coordination',text:'协调记录',createdAt:t.updated,detail:data})
+      model:t.model,provider:t.provider,guideVersion:t.guideVersion,backgroundCheck:t.backgroundCheck,traces:t.traces??[],retryOf:t.retryOf,retriedBy:t.retriedBy}
+    records.push({...base,id:'turn-'+t.id,kind:'coordination',text:'协调记录',createdAt:t.updated,detail:data})
   }
-  project.messages=[...project.messages,...changes].sort((a,b)=>a.createdAt-b.createdAt)
+  // Management entries never enter the chat feed, including history replay.
+  const pending=m=>m.detail.current && (m.detail.error || m.detail.orders.some(r=>r.current &&
+    !['accepted','withdrawn','cancelled'].includes(r.status)) || m.detail.proposals.some(p=>p.current && p.status==='suggested'))
+  project.dispatchRecords=records.reverse().sort((a,b)=>Number(!!pending(b))-Number(!!pending(a)))
+  project.messages=[...original,...changes].sort((a,b)=>a.createdAt-b.createdAt)
 }
 export function centerRows(project,rows,showEarlier) {
-  if(!project.lead?.active || showEarlier) return rows
-  const c=project.coordination
-  const current=r=>r.conversation===project.lead.conversation
-  const relevant=new Set([...(c.noticeIds||[]),...c.orders.filter(current).map(r=>r.messageId).filter(Boolean),
-    ...c.turns.filter(current).flatMap(t=>t.events.map(e=>e.messageId))])
-  return rows.filter(m=>m.source==='lead' ? m.conversation===project.lead.conversation :
-    m.exchange && relevant.has(m.exchange.runId))
+  const active=project.lead?.active
+  return rows.filter(m=>{
+    if(m.kind==='coordination') return false
+    if(!active) return true
+    if(m.exchange || m.threadId) return false
+    return showEarlier || (m.source==='lead' && m.conversation===project.lead.conversation)
+  })
+}
+export function dispatchAttention(project) {
+  const ids=new Set()
+  for(const {detail:t} of project.dispatchRecords||[]) {
+    if(!t.current) continue
+    for(const r of t.orders) if(r.current && (['suggested','review','unknown','failed','returned','stale','held'].includes(r.status) ||
+        r.basisChanged || r.status==='queued' && r.reason)) ids.add(r.taskId||r.id)
+    for(const p of t.proposals) if(p.current && p.status==='suggested') ids.add(p.order.taskId||p.orderId)
+    if(t.error && !t.retriedBy) ids.add(t)
+  }
+  return ids
 }
 function evidence(project,e) {
   if(e.kind==='recovery') return `<button type="button" class="lead-trace" data-action="result"
@@ -175,7 +192,7 @@ function details(project,r,historicalVerdict) {
 function orderBlock(r,project) {
   const j=r.job
   const desktop=desktopOrder(r)
-  const member=desktop?desktopMember(r,project):project.threads.find(t=>t.id===r.threadId)
+  const member=desktop?desktopMember(r,project):project.threads.find(t=>t.id===(r.threadId||j.member))
   const state=r.status
   // A revised source can invalidate a task without resolving (or stopping) its delivery.
   const delivery=deliveryOf(r)
@@ -203,13 +220,13 @@ function orderBlock(r,project) {
       if(project.coordination?.work && !r.stale && !r.reviewRequested) ops.push(control('checkDelivery','请主模型复核',r.id))
     }
     if(['review','accepted','returned','failed','cancelled'].includes(state) && r.taskId) ops.push(control('revise','修订要求',r.id))
-    if(!desktop && member && !cliRunning && state!=='cancelling' && delivery!=='unknown') {
+    if(!desktop && r.threadId && member && !cliRunning && state!=='cancelling' && delivery!=='unknown') {
       const newest=project.coordination.orders.findLast(o=>o.threadId===r.threadId)
       if(newest?.id===r.id) {
         if(r.archived) ops.push(control('restore','恢复',r.id))
         else {
           ops.push(control('state','设置状态',r.id))
-          if(r.verdict && !r.stale) ops.push(control('archive','归档',r.id))
+          if(r.verdict==='accepted' && !r.stale) ops.push(control('archive','归档',r.id))
         }
       }
     }
@@ -227,6 +244,7 @@ function orderBlock(r,project) {
     </div>
     <div class="lead-task-meta">
       ${html(agents[j.agent])} · ${desktop?'原桌面会话':j.mode==='workspace'?'独立工作副本':j.mode==='research'?'只读调研':'文本评审'}${r.attempt?' · 第 '+r.attempt+' 次':''}
+      ${!desktop?(j.member?' · 续接原成员':r.threadId?' · 已新建成员':' · 启动时新建成员'):''}${j.oneShot?' · 一次性任务':''}
       ${r.version?' · v'+r.version:''}${member?` · <button type="button" data-action="thread" data-id="${html(member.id)}">进入成员对话 ↗</button>`:''}
       ${r.taskId?`<button type="button" data-action="brief-task" data-id="${html(r.taskId)}">任务与交付</button>`:''}
     </div>
@@ -246,12 +264,12 @@ function proposal(p) {
   const row=p.order
   const archive=p.action==='archive'
   const desktop=desktopOrder(row)
-  const label='建议'+(archive?'归档':desktop?'撤回':'停止')+'「'+html(row?.job.title||'原任务')+'」'
+  const label=(p.status==='executed'?'已':'建议')+(archive?'归档':desktop?'撤回':'停止')+'「'+html(row?.job.title||'原任务')+'」'
   const reason=html(p.reason)
-  const canAct=desktop?!archive && withdrawableDesktop(row):archive?row?.verdict && !row.archived && !row.stale:
+  const canAct=desktop?!archive && withdrawableDesktop(row):archive?row?.verdict==='accepted' && !row.archived && !row.stale:
     ['suggested','queued','running'].includes(row?.status)
   if(p.status!=='suggested'||!p.current) {
-    const state=p.status==='approved'?'已同意':p.status==='dismissed'?'已忽略':'已过期'
+    const state=p.status==='executed'?'已执行':p.status==='approved'?'已同意':p.status==='dismissed'?'已忽略':'已过期'
     return `<details data-record="${html(p.id)}"><summary>${label} · ${state}</summary>${reason}</details>`
   }
   return `<p class="lead-suggestion">${label} · ${reason}
@@ -294,7 +312,7 @@ export function coordinationEntry(m,project) {
     ${t.error?`<span class="lead-warning">${html(t.error.message)}</span>`:''}
     ${t.retriedBy?'<span>已安排'+retryLabel+'</span>':''}
     ${t.current && t.canRetry && !t.retriedBy && ['failed','cancelled','unknown'].includes(t.status)?control(command,retryLabel,m.turnId):''}
-    ${t.events.length?`<span>依据</span> ${t.events.map(e=>evidence(project,e)).join('')}`:''}
+    ${t.events.length?`<span>依据</span> ${(t.events??[]).map(e=>evidence(project,e)).join('')}`:''}
     ${trace(t)}
     </div>
     ${suggestions.length>1 && suggestions.every(r=>approvable(r,project))?`<div class="lead-start"><strong>建议 ${suggestions.length} 项工作</strong>${control('all','全部启动',m.turnId,true)}</div>`:''}
@@ -318,10 +336,10 @@ export function leadBar(root,project,earlier) {
     const users=queued.filter(t=>t.origin==='user').length
     const reports=queued.reduce((n,t)=>n+(t.events?.length||0),project.coordination.unbatched||0)
     const pending=[users && users+' 条消息',reports && reports+' 条回报'].filter(Boolean).join(' · ')
-    const count=project.coordination.orders.filter(t=>t.conversation===l.conversation && t.status==='suggested').length
+    const count=dispatchAttention(project).size
     const held=l.hold || !l.connected
-    const note=l.modelMissing?'请重新选择模型或等级':held?(l.connected?'队列已暂停':'请重新连接原账号'):pending?pending+'排队':count?count+' 项待确认':''
-    bar.innerHTML=`${note?`<span class="lead-indicator" title="${html(l.hold||note)}">${html(note)}</span>`:''}
+    const note=l.modelMissing?'请重新选择模型或等级':held?(l.connected?'队列已暂停':'请重新连接原账号'):pending?pending+'排队':''
+    bar.innerHTML=`${count?`<button type="button" class="lead-command" data-action="dispatches">${count} 项待处理</button>`:''}${note?`<span class="lead-indicator" title="${html(l.hold||note)}">${html(note)}</span>`:''}
       ${held && l.connected?control('resume','继续队列'):''}${control('history',earlier?'本次对话':'全部历史')}${control('setup','模型设置')}`
   }
   if(root.innerHTML!==bar.innerHTML) root.replaceChildren(...bar.childNodes)

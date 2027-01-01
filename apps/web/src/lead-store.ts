@@ -20,7 +20,7 @@ import {leadControl,type IdleProof,type Handoff} from './lead-control.ts'
 
 export type LeadConfig={
   provider:ProviderId;profileId:string;model:string;effort:string
-  policy:'confirm'|'auto';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean;shareDetails:boolean
+  policy:'confirm'|'auto'|'cli';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean;shareDetails:boolean
   residents?:ResidentGrant[];shareSources?:boolean
 }
 export type Lead=LeadConfig & {
@@ -40,7 +40,7 @@ export function readConfig(input:unknown):LeadConfig {
   if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查主模型设置。')
   const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false,shareSources=false}=input as Input
   if ((provider!=='codex-subscription' && provider!=='openrouter') ||
-    (policy!=='confirm' && policy!=='auto') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
+    (policy!=='confirm' && policy!=='auto' && policy!=='cli') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
     !Array.isArray(agents) || agents.some(a=>!cliAgentIds.includes(a)) || new Set(agents).size!==agents.length ||
     typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' || typeof shareDetails!=='boolean' ||
     typeof shareSources!=='boolean' || shareSources && (!shareMembers || !shareDetails) ||
@@ -158,7 +158,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     const fresh=!old || old.provider!==config.provider || old.profileId!==config.profileId
     if(old && p.background!==undefined) return conflict('已有主会话，请在当前主对话单独确认项目背景。')
     const background=p.background!==undefined?backgrounds.verified(prepared,project):fresh?undefined:old?.background
-    if(background?.allowAuto && config.policy!=='auto') delete background.allowAuto
+    if(background?.allowAuto && config.policy==='confirm') delete background.allowAuto
     if(fresh && old && clarifications.open(old)) return conflict('请先结束需求讨论，再更换账号。')
     grants.check(project,config)
     const removed=(old?.residents??[]).filter(g=>!config.residents?.some(r=>sameGrant(g,r)))
@@ -193,7 +193,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     const local=!row.session_id || old?.local
     control.configure(project,!!local,p,proof)
     const conversation=fresh?randomUUID():old.conversation
-    if(!fresh && old.policy==='auto' && config.policy==='confirm') orders.confirmQueued(old)
+    if(!fresh && old.policy!==config.policy && (config.policy==='confirm' || old.policy==='cli')) orders.confirmQueued(old)
     if(old) for(const grant of removed) grants.revoke(old,grant)
     if(fresh) {
       db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
@@ -426,7 +426,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     saveBackground(lead:Lead,p:Input,prepared?:Prepared) {
       if(p.confirm!==true) return conflict('请确认本次要交给主模型的背景。')
       const grant=backgrounds.verified(prepared,lead.projectId)
-      if(grant.allowAuto && lead.policy!=='auto') return conflict('请先核对当前派单策略。')
+      if(grant.allowAuto && lead.policy==='confirm') return conflict('请先核对当前派单策略。')
       const background=hasBackground(grant)?grant:undefined
       if(JSON.stringify(background)===JSON.stringify(lead.background)) return {id:lead.conversation,version:lead.version}
       const old=lead.background

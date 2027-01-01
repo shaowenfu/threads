@@ -66,7 +66,7 @@ type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;
   | {type: 'editProject'; projectId: string; project: ProjectDetails}
   | {type: 'createThread'; projectId: string; title: string; text: string}
   | {type: 'split'; projectId: string; titles: string[]}
-  | {type: 'setStatus'; projectId: string; threadId: string; status: ThreadStatus}
+  | {type: 'setStatus'; projectId: string; threadId: string; status: ThreadStatus; expectedSessionId?:string|null; expectedProvider?:ChildProvider}
   | {type: 'message'; projectId: string; threadId: string | null; text: string; pictures?:string[]}
 
 export class WorkbenchError extends Error {
@@ -221,7 +221,11 @@ function readAction(input: Record<string, unknown>): Action {
   if (type === 'setStatus') {
     if (input.status !== 'open' && input.status !== 'done') throw new WorkbenchError(400, '会话状态无效。')
     const status: ThreadStatus = input.status
-    return {type, projectId: readId(input.projectId, '项目编号'), threadId: readId(input.threadId, '会话编号'), status}
+    return {type, projectId: readId(input.projectId, '项目编号'), threadId: readId(input.threadId, '会话编号'), status,
+      ...(input.expectedSessionId===undefined?{}:{
+        expectedSessionId:input.expectedSessionId===null?null:readId(input.expectedSessionId,'原会话编号'),
+        expectedProvider:input.expectedProvider===undefined?undefined:desktopProvider(input.expectedProvider)
+      })}
   }
   if (type === 'message') {
     return {type, projectId: readId(input.projectId, '项目编号'),
@@ -917,6 +921,18 @@ export function openWorkbench(home: string, initialProjectPath = repoPath) {
     if (action.type === 'setStatus') {
       const {threadId, status} = action
       const thread = requireThread(projectId, threadId)
+      // The list confirms a particular binding. Recheck under the write lock
+      // before closing can detach a resident and withdraw queued messages.
+      if (action.expectedSessionId!==undefined) {
+        const bound=findChild.get(threadId)
+        if ((bound?.sessionId??null)!==action.expectedSessionId || bound?.provider!==action.expectedProvider)
+          throw new WorkbenchError(409,'会话绑定已变化，请重新核对。')
+        if (status==='done' && (pending.all().some(d=>d.threadId===threadId) ||
+            db.prepare(`SELECT 1 FROM project_tasks t LEFT JOIN task_attempts a
+              ON a.task_id=t.id AND a.attempt=t.attempt AND a.version=t.version
+              WHERE t.thread_id=? AND a.verdict IS NOT 'accepted' LIMIT 1`).get(threadId)))
+          throw new WorkbenchError(409,'会话仍有待处理消息或未验收任务。')
+      }
       if (thread.status === status) return {id: threadId, changed: false}
       db.prepare('UPDATE threads SET status = ? WHERE id = ?').run(status, threadId)
       record(projectId, threadId, status === 'done' ? 'done' : 'reopened', thread.title)

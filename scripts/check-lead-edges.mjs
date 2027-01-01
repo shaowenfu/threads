@@ -1,5 +1,6 @@
 // Chromium and a temporary workbench only. Model responses and CLI members are synthetic.
 import assert from 'node:assert/strict'
+import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdirSync,mkdtempSync,rmSync} from 'node:fs'
@@ -155,14 +156,18 @@ try {
   const click=selector=>page.locator(selector).first().click()
   const main=page.locator('#write textarea')
   const send=async text=>{
+    await closeDispatches(page)
     await main.fill(text)
     await page.getByRole('button',{name:'发送给 Coordinator',exact:true}).click()
   }
   const order=(p,key)=>p.coordination.orders.findLast(row=>row.key===key)
   const turn=(p,text)=>p.coordination.turns.find(row=>row.input===text)
-  const card=id=>page.locator('.lead-task[data-order="'+id+'"]')
-  const record=id=>page.locator('#timeline .lead-record[data-entry="turn-'+id+'"]')
-  const command=(container,type)=>container.locator('[data-action="lead-'+type+'"]').click()
+  const card=id=>page.locator('#brief-orders .lead-task[data-order="'+id+'"]')
+  const record=id=>page.locator('#brief-orders .lead-record[data-entry="turn-'+id+'"]')
+  const command=async (container,type)=>{
+    await openDispatches(page)
+    await container.locator('[data-action="lead-'+type+'"]').click()
+  }
   const form=page.locator('#dialog-form')
   const submit=async()=>{
     await form.locator('button[type=submit]').click()
@@ -179,6 +184,7 @@ try {
   async function saveAccount(index) {
     await settings.locator('#lead-profile').selectOption({index})
     await settings.locator('#lead-model').selectOption(model)
+    await settings.locator('#lead-policy').selectOption('confirm')
     await settings.locator('[value=claude-cli]').check()
     await settings.locator('[name=consent]').check()
     await settings.locator('[type=submit]').click()
@@ -217,8 +223,10 @@ try {
   await command(record(failed.id),'retryTurn')
   await form.getByText(/成员不会重做任务/u).waitFor()
   await submit()
+  await openDispatches(page)
   await record(failed.id).getByText('已安排重新汇总').waitFor()
   assert.equal(reportCalls.length,1)
+  await closeDispatches(page)
   await click('[data-action=lead-resume]')
   const first=await until('single member result',p=>order(p,'check').status==='review' &&
     p.coordination.turns.some(t=>t.status==='completed' && t.events.some(e=>e.messageId===order(p,'check').messageId)))
@@ -228,10 +236,10 @@ try {
   assert.equal(order(first,'stop').status,'suggested')
   const report=first.messages.find(m=>m.id==='report-'+delivered.messageId)
   assert.equal(report.text,original)
-  const trace=page.locator('#timeline .lead-trace[data-child="'+delivered.threadId+'"][data-entry="'+report.exchange.messageId+'"]')
+  await openDispatches(page)
+  const trace=page.locator('#brief-orders .lead-trace[data-child="'+delivered.threadId+'"][data-entry="'+report.exchange.messageId+'"]')
   await trace.last().click()
   const evidence=page.locator('#workers .timeline > [data-entry="'+report.exchange.messageId+'"]')
-  await evidence.locator('.exchange-toggle').click()
   await evidence.getByText(original,{exact:true}).waitFor()
 
   await command(card(check.id),'review')
@@ -302,10 +310,14 @@ try {
   assert.equal(resumed.lead.conversation,stopped.lead.conversation)
 
   const oldLetter='仅在旧会话显示的本地成员来信。'
-  const oldMail=page.locator('#timeline .exchange-entry[data-entry="'+(await mail(oldLetter)).messageId+'"]')
-  const oldReport=page.locator('#timeline .exchange-entry[data-entry="report-'+proof.messageId+'"]')
+  const oldMailSelector='.exchange-entry[data-entry="'+(await mail(oldLetter)).messageId+'"]'
+  const oldReportSelector='.exchange-entry[data-entry="report-'+proof.messageId+'"]'
+  const oldMail=page.locator('#brief-orders '+oldMailSelector)
+  const oldReport=page.locator('#brief-orders '+oldReportSelector)
+  await openDispatches(page)
   await oldMail.waitFor()
   await oldReport.waitFor()
+  await closeDispatches(page)
   await click('[data-action=lead-setup]')
   await connect('sk-or-only-fixture-two')
   await saveAccount(2)
@@ -318,23 +330,31 @@ try {
   const visibleIds=()=>promptRows.evaluateAll(rows=>rows.map(row=>row.dataset.entry))
   await promptRows.first().waitFor()
   assert.deepEqual(await visibleIds(),['user-'+turn(switched,newContext).id])
-  assert.equal(await oldMail.count(),0)
-  assert.equal(await oldReport.count(),0)
+  assert.equal(await page.locator('#timeline '+oldMailSelector).count(),0)
+  assert.equal(await page.locator('#timeline '+oldReportSelector).count(),0)
   assert.ok(!JSON.stringify(prompts.at(-1).input).includes(oldLetter))
-  const newMail=page.locator('#timeline .exchange-entry[data-entry="'+(await mail('仅在新会话显示的本地成员来信。')).messageId+'"]')
+  const newMailSelector='.exchange-entry[data-entry="'+(await mail('仅在新会话显示的本地成员来信。')).messageId+'"]'
+  const newMail=page.locator('#brief-orders '+newMailSelector)
+  await openDispatches(page)
   await newMail.waitFor()
+  await closeDispatches(page)
   await click('[data-action=lead-history]')
   assert.deepEqual(await visibleIds(),entries(switched))
+  assert.equal(await page.locator('#timeline .exchange-entry').count(),0)
+  await openDispatches(page)
   assert.ok(await oldMail.isVisible())
   assert.ok(await oldReport.isVisible())
   assert.ok(await newMail.isVisible())
+  await closeDispatches(page)
   await click('[data-action=lead-history]')
   await page.reload()
   await promptRows.first().waitFor()
   assert.deepEqual(await visibleIds(),['user-'+turn(switched,newContext).id])
-  assert.equal(await oldMail.count(),0)
-  assert.equal(await oldReport.count(),0)
+  assert.equal(await page.locator('#timeline '+oldMailSelector).count(),0)
+  assert.equal(await page.locator('#timeline '+oldReportSelector).count(),0)
+  await openDispatches(page)
   assert.ok(await newMail.isVisible())
+  await closeDispatches(page)
   assert.equal(reportCalls.filter(event=>event.kind==='answered').length,3)
   assert.equal(new Set(reportCalls.filter(event=>event.kind==='answered').map(e=>e.eventId)).size,2)
   assert.ok(reportCalls.every(event=>event.kind!=='notice'))
@@ -373,6 +393,7 @@ try {
   const saved=order(interruptedProject,'already-saved')
   assert.equal(saved.status,'suggested')
   await page.reload()
+  await openDispatches(page)
   await record(source.id).waitFor()
   assert.equal(await record(source.id).locator('[data-action=lead-retryTurn]').count(),0)
   await command(record(source.id),'reconcileTurn')
@@ -384,6 +405,7 @@ try {
   assert.equal(order(reviewed,'already-saved').id,saved.id)
   assert.equal(reviewed.coordination.orders.length,interruptedProject.coordination.orders.length)
   assert.equal(launches.length,started)
+  await openDispatches(page)
   await record(source.id).getByText('已安排只读核对').waitFor()
   await command(card(saved.id),'cancel')
   await until('old suggestion discarded',p=>order(p,'already-saved').status==='withdrawn')

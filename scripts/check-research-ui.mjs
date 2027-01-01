@@ -1,5 +1,6 @@
 // Real workbench and browser, using a synthetic Git repository and offline model and member fixtures.
 import assert from 'node:assert/strict'
+import {openDispatches} from './check-dispatch-panel.mjs'
 import {execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
@@ -140,7 +141,7 @@ try {
 
   const worker=page.locator('#workers')
   const confirmation=page.getByRole('dialog',{name:'确认派发',exact:true})
-  const card=index=>page.locator('.lead-task').filter({hasText:jobs[index].title})
+  const card=index=>page.locator('#brief-orders .lead-task').filter({hasText:jobs[index].title})
   const state=async()=> (await (await fetch(origin+'/api/state')).json()).projects.find(p=>p.name===name)
   async function image(label) {
     if(shots) await page.screenshot({path:join(shots,'research-'+label+'.png')})
@@ -156,11 +157,13 @@ try {
     const input=page.locator('#write textarea')
     await input.fill(questions[index])
     await input.press('Enter')
+    await openDispatches(page)
     await card(index).locator('[data-status=suggested]').waitFor()
     assert.equal(approvals.length,index)
     assert.equal(launches.length,index,'Research must wait even when text jobs can auto-dispatch')
   }
   async function openConfirmation(index) {
+    await openDispatches(page)
     await card(index).getByRole('button',{name:'启动',exact:true}).click()
     await confirmation.waitFor()
     for(const label of ['只读查看已提交的 Git 快照','不含未提交改动和本地依赖','不运行项目测试','续问沿用原提交']) {
@@ -172,11 +175,13 @@ try {
   async function confirmResearch(index) {
     await confirmation.getByRole('button',{name:'确认派发',exact:true}).click()
     await confirmation.waitFor({state:'hidden'})
+    await openDispatches(page)
     await card(index).locator('[data-status=review]').waitFor()
     assert.equal(approvals.length,index+1)
     assert.equal(launches.length,index+1)
   }
   async function openMember(index) {
+    await openDispatches(page)
     await card(index).getByRole('button',{name:/进入成员对话/u}).click()
     const label=worker.locator('.cli-execution')
     await label.filter({hasText:'只读调研'}).waitFor()
@@ -252,6 +257,7 @@ try {
   await checkFit(worker,'Research member pane')
   await image('citations-narrow')
   await page.reload()
+  await page.locator('#breadcrumb [data-action=edit]').waitFor()
   if(!await worker.locator('.cli-execution').isVisible()) await openMember(1)
   await checkCitations()
   assert.deepEqual(external,[])

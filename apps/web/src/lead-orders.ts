@@ -9,7 +9,8 @@ import {retryInstructions} from './project-brief.ts'
 import {readText,WorkbenchError} from './workbench-store.ts'
 import {workProgress} from './lead-progress.ts'
 import {readRunEvidence,readSharedSource,referenceSummary} from './lead-evidence.ts'
-import {autoText,type ProjectInfo} from './lead-background.ts'
+import {memberLifecycle} from './member-lifecycle.ts'
+import {autoText,hasMaterial,type ProjectInfo} from './lead-background.ts'
 import type {projectGuides} from './lead-guides.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
 import {residentAlias,residentBinding} from './lead-residents.ts'
@@ -196,7 +197,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       spec={...job,targetSession:binding.sessionId,targetName}
     }
     add.run(id,turnId,lead.conversation,job.key,(prior?.revision??0)+1,JSON.stringify(spec),prior?.priority??job.priority,
-      auto && job.mode!=='desktop' && job.mode!=='research'?'queued':'suggested',retry,now,now)
+      auto && job.mode!=='desktop' && (job.mode!=='research'||!prior)?'queued':'suggested',retry,now,now)
     guides.trackOrder(lead,id)
     return byId(id)!
   }
@@ -215,7 +216,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
   }
   const poolFor=(lead:Lead,redact:ModelText)=>members(lead)
     .filter(r=>r.status==='open' && (r.mode==='desktop'||lead.agents.includes(r.agent as AgentId)))
-    .map(r=>({...r,title:isResidentAgent(r.agent)?residentAlias(r.agent,String(r.id)):redact(String(r.title))}))
+    .map(r=>({...r,id:r.id,title:isResidentAgent(r.agent)?residentAlias(r.agent,String(r.id)):redact(String(r.title))}))
   function inspect(lead:Lead,key?:string,expectedId?:string,scope:'tasks'|'members'='tasks',before?:string,
       field?:InspectField,offset=0) {
     const redact=modelFilter(lead)
@@ -312,6 +313,49 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       ...(typeof report==='string'?{excerpt:excerpt('report',report,1500)}:{}),
       ...(truncatedFields.length?{truncatedFields}:{})}
   }
+  const lifecycle=memberLifecycle(db)
+  const currentGrant=db.prepare(`SELECT 1 FROM lead_settings s JOIN lead_control c ON c.project_id=s.project_id
+    WHERE s.project_id=? AND s.owner=? AND s.conversation=? AND s.version=? AND c.role='member'`)
+  const granted=(lead:Lead)=>!!currentGrant.get(lead.projectId,lead.owner,lead.conversation,lead.version)
+  const held=db.prepare('SELECT 1 FROM lead_work_pauses WHERE conversation=?')
+  const paused=db.prepare('SELECT 1 FROM lead_pauses WHERE conversation=?')
+  function canArchive(lead:Lead,row:Order,manual=false) {
+    if(!row.threadId || row.archived || row.job.mode==='desktop' || !row.confirmed || row.stale ||
+        row.delivery!=='answered' || row.verdict!=='accepted' || row.basisChanged || row.cancelling ||
+        row.checkedGuide!==guides.current(lead).version || lifecycle.read(row.threadId).lifecycle!=='idle') return false
+    // Include work started outside lead_orders, including a revised task
+    // whose previous attempt was accepted under an older version.
+    if(db.prepare(`SELECT 1 FROM project_tasks t LEFT JOIN task_attempts a
+        ON a.task_id=t.id AND a.attempt=t.attempt AND a.version=t.version
+      WHERE t.thread_id=? AND a.verdict IS NOT 'accepted' LIMIT 1`).get(row.threadId)) return false
+    const related=all.all(lead.projectId).map(unpack).filter(r=>r.threadId===row.threadId || r.job.member===row.threadId)
+    if(related.some(r=>r.id!==row.id && !['accepted','withdrawn','cancelled'].includes(status(r)))) return false
+    const keys=new Set(related.filter(r=>r.conversation===lead.conversation).map(r=>r.key))
+    if(latestOrders.all(lead.conversation).map(unpack).some(r=>r.job.after.some(k=>keys.has(k)) &&
+        (!['accepted','withdrawn','cancelled'].includes(status(r)) || r.basisChanged))) return false
+    // Only a person can decide that a completed private exchange is no
+    // longer useful. Pending and active chats still block via lifecycle.
+    const last=db.prepare(`SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id
+      WHERE m.thread_id=? AND m.project_id=?
+        AND NOT (? AND d.source IS 'member-chat' AND d.delivery IN ('answered','withdrawn'))
+      ORDER BY m.rowid DESC LIMIT 1`).get(row.threadId,lead.projectId,manual?1:0)
+    return last?.id===row.messageId
+  }
+  // Run inside the same write transaction as tool validation or cleanup.
+  function retire(lead:Lead,row:Order,turn:string,reason:string) {
+    if(lead.policy!=='cli' || !row.threadId || row.backgroundRevoked || !allowed(lead,row.job) ||
+        !granted(lead) ||
+        held.get(lead.conversation) || paused.get(lead.conversation) ||
+        !canArchive(lead,row)) return false
+    lifecycle.checkArchive(lead.owner,row.threadId)
+    if(!db.prepare(`INSERT OR IGNORE INTO lead_proposals(id,turn_id,order_id,action,reason,status) VALUES (?,?,?,'archive',?,'executed')`)
+        .run(randomUUID(),turn,row.id,reason).changes) return false
+    db.prepare("UPDATE threads SET status='done' WHERE id=?").run(row.threadId)
+    db.prepare("INSERT INTO messages VALUES (?,?,?,'done',?,?)")
+      .run(randomUUID(),lead.projectId,row.threadId,'已归档 · '+reason,Date.now())
+    effect.run(turn,row.id,'archive')
+    return true
+  }
   const effect=db.prepare('INSERT OR IGNORE INTO lead_effects VALUES(?,?,?)')
   function execute(lead:Lead,turn:string,batch:ToolBatch) {
     return tx(()=>{
@@ -319,7 +363,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         AND t.conversation=s.conversation AND t.owner=s.owner WHERE t.id=? AND t.status='running' AND t.conversation=?
         AND s.version=? AND NOT EXISTS(SELECT 1 FROM lead_clarifications c WHERE c.turn_id=t.id)
         AND NOT EXISTS(SELECT 1 FROM lead_work_pauses h WHERE h.conversation=t.conversation)`).get(turn,lead.conversation,lead.version)
-      if(!state || (state.origin!=='user' && batch.some(c=>c.command.type!=='inspect'))) invalid()
+      if(!state || !granted(lead) || paused.get(lead.conversation) || (state.origin!=='user' && batch.some(c=>c.command.type!=='inspect'))) invalid()
       const pending=new Map<string,Assignment>()
       for(const {command:c} of batch) if(c.type==='dispatch') {
         const prior=pending.get(c.job.key)??byKey(lead,c.job.key)?.job
@@ -345,7 +389,10 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before,c.field,c.offset)
         if(c.type==='dispatch') {
           const job=c.job
-          const auto=autoText(lead) && job.mode==='review' && !job.context && !job.requireApproval
+          const inheritedTest=job.mode==='workspace' && job.member &&
+            members(lead).find(m=>m.id===job.member)?.projectTest
+          const auto=!inheritedTest && autoText(lead) && !job.context && !job.requireApproval && !job.projectTest &&
+            (job.mode==='review' || (lead.policy==='cli' && !hasMaterial(lead.background) && job.mode!=='desktop'))
           const row=byKey(lead,job.key)??create(lead,turn,job,auto)
           effect.run(turn,row.id,c.type)
           return summary(row,redact)
@@ -353,6 +400,15 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         const row=byKey(lead,c.key)??invalid()
         if(row.job.mode==='desktop' && (c.type==='archive' ||
             !['suggested','queued','scheduled'].includes(status(row)))) return invalid()
+        if(c.type==='archive' && lead.policy==='cli' &&
+            !batch.some(({command:a})=>a.type==='archive' && a.key===c.key && a.requireApproval)) {
+          if(row.archived) return {key:c.key,action:c.type,status:'archived'}
+          if(db.prepare("SELECT 1 FROM lead_proposals WHERE order_id=? AND action='archive' AND status='suggested'").get(row.id))
+            return {key:c.key,action:c.type,status:'suggested'}
+          if([...pending.values()].some(j=>j.member===row.threadId || j.after.includes(row.key)) ||
+              !retire(lead,row,turn,c.reason)) return {key:c.key,action:c.type,status:'blocked',reason:'请检查验收、权限、依赖和成员状态。'}
+          return {key:c.key,action:c.type,status:'archived'}
+        }
         db.prepare(`INSERT OR IGNORE INTO lead_proposals(id,turn_id,order_id,action,reason) VALUES (?,?,?,?,?)`)
           .run(randomUUID(),turn,row.id,c.type,c.reason)
         effect.run(turn,row.id,c.type)
@@ -366,6 +422,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     const tasks=latestOrders.all(lead.conversation).map(unpack)
     const redact=modelFilter(lead)
     const pool=poolFor(lead,redact)
+    const visibleMembers=new Set(pool.map(m=>m.id))
     const pinned=guides.current(lead)
     const progress=workProgress(tasks.map(row=>({...row,status:status(row)})),pinned.version)
     // Carry a small, versioned index beyond the dialogue window. Reuse
@@ -389,14 +446,19 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       ...(pinned.version?{pinned:{...pinned,source:'user'}}:{}),
       work:{total:progress.total,accepted:progress.accepted,attention:progress.attention,active:progress.active,
         waiting:progress.waiting,closed:progress.closed,next:progress.next},
-      dispatch:autoText(lead)?'文本自动，调研、资料及工作区须确认':'等待逐项或一键确认',
+      dispatch:lead.policy==='cli' && !hasMaterial(lead.background)
+        ?'CLI 自动排队，可直接归档。附件、项目测试和桌面须确认'
+        :autoText(lead)?'文本自动，调研、资料及工作区须确认':'等待逐项或一键确认',
+      archive:lead.policy==='cli'?'已验收且空闲可归档':'仅提议',
       agents:agents(lead),limits:{maxParallel:lead.maxParallel,capacity:96},
       capabilities:'CLI 支持独立会话，区分文本评审、已提交快照的只读调研与开发副本。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
         (lead.shareDetails?'可按需用 field 分页核对当前派单的要求、回报原文和 evidence 执行依据。':'只允许使用摘录，不可用 field 读取原文。')+
         (lead.shareSources?'可用 context 查已授权且版本有效的派单资料。':''),
-      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.backgroundRevoked?'[原背景已撤回]':redact(r.job.title).slice(0,80),status:status(r),member:r.threadId,after:r.job.after,
+      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.backgroundRevoked?'[原背景已撤回]':redact(r.job.title).slice(0,80),status:status(r),after:r.job.after,
+        member:r.threadId??(!r.backgroundRevoked && r.job.member && visibleMembers.has(r.job.member)?r.job.member:undefined),
+        ...(!r.backgroundRevoked && allowed(lead,r.job,r.targetSession)?{agent:r.job.agent,mode:r.job.mode}:{}),
         ...(r.basisChanged?{basisChanged:true}:{}),
         ...(r.checkedGuide!==pinned.version?{checkAgainst:pinned.version,basedOn:r.checkedGuide}:{})})),
       members:pool.slice(0,32).map(m=>({...m,title:String(m.title).slice(0,64)}))
@@ -500,7 +562,6 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     clearInputs.run(id)
     for(const entry of graph.records) attach.run(id,entry.id)
   }
-  const held=db.prepare('SELECT 1 FROM lead_work_pauses WHERE conversation=?')
   function canDeliver(lead:Lead|undefined,messageId:string,online?:(lead:Lead)=>boolean) {
     const id=scheduled.get(messageId)?.id
     if(!id) return true
@@ -508,7 +569,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     return !!(lead?.active && online?.(lead) && row && row.conversation===lead.conversation && row.owner===lead.owner &&
       row.delivery==='scheduled' && !row.stale && row.checkedGuide===guides.current(lead).version && allowed(lead,row.job,row.targetSession) &&
       !held.get(lead.conversation) && !row.basisChanged && !inputs(lead,row.job,row.checkedGuide).blocked &&
-      !db.prepare('SELECT 1 FROM lead_pauses WHERE conversation=?').get(lead.conversation) &&
+      !paused.get(lead.conversation) &&
       capacity()(lead,row.job.agent,'default'))
   }
   function failed(row:Order,reason:string) {
@@ -526,8 +587,9 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
         const row=unpack(item)
         const lead=leads.find(l=>l.conversation===row.conversation && l.projectId===row.projectId && l.owner===row.owner)
         const defer=(reason:string)=>{if(mark(row.id,'queued',reason)) changed=true}
-        if(held.get(row.conversation)) {defer('项目已暂停');continue}
-        if(!lead?.active) {defer('等待恢复原主会话');continue}
+        if(held.get(row.conversation) || paused.get(row.conversation)) {defer('项目已暂停');continue}
+        if(!lead?.active) {defer('等待主会话和账号恢复可用');continue}
+        if(!granted(lead)) {defer('等待重新核对派发权限');continue}
         if(row.checkedGuide!==guides.current(lead).version) {
           mark(row.id,'suggested','项目要求已更新，请重新确认。')
           changed=true
@@ -628,15 +690,17 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     unreviewed(lead:Lead) {
       return latestOrders.all(lead.conversation).map(unpack).some(row=>status(row)==='review')
     },
-    canArchive(lead:Lead,row:Order) {
-      const items=all.all(lead.projectId).map(unpack).filter(r=>r.threadId===row.threadId || r.job.member===row.threadId)
-      const last=items.filter(r=>r.messageId).at(-1)
-      if(last?.id!==row.id || items.some(r=>['review','running','suggested','queued','unknown','starting'].includes(status(r)))) return false
-      // A CLI dispatch made outside this planner can also supersede the
-      // selected receipt. Never retire a member under a newer assignment.
-      const latest=db.prepare(`SELECT m.id FROM messages m JOIN coordinator_requests cr ON cr.message_id=m.id
-        WHERE m.thread_id=? AND m.project_id=? ORDER BY m.rowid DESC LIMIT 1`).get(row.threadId,lead.projectId)
-      return latest?.id===row.messageId
+    canArchive,
+    cleanup(lead:Lead,id:string) {
+      if(lead.policy!=='cli') return
+      tx(()=>{
+        const row=byId(id)
+        if(!row?.job.oneShot || row.job.requireApproval || row.retry || row.job.member ||
+            row.job.context || row.job.projectTest || row.privateBasis || row.conversation!==lead.conversation ||
+            db.prepare("SELECT 1 FROM lead_turns WHERE conversation=? AND origin='user' AND status IN ('queued','running')").get(lead.conversation) ||
+            db.prepare("SELECT 1 FROM lead_proposals WHERE order_id=? AND action='archive'").get(id)) return
+        if(retire(lead,row,row.turnId,'一次性任务已验收，无后续派单或待答问题。')) bump(db)
+      })
     },
     updatePriority(lead:Lead,id:string,priority:number) {
       const row=expecting(lead,id)

@@ -631,7 +631,10 @@ dialog .error { color: #df5955 }
 }
 .timeline-latest[hidden] { display: none }
 .timeline-latest svg { width: 19px; height: 19px }
-.member-controls { display: contents }
+.detail-head .line { flex-wrap: wrap; gap: 6px }
+.member-controls { display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0; margin-inline-start: auto }
+.member-controls .cli-choice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
+.member-controls .member-status-action { min-height: 30px; flex-shrink: 0 }
 .edit-thread-binding[hidden], .cli-execution[hidden] { display: none }
 .thread-connection:not(:has(:is(.thread-session-status, .cli-execution, button):not([hidden]))) { display: none }
 
@@ -673,3 +676,13 @@ dialog .error { color: #df5955 }
 .resident-members .repo-list b { display: block; font-weight: 550; color: var(--ink) }
 .resident-members .repo-list small { display: block; font-size: 11px; color: var(--low); white-space: normal; overflow-wrap: anywhere }
 .resident-members [hidden] { display: none }
+
+.member-list-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 4px }
+.member-list-item + .member-list-item { border-top: 1px solid var(--line) }
+.member-list-item .thread-row { min-width: 0; overflow: hidden }
+.member-status-action { min-height: 36px; white-space: nowrap; padding-inline: 10px }
+.member-status-action:focus-visible { outline: 2px solid currentColor; outline-offset: 1px }
+.member-status-reason { grid-column: 1 / -1; display: block; padding: 0 10px 8px; overflow-wrap: anywhere; font-size: 12px }
+@media (max-width: 900px) {
+  .member-status-action { min-height: 44px }
+}

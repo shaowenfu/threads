@@ -257,7 +257,9 @@ try {
   project.threads[1].lifecycle = 'waiting_user'
   project.threads[1].lifecycleReason = '等待用户检查接入'
   await refresh()
-  await workers.getByText('等待用户检查接入',{exact:true}).waitFor()
+  await workers.locator('.member-reason').filter({hasText:/^等待用户检查接入$/u}).waitFor()
+  assert.equal(await workers.locator('.member-controls [data-action=member-status]').isDisabled(),true)
+  assert.equal(await workers.getByText('等待用户检查接入',{exact:true}).count(),1)
   assert.ok(Math.abs(await offset(child,'desktop-8')-desktopOffset)<2)
   assert.equal(await childComposer.inputValue(),'右栏草稿')
   assert.equal(await childComposer.evaluate(el=>document.activeElement===el),true)

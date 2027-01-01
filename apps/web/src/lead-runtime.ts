@@ -205,8 +205,10 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const common={requestId,coordinatorId:lead.owner}
       if(p.type==='review' || p.type==='revise') {
         if(p.messageId!==row.messageId || p.taskVersion!==row.version || !row.taskId) return conflict('任务版本或执行轮次已更新。')
-        return store.brief.decide(p.type,{...common,taskId:row.taskId,version:row.version,messageId:row.messageId,
+        const decision=store.brief.decide(p.type,{...common,taskId:row.taskId,version:row.version,messageId:row.messageId,
           text:p.text,verdict:p.verdict})
+        if(p.type==='review' && p.verdict==='accept') orders.cleanup(lead,row.id)
+        return decision
       }
       if(p.type==='resolve' && row.state==='unknown' && p.confirm===true) {
         return data.transact(requestId,p,()=>orders.resolve(lead,row.id))
@@ -216,11 +218,12 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         if(p.type==='resolve' && p.confirm===true) return data.transact(requestId,p,()=>orders.closeResident(row,true))
         return conflict('请在原客户端管理常驻成员。')
       }
-      if(p.type==='archive' && (!row.verdict || row.stale || row.delivery!=='answered' || !orders.canArchive(lead,row))) {
+      if(p.type==='archive' && (!row.verdict || row.stale || row.delivery!=='answered' || !orders.canArchive(lead,row,p.confirm===true))) {
         return conflict('先核对该次交付，再归档成员。')
       }
       if(p.type!=='state' && p.confirm!==true) return conflict('请确认对当前成员执行此操作。')
       const result=cli.request(String(p.type),{...common,threadId:row.threadId,messageId:row.messageId,state:p.state,reason:p.reason})
+      if(p.type==='state' && p.state==='idle') orders.cleanup(lead,row.id)
       if(p.type==='archive') orders.fulfilled(row.id,'archive')
       return result
     }

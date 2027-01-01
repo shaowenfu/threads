@@ -1,5 +1,6 @@
 // Offline Chromium check for resident dispatch cards. All requests are intercepted.
 import assert from 'node:assert/strict'
+import {openDispatches} from './check-dispatch-panel.mjs'
 import {readFile} from 'node:fs/promises'
 import {after,before,test} from 'node:test'
 
@@ -101,7 +102,8 @@ async function fixture(t,orders,{threads=[codex,gravity],proposals=[],messages=[
     return route.fulfill({contentType:type,body:await readFile(new URL('../apps/web/src/'+file,import.meta.url))})
   })
   await page.goto(origin)
-  const card=id=>page.locator('[data-order="'+id+'"]')
+  await openDispatches(page)
+  const card=id=>page.locator('#brief-orders [data-order="'+id+'"]')
   const dialog=page.getByRole('dialog')
   async function refresh() {
     state.version++
@@ -111,6 +113,7 @@ async function fixture(t,orders,{threads=[codex,gravity],proposals=[],messages=[
   return {page,card,dialog,actions,project,refresh,submit:async name=>{
     await dialog.getByRole('button',{name,exact:true}).click()
     await dialog.waitFor({state:'hidden'})
+    await openDispatches(page)
   }}
 }
 
@@ -243,9 +246,10 @@ test('desktop report evidence highlights the original reply even without a mirro
   const reportEvents=rows.map(row=>({kind:'answered',eventId:'event-'+row.id,messageId:row.messageId,orderId:row.id,
     threadId:row.threadId,taskKey:row.key}))
   const {page,actions}=await fixture(t,rows,{threads:[reused,gravity],messages,reportEvents})
-  const report=page.locator('[data-entry="turn-report-turn"]')
+  const report=page.locator('#brief-orders [data-entry="turn-report-turn"]')
   const log=page.locator('#workers .timeline')
   for(const row of rows) {
+    await openDispatches(page)
     const link=report.getByRole('button',{name:row.job.title+' ↗',exact:true})
     await link.locator('..').getByText(new RegExp(row.targetName,'u')).waitFor()
     assert.equal(await link.getAttribute('data-entry'),row.replyId)
@@ -272,9 +276,10 @@ test('review displays second-version requirements for desktop and CLI without sh
   for(const row of [cli,fromBrief,missing]) row.job.mode='review'
   const messages=[{id:cli.messageId,threadId:claude.id,provider:claude.provider,kind:'prompt',text:cliText,createdAt:at}]
   const tasks=[briefTask(fromBrief,{title:'合成简报任务',requirement:briefText})]
-  const {card,dialog,actions}=await fixture(t,[desktop,cli,fromBrief,missing],{threads:[codex,claude],messages,tasks})
+  const {page,card,dialog,actions}=await fixture(t,[desktop,cli,fromBrief,missing],{threads:[codex,claude],messages,tasks})
   for(const [row,text] of [[desktop,desktopText],[cli,cliText],[fromBrief,briefText],
     [missing,'暂无本次派单的要求，请在项目简报核对。']]) {
+    await openDispatches(page)
     await card(row.id).getByRole('button',{name:'核验交付'}).click()
     await dialog.getByText('本次派单要求 · 第 2 版',{exact:true}).waitFor()
     assert.equal(await dialog.locator('details[open] .lead-original').textContent(),text)

@@ -11,7 +11,7 @@ export function isResidentAgent(agent:unknown):agent is ResidentAgentId {
 export type Assignment={
   key:string;title:string;agent:AgentId;mode:'review'|'research'|'workspace'|'desktop'
   goal:string;scope:string;deliverable:string;acceptance:string
-  projectTest?:'node'|'npm';requireApproval?:boolean
+  projectTest?:'node'|'npm';requireApproval?:boolean;oneShot?:boolean
   priority:number;after:string[];member?:string;model?:string;effort?:string
   context?:{name:string;version:number}
 }
@@ -20,7 +20,7 @@ export type InspectField=typeof inspectFields[number]
 export type Command=
   | {type:'dispatch';job:Assignment}
   | {type:'inspect';key?:string;scope?:'tasks'|'members';before?:string;field?:InspectField;offset?:number}
-  | {type:'cancel'|'archive';key:string;reason:string}
+  | {type:'cancel'|'archive';key:string;reason:string;requireApproval?:boolean}
 
 const string=(maxLength:number,description?:string)=>({type:'string',minLength:1,maxLength,description})
 const key={...string(64),pattern:'^[A-Za-z0-9][A-Za-z0-9._-]*$'}
@@ -34,21 +34,24 @@ const inspect:ToolSpec={
 }
 const tools:ToolSpec[]=[
   inspect,
-  {name:'dispatch',description:'生成一张可启动的任务卡，同一轮可并列调用多次。使用全新且稳定的 key，重复同一项沿用原 key。新建成员或以 member 续接。等待确认或排队都不代表正在执行。',
+  {name:'dispatch',description:'生成一张可启动的任务卡，同一轮可并列调用多次。使用全新且稳定的 key，重复同一项沿用原 key。新 key 可续接原 member。合并同目标小改动，追问和连续开发优先指定原 member，忙时排队。仅独立并行、需隔离、明确指定或原成员不适用才新建。授权内自动排队。等待确认或排队都不代表正在执行。',
     inputSchema:schema({
       key,title:string(100),agent:{type:'string',enum:agentIds},mode:{type:'string',enum:['review','research','workspace']},
       goal:string(4000),scope:string(2000,'工作边界、允许触及的文件和禁止项'),deliverable:string(1200),acceptance:string(1600),
       priority:{type:'integer',minimum:0,maximum:3,description:'默认 1，较大者优先'},
+      oneShot:{type:'boolean',description:'仅新建、独立、无需续接的 CLI 任务设 true。人工验收后可自动归档。'},
       requireApproval:{type:'boolean',description:'用户想先看任务建议、暂不启动时设为 true。只能额外要求确认，不能取消项目的确认要求。'},
       after:{type:'array',maxItems:12,uniqueItems:true,items:key,description:'依赖的任务 key，验收通过后才派发'},
-      member:string(36,'同项目原成员编号，续接时保持 Agent、工作范围和成员设置不变'),
+      member:string(36,'从 tasks.member 或 inspect 获取，即使 busy 也可续接，保持 Agent、工作范围和成员设置不变'),
       model:string(128,'仅创建时可指定'),effort:string(24,'仅创建时可指定'),
       projectTest:{type:'string',enum:['node','npm'],description:'仅新建 workspace 可指定。获批后在独立环境分别重跑基线及候选的 node --test 或 npm test。'},
       context:schema({name:string(80),version:{type:'integer',minimum:1}})
     },['key','title','agent','mode','goal','scope','deliverable','acceptance'])},
   ...(['cancel','archive'] as const).map(name=>({name,description:name==='cancel'?
-    '提交停止或撤回指定任务的建议，用户确认后执行。':'建议归档任务对应的空闲成员，须用户确认。平时保留以便复用。',
-    inputSchema:schema({key,reason:string(300)})}))
+    '提交停止或撤回指定任务的建议，用户确认后执行。':'CLI 自动策略下直接归档已验收且无需复用的空闲成员，说明原因。其他策略只提议。',
+    inputSchema:schema({key,reason:string(300),...(name==='archive'?{
+      requireApproval:{type:'boolean',description:'用户要求先确认时设为 true，只创建归档建议。'}
+    }:{})},['key','reason'])}))
 ]
 export function coordinatorTools(readOnly:boolean,agents:readonly AgentId[]=cliAgentIds):ToolSpec[] {
   if(readOnly) return [inspect]
@@ -84,7 +87,7 @@ function number(v:unknown,min:number,max:number) {
   return typeof v==='number' && Number.isSafeInteger(v) && v>=min && v<=max?v:reject()
 }
 export function readJob(value:unknown):Assignment {
-  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest','requireApproval'])
+  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest','requireApproval','oneShot'])
   const key=id(v.key)
   if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='research' && v.mode!=='workspace' && v.mode!=='desktop')) reject()
   if ((v.mode==='desktop')!==isResidentAgent(v.agent)) reject()
@@ -96,6 +99,11 @@ export function readJob(value:unknown):Assignment {
   const job:Assignment={key,title:text(v.title,100),agent:v.agent as AgentId,mode:v.mode,
     goal:text(v.goal,4000),scope:text(v.scope,2000),deliverable:text(v.deliverable,1200),acceptance:text(v.acceptance,1600),
     priority:v.priority===undefined?1:number(v.priority,0,3),after:deps.sort()}
+  if(v.oneShot!==undefined && typeof v.oneShot!=='boolean') reject()
+  if(v.oneShot===true) {
+    if(v.member || deps.length || job.mode==='desktop') reject()
+    job.oneShot=true
+  }
   if(v.requireApproval!==undefined && typeof v.requireApproval!=='boolean') reject()
   if(v.requireApproval===true) job.requireApproval=true
   if(v.member!==undefined) {
@@ -152,8 +160,9 @@ export function parseCommand(call:ToolCall,readOnly:boolean):Command {
   if(readOnly) reject()
   if(call.name==='dispatch') return {type:'dispatch',job:readJob(value)}
   if(call.name==='cancel'||call.name==='archive') {
-    const v=object(value,['key','reason'])
-    return {type:call.name,key:id(v.key),reason:text(v.reason,300)}
+    const v=object(value,call.name==='archive'?['key','reason','requireApproval']:['key','reason'])
+    if(v.requireApproval!==undefined && typeof v.requireApproval!=='boolean') reject()
+    return {type:call.name,key:id(v.key),reason:text(v.reason,300),...(v.requireApproval?{requireApproval:true}:{})}
   }
   return reject()
 }

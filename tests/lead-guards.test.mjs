@@ -1,6 +1,12 @@
+import {memberOperation,memberButton,submitMemberOperation} from '../apps/web/src/projects.js'
+import {Worker} from 'node:worker_threads'
+import {once} from 'node:events'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
+import {setTimeout as delay} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
-import {mkdtempSync,rmSync} from 'node:fs'
+import {mkdtempSync,rmSync,mkdirSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {DatabaseSync} from 'node:sqlite'
@@ -28,7 +34,7 @@ test('project settings retain explicit floating model IDs and reject malformed a
 
 // Use a real scheduler and reopen the same private database on restart. Only
 // the two account identities, model responses and member processes are fake.
-function fixture(t,options={}) {
+function fixture(t,{temporaryRepo=false,...options}={}) {
   const home=mkdtempSync(join(tmpdir(),'threads-lead-guards-'))
   const profileId=randomUUID(),other=randomUUID()
   const config={provider,profileId,model:'test',effort:'default',maxParallel:1,policy:'auto',
@@ -123,9 +129,14 @@ function fixture(t,options={}) {
     return row
   }
   const accept=row=>action('review',{...ids(row),verdict:'accept',text:'Finding verified.'})
+  if(temporaryRepo) {
+    const path=join(home,'fixture')
+    mkdirSync(path)
+    direct('editProject',{path,name:'Fixture'})
+  }
   configure()
   return {action,configure,direct,send,settle,delivered,accept,workers,calls,profileId,other,view,home,
-    get cli(){return cli},get store(){return store},get projectId(){return projectId},
+    drain:()=>cli.drain(),get cli(){return cli},get store(){return store},get projectId(){return projectId},
     claim(d){return store.claim(d,runtime.readyToDispatch)},
     lead:()=>runtime.view(projectId).lead,
     restart(){close();open()},
@@ -1206,4 +1217,220 @@ test('a member question reports the blocker once and private replies never wake 
   assert.doesNotMatch(JSON.stringify(f.calls),/这条内容只给成员|用户的私下回复/u)
   f.accept(complete.orders[0])
   assert.equal(f.view().orders[0].status,'accepted')
+})
+
+test('CLI policy starts isolated research and workspace via the durable scheduler',async t=>{
+  const f=fixture(t,{policy:'cli',temporaryRepo:true})
+  const cwd=f.store.location(f.projectId)
+  assert.ok(cwd.startsWith(f.home+'/'))
+  const git=async(...args)=>(await promisify(execFile)('/usr/bin/git',args,{cwd,encoding:'utf8',
+    env:{PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'}})).stdout.trim()
+  await git('init','-q','--template=')
+  writeFileSync(join(cwd,'sample.js'),'export const sample = 1\n')
+  await git('add','sample.js')
+  await git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','Fixture')
+  const base=await git('rev-parse','HEAD')
+  for(const mode of ['research','workspace']) {
+    f.send(mode,[{...job(mode),mode}])
+    await f.settle()
+    for(let i=0;i<300 && f.workers.at(-1)?.task.execution!==mode;i++) await delay(10)
+    const row=f.view().orders.at(-1)
+    assert.equal(row.status,'running',row.reason||row.error||row.status)
+    const worker=f.workers.at(-1)
+    assert.equal(worker.task.execution,mode)
+    assert.notEqual(worker.task.path,cwd)
+    if(mode==='research') assert.ok(worker.task.text.includes(base.slice(0,12)))
+    worker.finish()
+    for(let i=0;i<300 && f.view().orders.at(-1).status==='running';i++) await delay(10)
+    assert.equal((await f.settle()).orders.at(-1).status,'review')
+  }
+  assert.equal(f.workers.length,2)
+})
+
+test('CLI policy leaves legacy proposals held across upgrade, pause, restart and revocation',async t=>{
+  const f=fixture(t,{policy:'confirm'})
+  f.send('legacy',[job('old')])
+  await f.settle()
+  f.configure({policy:'cli'})
+  f.send('pair',[job('one'),job('two')])
+  assert.deepEqual((await f.settle()).orders.map(r=>r.status),['suggested','running','queued'])
+  holdProject(f)
+  f.workers[0].finish()
+  await f.settle()
+  f.restart()
+  await f.settle()
+  assert.equal(f.workers.length,1)
+  continueProject(f)
+  await Promise.all([f.settle(),f.settle()])
+  assert.equal(f.workers.length,2)
+  f.send('third',[job('three')])
+  await f.settle()
+  f.configure({policy:'cli',agents:[]})
+  f.workers[1].finish()
+  const rows=(await f.settle()).orders
+  assert.equal(rows[0].status,'suggested')
+  assert.equal(rows.at(-1).status,'failed')
+  assert.equal(f.workers.length,2)
+})
+
+test('CLI policy concurrent SQLite claim has one winner and restart preserves the uncertain receipt',async t=>{
+  const f=fixture(t,{policy:'cli'})
+  f.send('pair',[job('working'),job('next')])
+  const queued=(await f.settle()).orders[1]
+  assert.equal(queued.status,'queued')
+  f.connect(false)
+  f.workers[0].finish()
+  await f.settle()
+  const moduleURL=new URL('../apps/web/src/workbench-store.ts',import.meta.url)
+  const source=`
+    import {parentPort,workerData} from 'node:worker_threads'
+    import {openWorkbench} from '${moduleURL}'
+    const store=openWorkbench(workerData.home)
+    const lead=store.lead.get(workerData.projectId)
+    parentPort.once('message',()=>{
+      const result=store.lead.orders.take([lead])
+      store.close()
+      parentPort.postMessage(result.job?.id)
+    })
+    parentPort.postMessage('ready')
+  `
+  const contenders=[]
+  for(let i=0;i<2;i++) {
+    const worker=new Worker(new URL('data:text/javascript,'+encodeURIComponent(source)),
+      {workerData:{home:f.home,projectId:f.projectId}})
+    t.after(()=>worker.terminate())
+    assert.deepEqual(await once(worker,'message'),['ready'])
+    contenders.push(worker)
+  }
+  const claims=contenders.map(w=>once(w,'message'))
+  for(const worker of contenders) worker.postMessage('claim')
+  assert.deepEqual((await Promise.all(claims)).flat().filter(Boolean),[queued.id])
+  assert.equal(f.view().orders[1].status,'starting')
+  f.restart()
+  f.connect(true)
+  assert.equal((await f.settle()).orders[1].status,'unknown')
+  assert.equal(f.workers.length,1)
+})
+
+test('CLI policy protects a later private chat but allows explicit archive once it finishes',async t=>{
+  const f=fixture(t,{policy:'cli'})
+  f.send('task',[{...job('task'),oneShot:true}])
+  await f.settle()
+  f.workers[0].finish()
+  const row=(await f.settle()).orders[0]
+  const {threadId,sessionId}=f.workers[0].task
+  f.direct('sendMemberChat',{threadId,sessionId,text:'Follow up privately'})
+  const archive=()=>f.action('archive',{...ids(row),confirm:true})
+  conflict(archive)
+  f.drain()
+  assert.equal(f.workers.length,2)
+  conflict(archive)
+  f.workers[1].finish()
+  await f.settle()
+  f.accept(row)
+  assert.equal(f.view().orders[0].archived,0)
+  archive()
+  assert.equal(f.view().orders[0].archived,1)
+})
+
+test('member list uses the exact managed receipt and restores history across restart without automatic cleanup',async t=>{
+  const f=fixture(t,{policy:'auto'})
+  const first=await f.delivered('first')
+  const second=await f.delivered('second')
+  const snapshot=()=>({...f.store.state().projects.find(p=>p.id===f.projectId),lead:f.lead(),coordination:f.view()})
+  const operation=(p=snapshot())=>memberOperation(p,p.threads.find(t=>t.id===first.threadId),true)
+  assert.match(operation().reason,/验收/)
+  f.accept(first)
+  const p=snapshot()
+  assert.match(operation({...p,lead:{...p.lead,active:false}}).reason,/权限/)
+  const op=operation()
+  assert.equal(op.type,'archive',op.reason)
+  assert.equal(op.fields.id,first.id)
+  assert.equal(op.fields.messageId,first.messageId)
+  conflict(()=>f.action(op.type,{...op.fields,messageId:second.messageId}))
+  assert.equal(operation().type,'archive')
+  const requestId=randomUUID()
+  f.action(op.type,{...op.fields,requestId})
+  f.restart()
+  const saved=snapshot()
+  assert.equal(saved.threads.find(t=>t.id===second.threadId).status,'open')
+  const restore=operation(saved)
+  assert.equal(restore.type,'restore')
+  f.action(restore.type,restore.fields)
+  const after=snapshot()
+  assert.equal(operation(after).type,'archive')
+  assert.ok(after.messages.some(m=>m.id===first.messageId))
+  assert.equal(after.messages.filter(m=>m.threadId===first.threadId && m.kind==='done').length,1)
+  assert.equal(f.workers.length,2)
+})
+
+test('member list disables busy sessions and binds the native button to the local thread only',()=>{
+  const thread={id:'one',title:'Example',status:'open'}
+  const op=memberOperation({},thread,false)
+  assert.deepEqual(op.fields,{threadId:'one',status:'done',expectedSessionId:null,expectedProvider:undefined})
+  assert.match(memberButton(thread,op,String),/^<button type="button"[^>]*data-id="one"[^>]*>归档<\/button>$/)
+  assert.equal(memberOperation({},{...thread,status:'done'},false).fields.status,'open')
+  for(const reason of [memberOperation({},thread,false,true),memberOperation({},thread,true),
+    memberOperation({},{...thread,sessionStatus:'active'},false),
+    memberOperation({},{...thread,lifecycle:'waiting_peer'},false)]) {
+    assert.ok(reason.reason)
+    assert.match(memberButton(thread,reason,String),/disabled.*归档.*<small/s)
+  }
+})
+
+test('member list stale archive after automatic cleanup cannot duplicate the archive event',async t=>{
+  const f=fixture(t,{policy:'cli'})
+  f.send('once',[{...job('once'),oneShot:true}])
+  await f.settle()
+  f.workers[0].finish()
+  const row=(await f.settle()).orders[0]
+  f.accept(row)
+  assert.equal(f.view().orders[0].archived,1)
+  conflict(()=>f.action('archive',{...ids(row),confirm:true}))
+  assert.equal(f.store.state().projects[0].messages.filter(m=>m.threadId===row.threadId && m.kind==='done').length,1)
+})
+
+test('member list rejects duplicate or stale submissions and permits retry after failure',async()=>{
+  const t={id:'target',status:'open'}
+  const op=memberOperation({},t,false)
+  const gate=Promise.withResolvers()
+  const calls=[]
+  const send=(type,fields)=>{calls.push([type,fields]);return gate.promise}
+  const first=submitMemberOperation(t.id,op,op,send)
+  await assert.rejects(submitMemberOperation(t.id,op,op,send),/正在处理/)
+  gate.reject(Error('request failed'))
+  await assert.rejects(first,/request failed/)
+  assert.equal(t.status,'open')
+  await assert.rejects(submitMemberOperation(t.id,op,memberOperation({},{...t,status:'done'},false),send),/变化/)
+  assert.deepEqual(calls,[['setStatus',{threadId:t.id,status:'done',expectedSessionId:null,expectedProvider:undefined}]])
+  await submitMemberOperation(t.id,op,op,async()=>{t.status='done'})
+  assert.equal(t.status,'done')
+})
+
+test('member list stale confirmation cannot close a rebound session or withdraw a new private message',t=>{
+  const f=fixture(t)
+  const member=resident(f)
+  const current=()=>f.store.state().projects[0].threads.find(row=>row.id===member.grant.threadId)
+  const op=memberOperation({},current(),false)
+  member.chat('Keep queued')
+  const pending=member.pending().messageId
+  conflict(()=>f.direct(op.type,op.fields))
+  assert.equal(member.pending().messageId,pending)
+  assert.equal(current().status,'open')
+  member.unbind()
+  conflict(()=>f.direct(op.type,op.fields))
+  assert.equal(current().status,'open')
+})
+
+test('member list guarded local archive and restore preserve the target and its history',t=>{
+  const f=fixture(t)
+  const {id}=f.direct('createThread',{title:'Local',text:'Original note'})
+  const current=()=>f.store.state().projects[0].threads.find(thread=>thread.id===id)
+  for(const status of ['done','open']) {
+    const op=memberOperation({},current(),false)
+    f.direct(op.type,op.fields)
+    f.restart()
+    assert.equal(current().status,status)
+    assert.ok(f.store.state().projects[0].messages.some(m=>m.threadId===id && m.text==='Original note'))
+  }
 })

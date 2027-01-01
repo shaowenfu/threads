@@ -1,5 +1,6 @@
 // Node 24 + Chromium. Uses a temporary workbench and synthetic Desktop sockets only.
 import assert from 'node:assert/strict'
+import {openDispatches} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {chmodSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs'
@@ -383,7 +384,8 @@ test('the Coordinator dispatches an approved Antigravity assignment across a sid
   const input=page.locator('#write form[data-lead]:not([data-lead=""]) textarea')
   await input.fill(question)
   await input.press('Enter')
-  await page.locator('.lead-task [data-action=lead-approve]').click()
+  await openDispatches(page)
+  await page.locator('#brief-orders .lead-task [data-action=lead-approve]').click()
   const preview=page.locator('#dialog-form .lead-dispatch-preview')
   await preview.waitFor()
   assert.ok((await preview.innerText()).includes(original.id.slice(-8)))
@@ -417,13 +419,16 @@ test('the Coordinator dispatches an approved Antigravity assignment across a sid
   assert.ok(!JSON.stringify(calls).includes(privateAnswer))
   const done=await f.project(project)
   assert.equal(done.coordination.turns.filter(r=>r.origin==='reports').length,1)
-  const card=page.locator('.lead-task[data-order="'+order.id+'"]')
+  const card=page.locator('#brief-orders .lead-task[data-order="'+order.id+'"]')
+  await openDispatches(page)
   await card.locator('[data-action=lead-review]').click()
   await page.locator('#dialog-form').getByText('成员原始回报').click()
   await page.locator('#dialog-form').getByText(result,{exact:true}).waitFor()
   await page.locator('#dialog-form [name=verdict]').selectOption('accept')
   await page.locator('#dialog-form [name=text]').fill('已复算 126 + 55。')
   await page.locator('#dialog-form button[type=submit]').click()
+  await page.getByRole('dialog',{name:'核验交付'}).waitFor({state:'hidden'})
+  await openDispatches(page)
   await card.getByText('已验收',{exact:true}).waitFor()
   assert.equal(sends.length,2)
 })

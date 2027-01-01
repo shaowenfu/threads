@@ -42,7 +42,7 @@ export function backgroundFields(panel,project,onChange) {
   })
   function update() {
     const policy=panel.closest('form')?.elements.policy?.value??project.lead?.policy
-    auto.hidden=policy!=='auto' || (!checked.size && !note.value.trim())
+    auto.hidden=!['auto','cli'].includes(policy) || (!checked.size && !note.value.trim())
     reference.setCustomValidity(reference.value.trim() && !note.value.trim()?'请先补充说明或摘录。':'')
     if(auto.hidden) allowAuto.checked=false
     if(loading) return

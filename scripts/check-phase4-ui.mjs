@@ -3,6 +3,7 @@
 // start an already signed-in member. It uses a new, empty synthetic project.
 // Add --change-alias to verify a resumed Claude turn with Haiku and low effort.
 import assert from 'node:assert/strict'
+import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
 import {once} from 'node:events'
 import {mkdtempSync,mkdirSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -150,6 +151,7 @@ try {
   await page.waitForFunction(()=>document.querySelector('#lead-profile')?.options.length>1)
   await page.selectOption('#lead-profile',{index:1})
   await page.selectOption('#lead-model',model)
+  await page.selectOption('#lead-policy','confirm')
   await page.check('.lead-setup [value=claude-cli]')
   if(mixed) await page.check('.lead-setup [value=agy-cli]')
   await page.check('.lead-setup [name=consent]')
@@ -157,14 +159,18 @@ try {
   await page.locator('#write form[data-lead]:not([data-lead=""]) textarea').waitFor()
   assert.equal(inbound.length,0)
   await send(main,goal)
+  await openDispatches(page)
   await page.locator('[data-action=lead-all]').waitFor()
   assert.equal(launches.length,0)
   await image('proposals')
   if(progress) {
+    await closeDispatches(page)
     await click('#lead-work .lead-work-control')
     await waitFor(s=>s.coordination.projectPause?.suggestions===2,'project hold')
+    await openDispatches(page)
   }
   await click('[data-action=lead-all]')
+  await closeDispatches(page)
   if(progress) {
     await waitFor(s=>s.coordination.projectPause?.approved===2,'deferred dispatch')
     assert.equal(launches.length,0)
@@ -228,7 +234,8 @@ try {
   }
   assert.ok(all.messages.some(m=>m.source==='member-chat'&&m.kind==='reply'&&m.text.includes('147')))
   await page.getByText(/追加后共\s*147\s*件/u).last().waitFor()
-  const reportsInView=page.locator('#timeline .exchange-entry')
+  await openDispatches(page)
+  const reportsInView=page.locator('#brief-orders .exchange-entry')
   await reportsInView.last().waitFor()
   assert.equal(await reportsInView.count(),2)
   assert.equal(await page.locator('.exchange-entry .exchange-body:visible').count(),0)
@@ -240,18 +247,25 @@ try {
   await page.locator('#dialog-form [name=verdict]').selectOption('accept')
   await page.locator('#dialog-form [name=text]').fill('核对 12 × 12 = 144，验收通过。')
   await click('#dialog-form button[type=submit]')
+  await page.getByRole('dialog',{name:'核验交付'}).waitFor({state:'hidden'})
+  await openDispatches(page)
   await page.locator('[data-action=lead-archive]').first().waitFor()
   await image('review')
   await click('[data-action=lead-archive]')
   await click('#dialog-form button[type=submit]')
+  await page.getByRole('dialog',{name:'归档成员'}).waitFor({state:'hidden'})
+  await openDispatches(page)
   await page.locator('[data-action=lead-restore]').waitFor()
   await page.reload()
+  await openDispatches(page)
   await click('[data-action=lead-restore]')
   await click('#dialog-form button[type=submit]')
+  await page.getByRole('dialog',{name:'恢复成员'}).waitFor({state:'hidden'})
+  await openDispatches(page)
   await page.locator('[data-action=lead-archive]').first().waitFor()
   assert.equal(launches.length,3)
   if(progress) {
-    await click('#lead-work summary')
+    await click('#brief-orders .brief-steps summary')
     await page.locator('.lead-work-steps [data-stage=accepted]').waitFor()
     assert.equal(await page.locator('.lead-work-steps li').count(),2)
     await click('.lead-work-steps [data-stage=attention] [data-action=result]')
@@ -267,6 +281,7 @@ try {
     await page.locator('.lead-work-tally').waitFor()
     await image('progress')
   }
+  await closeDispatches(page)
   assert.deepEqual(decisions,[goal,nextQuestion,'稍后请分别列出依据。'])
   for(const width of [320,390,800,960,1220,1720]) {
     await page.setViewportSize({width,height:830})

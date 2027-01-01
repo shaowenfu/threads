@@ -60,3 +60,7 @@
   .lead-bar .lead-command {font-size:11px}
   .project-mode-inner .lead-indicator {max-width:85px}
 }
+
+.brief-orders-list { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; margin-block:10px 18px }
+.brief-orders-list .lead-original { overflow-wrap:anywhere; max-width:100% }
+.brief-orders-list .lead-task-actions { flex-wrap:wrap }

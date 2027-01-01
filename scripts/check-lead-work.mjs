@@ -9,9 +9,15 @@ const assets=['/style.css','/lead-work.css','/lead-work.js']
 const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/lead-work.css">
 <div id="lead-goals"></div><div id="lead-work"></div>
+<section id="fixture-dispatch" hidden>
+  <details class="brief-steps"><summary>任务进度与依赖</summary>
+    <p class="lead-work-next" hidden></p>
+    <ol class="lead-work-steps" aria-label="任务进度清单"></ol>
+  </details>
+</section>
 <textarea aria-label="右栏私聊">一段独立私聊草稿</textarea>
 <script type="module">
-  import {renderWork} from '/lead-work.js'
+  import {renderBriefSteps,renderWork} from '/lead-work.js'
   const makeStep=(key,status,stage,after=[],blockedBy)=>({id:'id-'+key,key,status,stage,after,blockedBy,turnId:'id-'+key})
   const steps=[
     makeStep('inventory','accepted','accepted'),
@@ -39,6 +45,7 @@ const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
   window.calls=[]
   window.jumps=[]
   const container=document.querySelector('#lead-work')
+  const dispatch=document.querySelector('#fixture-dispatch')
   function render() {
     renderWork(container,selected,async (project,type,data)=>{
       window.calls.push({project:project.id,conversation:project.lead.conversation,type,data})
@@ -54,8 +61,9 @@ const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
       } else throw Error('Unexpected action '+type)
       render()
     })
+    renderBriefSteps(dispatch.firstElementChild,selected)
   }
-  window.choose=(id)=>{selected=projects[id];render()}
+  window.choose=(id)=>{selected=projects[id];dispatch.hidden=true;dispatch.firstElementChild.open=false;render()}
   window.showProgress=()=>{selected.mode='work';render()}
   window.settle=()=>{Object.assign(selected.coordination.projectPause,{stamp:'queue-initial',settling:false,users:4,reports:5});render()}
   window.changePause=()=>{Object.assign(selected.coordination.projectPause,{stamp:'queue-updated',users:6});render()}
@@ -68,6 +76,9 @@ const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
     render()
   }
   container.addEventListener('click',event=>{
+    if(event.target.closest('[data-action=dispatches]')) dispatch.hidden=false
+  })
+  dispatch.addEventListener('click',event=>{
     const jump=event.target.closest('[data-action=result]')
     if(jump) window.jumps.push({id:jump.dataset.id,entry:jump.dataset.entry})
   })
@@ -95,7 +106,12 @@ try {
   const panel=page.getByRole('region',{name:'工作进度',exact:true})
   const progress=panel.getByRole('progressbar',{name:'任务验收进度'})
   const summary=panel.locator('summary')
-  const list=panel.getByRole('list',{name:'任务进度清单'})
+  const dispatch=page.locator('#fixture-dispatch')
+  const list=dispatch.getByRole('list',{name:'任务进度清单'})
+  const showSteps=async()=>{
+    await panel.getByRole('button',{name:'查看派单详情',exact:true}).click()
+    await dispatch.getByText('任务进度与依赖',{exact:true}).click()
+  }
   const pause=panel.getByRole('button',{name:'暂停项目',exact:true})
   const review=panel.getByRole('button',{name:'核对并继续',exact:true})
   const dialog=page.getByRole('dialog',{name:'核对并继续项目'})
@@ -110,7 +126,8 @@ try {
   await summary.focus()
   await summary.press('Enter')
   await panel.getByText('已安排 20 · 需处理 1 · 等待依赖 1 · 已关闭 1',{exact:true}).waitFor()
-  await panel.getByText('下一步 · 复核候选 · 复核前置交付及本次结果',{exact:true}).waitFor()
+  await showSteps()
+  await dispatch.getByText('下一步 · 复核候选 · 复核前置交付及本次结果',{exact:true}).waitFor()
   const invalid=list.locator('[data-step="id-review"]')
   assert.match(await invalid.innerText(),/需处理.*前置交付已变化.*前置样例已修改/su)
   await list.locator('[data-step="id-delivery"]').getByText(/受阻于 复核候选.*依赖 复核候选/u).waitFor()
@@ -188,6 +205,7 @@ try {
   await page.setViewportSize({width:320,height:550})
   assert.equal(await panel.evaluate(el=>el.getBoundingClientRect().width<=innerWidth && el.getBoundingClientRect().height<52),true)
   await summary.click()
+  await showSteps()
   assert.equal(await list.evaluate(el=>el.clientHeight<=110 && el.scrollHeight>el.clientHeight),true)
   await pause.click()
   await page.evaluate(()=>window.settle())

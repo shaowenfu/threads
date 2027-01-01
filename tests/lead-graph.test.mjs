@@ -397,3 +397,136 @@ test('a model can require review of one suggestion but cannot waive project conf
   assert.equal(invalid.error.code,'invalid_tool')
   assert.equal(manual.runs.size,0)
 })
+
+const cliJob=(key,changes={})=>tool('dispatch',{...JSON.parse(job(key).arguments),...changes})
+const retireJob=key=>tool('archive',{key,reason:'No further context needed'})
+
+test('CLI policy cleans up one-shot work only after acceptance and idle, then restores the original session',async t=>{
+  const f=graph(t,{policy:'cli'})
+  const call=cliJob('single',{oneShot:true})
+  await f.submit(call,{...call,callId:randomUUID()})
+  const row=f.order('single')
+  assert.equal(f.runs.size,1)
+  await f.submit(retireJob('single'))
+  assert.equal(f.order('single').status,'running')
+  f.worker('single').finish()
+  await f.settle()
+  await f.submit(retireJob('single'))
+  assert.equal(f.order('single').archived,0)
+  f.action('state',{...ids(row),state:'waiting_user',reason:'Question'})
+  f.review(row)
+  assert.equal(f.order('single').archived,0)
+  f.action('state',{...ids(row),state:'idle'})
+  assert.equal(f.order('single').archived,1)
+  assert.equal(f.view().proposals[0].status,'executed')
+  f.action('restore',{...ids(row),confirm:true})
+  await f.submit(cliJob('reuse',{member:row.threadId}))
+  assert.equal(f.order('reuse').threadId,row.threadId)
+  assert.equal(f.worker('reuse').task.resume,true)
+  assert.equal(f.order('single').status,'accepted')
+})
+
+test('CLI policy preserves context, protects dependencies and lets a same-batch follow win over archive',async t=>{
+  const f=graph(t,{policy:'cli',maxParallel:2})
+  await f.submit(job('keep'),cliJob('once',{oneShot:true}),job('dependent',['keep']))
+  for(const key of ['keep','once']) f.worker(key).finish()
+  await f.settle()
+  for(const key of ['keep','once']) f.review(f.order(key))
+  await f.settle()
+  assert.equal(f.order('once').archived,1)
+  await f.submit(retireJob('keep'))
+  assert.equal(f.order('keep').archived,0)
+  f.worker('dependent').finish()
+  await f.settle()
+  f.review(f.order('dependent'))
+  await f.submit(retireJob('keep'),cliJob('more',{member:f.order('keep').threadId}))
+  assert.equal(f.order('more').status,'running')
+  assert.equal(f.order('keep').archived,0)
+  await f.submit(retireJob('dependent'),retireJob('dependent'))
+  assert.equal(f.order('dependent').archived,1)
+  assert.equal(f.view().proposals.filter(p=>p.orderId===f.order('dependent').id).length,1)
+})
+
+test('CLI policy holds explicit approvals and test grants and rejects foreign agents and members',async t=>{
+  const f=graph(t,{policy:'cli'})
+  await f.submit(cliJob('hold',{requireApproval:true}),cliJob('test',{mode:'workspace',projectTest:'npm'}))
+  await f.submit(cliJob('denied',{agent:'agy-cli'}))
+  await f.submit(cliJob('foreign',{member:randomUUID()}))
+  assert.deepEqual(f.view().orders.map(o=>o.status),['suggested','suggested'])
+  assert.equal(f.runs.size,0)
+})
+
+test('CLI policy cannot override a pending archive confirmation, including after another tool call',async t=>{
+  const f=graph(t,{policy:'cli'})
+  await f.submit(job('keep'))
+  const row=f.order('keep')
+  f.worker('keep').finish()
+  await f.settle()
+  f.review(row)
+  await f.submit(retireJob('keep'),tool('archive',{key:'keep',requireApproval:true,reason:'Ask first'}))
+  await f.submit(retireJob('keep'))
+  assert.equal(f.order('keep').archived,0)
+  assert.deepEqual(f.view().proposals.map(p=>p.status),['suggested'])
+  f.action('archive',{...ids(row),confirm:true})
+  assert.equal(f.order('keep').archived,1)
+})
+
+test('same titles never infer a member and a mismatched follow never opens a replacement',async t=>{
+  const f=graph(t,{policy:'cli',maxParallel:2})
+  const original=cliJob('first',{title:'Shared'})
+  await f.submit(original,cliJob('independent',{title:'Shared'}))
+  const member=f.order('first').threadId
+  assert.ok(member && f.order('independent').threadId)
+  assert.notEqual(f.order('independent').threadId,member)
+  await f.submit({...original,callId:randomUUID()})
+  assert.equal(f.runs.size,2)
+  await f.submit(cliJob('wrong',{mode:'workspace',member}))
+  assert.equal(f.order('wrong'),undefined)
+  assert.equal(f.view().orders.length,2)
+})
+
+test('chat projection keeps concurrent dispatch controls in the brief across streaming, replay and switching',async t=>{
+  globalThis.window={addEventListener(){}}
+  globalThis.document={createElement:()=>({dataset:{},querySelectorAll:()=>[]})}
+  t.after(()=>{delete globalThis.window;delete globalThis.document})
+  const {projectRows,centerRows,coordinationEntry,dispatchAttention}=await import('../apps/web/src/lead.js')
+  const f=graph(t,{policy:'cli',maxParallel:2})
+  await f.submit(job('left'),job('right'),job('queue'),cliJob('held',{requireApproval:true}))
+  f.worker('left').finish()
+  await f.settle()
+  const {turns,orders,proposals}=f.view()
+  const conversation=turns[0].conversation
+  const threads=orders.filter(r=>r.threadId).map(r=>({id:r.threadId,title:r.key}))
+  const project={id:'p',threads,lead:{active:true,conversation},messages:[
+    {id:'report',kind:'report',text:'Delivered',exchange:{kind:'report'}},
+    {id:'legacy',kind:'coordination',text:'Old metadata'},
+    {id:'old',kind:'reply',source:'desktop',text:'Original history'}],
+    coordination:{turns:structuredClone(turns),orders,proposals}}
+  const turn=project.coordination.turns[0]
+  for(const [status,text] of [['running','Streaming'],['completed','Final'],['completed','Final']]) {
+    Object.assign(turn,{status,partial:text,output:status==='completed'?text:null})
+    projectRows(project)
+    for(const history of [false,true]) {
+      const chat=centerRows(project,project.messages,history)
+      assert.ok(chat.every(m=>!m.exchange && m.kind!=='coordination'))
+      assert.equal(chat.filter(m=>m.text===text).length,1)
+      assert.equal(chat.some(m=>m.id==='old'),history)
+      assert.ok(chat.some(m=>m.text===turn.input))
+    }
+    assert.ok(dispatchAttention(project).size>=2)
+    const html=project.dispatchRecords.map(m=>coordinationEntry(m,project).innerHTML).join('')
+    for(const fragment of ['派单详情','进入成员对话','任务与交付','lead-approve','lead-cancel','停止','lead-review'])
+      assert.ok(html.includes(fragment),fragment)
+    assert.equal(project.messages.find(m=>m.id==='report').text,'Delivered')
+    assert.deepEqual(centerRows({lead:{active:true,conversation:'another'}},project.messages,false),[])
+  }
+  // Old snapshots can omit traces and events. Tool-only turns have no chat body.
+  Object.assign(turn,{output:'  ',partial:'',events:undefined,traces:undefined})
+  projectRows(project)
+  assert.ok(!centerRows(project,project.messages,true).some(m=>m.id==='answer-'+turn.id))
+  assert.ok(coordinationEntry(project.dispatchRecords.find(m=>m.turnId===turn.id),project).innerHTML.includes('lead-approve'))
+  project.coordination=null
+  projectRows(project)
+  assert.deepEqual(project.dispatchRecords,[])
+  assert.deepEqual(project.messages.map(m=>m.id),['report','legacy','old'])
+})

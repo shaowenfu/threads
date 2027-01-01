@@ -1,6 +1,7 @@
 // Run with Node 24 and an installed Chromium/Playwright. Add --project-test to run repository tests.
 // Only --live-members starts Claude.
 import assert from 'node:assert/strict'
+import {openDispatches} from './check-dispatch-panel.mjs'
 import {execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
@@ -231,7 +232,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   const main=()=>page.locator('#write textarea')
   const settings=()=>page.locator('.lead-setup')
   const click=selector=>page.locator(selector).first().click()
-  const taskCard=id=>page.locator('.lead-task[data-order="'+id+'"]')
+  const taskCard=id=>page.locator('#brief-orders .lead-task[data-order="'+id+'"]')
   const record=p=>p.coordination.orders.find(o=>o.key==='stock')
   const turn=(p,text)=>p.coordination.turns.find(t=>t.input===text)
   async function send(text) {
@@ -257,6 +258,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   await connect()
   await settings().locator('#lead-profile').selectOption({index:1})
   await settings().locator('#lead-model').selectOption(model)
+  await settings().locator('#lead-policy').selectOption('confirm')
   await settings().locator('[name=maxParallel]').fill('1')
   await settings().locator('[value=claude-cli]').check()
   await settings().locator('[name=consent]').check()
@@ -267,6 +269,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   const {id:orderId}=record(proposed)
   assert.equal(record(proposed).job.projectTest,projectTest?'node':undefined)
   assert.equal(launches.length,0)
+  await openDispatches(page)
   await taskCard(orderId).locator('[data-action=lead-approve]').click()
   const permission=page.getByRole('dialog',{name:'确认派发'})
   await permission.getByText(/隔离副本写文件/u).waitFor()
@@ -310,7 +313,8 @@ Return an empty object for an empty array. Do not modify input, add dependencies
     projectEvidence=workspace.project
   }
   assert.equal(reports.filter(event=>event.messageId===order.messageId && event.kind==='answered').length,1)
-  await page.locator('#timeline .lead-trace[data-child="'+order.threadId+'"]').click()
+  await openDispatches(page)
+  await page.locator('#brief-orders .lead-trace[data-child="'+order.threadId+'"]').click()
   const details=page.locator('#workers .managed-details')
   await details.locator('summary').click()
   await details.getByText(implementationPath,{exact:true}).waitFor()
@@ -357,6 +361,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.equal(launches.length,1)
   assert.equal(record(reconnected).status,'review')
 
+  await openDispatches(page)
   await taskCard(orderId).getByRole('button',{name:/进入成员对话/u}).click()
   const direct=page.getByRole('textbox',{name:'子会话消息'})
   await direct.fill(follow)
@@ -373,6 +378,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   if(projectTest) assert.deepEqual((await readDelivery()).workspace.project,projectEvidence)
   await capture('recovered')
 
+  await openDispatches(page)
   await taskCard(orderId).locator('[data-action=lead-review]').click()
   const review=page.getByRole('dialog',{name:'核验交付'})
   await review.getByText(/验收不会合并文件/u).waitFor()
@@ -385,6 +391,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.equal(record(accepted).messageId,order.messageId)
   await assertSource()
   await page.reload()
+  await openDispatches(page)
   await taskCard(orderId).getByText('已验收',{exact:true}).waitFor()
   await capture('accepted')
   assert.deepEqual(turns,[goal,afterRestart])

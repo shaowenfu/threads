@@ -1,5 +1,6 @@
 // Actual workbench, browser and Responses transport using synthetic local data.
 import assert from 'node:assert/strict'
+import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
@@ -185,13 +186,17 @@ try {
   await editor.waitFor({state:'hidden'})
   assert.equal(calls.length,0)
   await ask(first,{include:background(north),exclude:background(south)})
-  const card=page.locator('.lead-task').filter({hasText:job.title})
+  const card=page.locator('#brief-orders .lead-task').filter({hasText:job.title})
+  await openDispatches(page)
   await card.getByRole('button',{name:'启动',exact:true}).click()
   const approval=page.getByRole('dialog',{name:'确认派发'})
   await approval.getByText('给成员的任务正文').waitFor()
   assert.ok((await approval.textContent()).includes(job.goal))
   await approval.getByRole('button',{name:'确认派发',exact:true}).click()
+  await approval.waitFor({state:'hidden'})
+  await openDispatches(page)
   await card.locator('[data-status=review]').waitFor()
+  await closeDispatches(page)
   await page.locator('#timeline').getByText('已收到合成成员的回报。',{exact:true}).waitFor()
   assert.equal(memberPrompts.length,1)
   assert.ok(memberPrompts[0].includes(job.goal))

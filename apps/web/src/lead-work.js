@@ -50,8 +50,7 @@ function createWork(container,key) {
       </summary>
       <div class="lead-work-detail">
         <p class="lead-work-counts"></p>
-        <p class="lead-work-next" hidden></p>
-        <ol class="lead-work-steps" aria-label="任务进度清单"></ol>
+        <button type="button" class="secondary" data-action="dispatches">查看派单详情</button>
       </div>
     </details>
     <button type="button" class="secondary lead-work-control">暂停项目</button>
@@ -61,8 +60,6 @@ function createWork(container,key) {
   const tally = panel.querySelector('.lead-work-tally')
   const progress = panel.querySelector('progress')
   const totals = panel.querySelector('.lead-work-counts')
-  const next = panel.querySelector('.lead-work-next')
-  const list = panel.querySelector('.lead-work-steps')
   const control = panel.querySelector('.lead-work-control')
   const paused = panel.querySelector('.lead-work-paused')
   const error = panel.querySelector('.lead-work-error')
@@ -77,12 +74,6 @@ function createWork(container,key) {
     setText(totals,work.total
       ? ['active','attention','waiting','closed'].map(stage=>`${stages[stage]} ${work[stage]}`).join(' · ')
       : '派单后会在这里显示进度。')
-    const orders = new Map((view.project.coordination.orders ?? []).map(order=>[order.id,order]))
-    const names = new Map(work.steps.map(step=>[step.key,orders.get(step.id)?.job?.title || step.key]))
-    setText(next,work.next ? `下一步 · ${names.get(work.next.key) ?? work.next.key} · ${work.next.action}` : '')
-    next.hidden = !work.next
-    next.title = next.textContent
-    syncSteps(list,view.project.id,work.steps,orders,names)
     const ready = readyToContinue(projectPause)
     const hadControlFocus = document.activeElement===control
     control.disabled = Boolean(view.pending || projectPause && !ready)
@@ -125,6 +116,20 @@ function createWork(container,key) {
     })
   }
   return view
+}
+
+export function renderBriefSteps(panel,project) {
+  const work=project.coordination?.work
+  panel.hidden=!work?.steps.length
+  if(panel.hidden) return
+  const next=panel.querySelector('.lead-work-next')
+  const list=panel.querySelector('.lead-work-steps')
+  const orders = new Map((project.coordination.orders ?? []).map(order=>[order.id,order]))
+  const names = new Map(work.steps.map(step=>[step.key,orders.get(step.id)?.job?.title || step.key]))
+  setText(next,work.next ? `下一步 · ${names.get(work.next.key) ?? work.next.key} · ${work.next.action}` : '')
+  next.hidden = !work.next
+  next.title = next.textContent
+  syncSteps(list,project.id,work.steps,orders,names)
 }
 
 function syncSteps(list,projectId,steps,orders,names) {

@@ -1,5 +1,6 @@
 // Real Threads UI and Responses transport against a temporary, offline workbench.
 import assert from 'node:assert/strict'
+import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdirSync,mkdtempSync,rmSync} from 'node:fs'
@@ -259,7 +260,7 @@ try {
   await settings.locator('[value=claude-cli]').check()
   const policy=settings.getByLabel('执行策略',{exact:true})
   const defaultPolicy=await policy.inputValue()
-  assert.equal(defaultPolicy,'confirm')
+  assert.equal(defaultPolicy,'cli')
   await policy.selectOption('auto')
   await settings.locator('[name=consent]').check()
   await settings.getByRole('button',{name:'保存设置',exact:true}).click()
@@ -303,11 +304,11 @@ try {
   assert.equal((await protectedState(2)).coordination.turns.at(-1).clarification.state,'dismissed')
 
   await page.locator('#write [data-action=lead-setup]:visible').click()
-  await policy.selectOption(defaultPolicy)
+  await policy.selectOption('confirm')
   await settings.locator('[name=consent]').check()
   await settings.getByRole('button',{name:'保存设置',exact:true}).click()
   await settings.waitFor({state:'hidden'})
-  await until('Default approval policy was not restored',p=>p?.lead?.policy===defaultPolicy)
+  await until('Explicit approval policy was not saved',p=>p?.lead?.policy==='confirm')
 
   await page.setViewportSize({width:320,height:720})
   await discuss(page,'reframe',terminology)
@@ -422,7 +423,9 @@ try {
   await page.setViewportSize({width:1440,height:920})
   await checkHeader('1440px')
   await image(page,'orders-wide')
-  const card=order=>page.locator('.lead-task[data-order="'+order.id+'"]')
+  const card=order=>page.locator('#brief-orders .lead-task[data-order="'+order.id+'"]')
+  assert.equal(await page.locator('#timeline .lead-task').count(),0)
+  await openDispatches(page)
   for(const order of orders) await card(order).getByText(order.job.title,{exact:true}).waitFor()
   await page.getByRole('button',{name:'全部启动',exact:true}).click()
   await until('Both members must start while their results are still held',p=>launches.length===2 &&
@@ -431,6 +434,7 @@ try {
   assert.ok(launches.every(row=>!row.released))
   assert.equal(new Set(launches.map(row=>row.session)).size,2)
   assert.deepEqual(requests.filter(request=>request.type==='approve').map(request=>request.ids),[orders.map(order=>order.id)])
+  await closeDispatches(page)
 
   await input(page).fill(question)
   await input(page).press('Enter')
@@ -447,10 +451,11 @@ try {
   assert.deepEqual(delivered.coordination.turns.filter(turn=>turn.origin==='user'&&!turn.clarification).map(turn=>turn.input),
     [finalText,question])
   assert.equal(requests.filter(request=>request.type==='review').length,0)
+  await openDispatches(page)
   for(const order of delivered.coordination.orders) {
     const {report}=jobs.find(job=>job.spec.key===order.key)
     assert.equal(reports.find(row=>row.taskKey===order.key)?.excerpt,report)
-    const entry=page.locator('#timeline .exchange-entry[data-entry="report-'+order.messageId+'"]')
+    const entry=page.locator('#brief-orders .exchange-entry[data-entry="report-'+order.messageId+'"]')
     const toggle=entry.locator('.exchange-toggle')
     await toggle.waitFor()
     assert.equal(await toggle.getAttribute('aria-expanded'),'false')
@@ -477,6 +482,7 @@ try {
   assert.deepEqual(pageErrors,[])
   assert.deepEqual(external,[])
   assert.deepEqual(fixtureErrors,[])
+  await openDispatches(page)
   await card(reviewed).locator('[data-status=accepted]').waitFor()
   await card(pending).locator('[data-status=review]').waitFor()
   await card(reviewed).scrollIntoViewIfNeeded()

@@ -1,5 +1,5 @@
 import {memberEntries,loadMemberBody,memberTexts} from '/member-timeline.js'
-import {projectDialog,inviteDialog} from '/projects.js'
+import {projectDialog,inviteDialog,memberOperation,memberButton,submitMemberOperation} from '/projects.js'
 import {mediaUrl, renderMessage} from '/rich.js'
 import {allowedPictures, clipboardImages, createPictureDrafts, encodePicture, pictureLimitMessage} from '/compose-images.js'
 
@@ -370,7 +370,7 @@ function render() {
   if (threadId) sessionStorage.setItem('thread', threadId)
   else sessionStorage.removeItem('thread')
   target = sessionStorage.getItem('target:' + projectId)
-  if (!project.threads.some(t => t.id === target && !isCli(t))) target = null
+  if (!project.threads.some(t => t.id === target && t.status==='open' && !isCli(t))) target = null
   document.title = project.name === 'Threads' ? 'Threads · Coordinator' : project.name + ' · Threads'
   $('#projects').innerHTML = state.projects.map(p => `
     <div class="project-row ${p.id === projectId ? 'selected' : ''}">
@@ -389,10 +389,7 @@ function render() {
   const tasks = new Map(project.brief?.tasks.map(task => [task.id, task]))
   indexBatchReplies(tasks)
   let entries = project.messages.filter(m => !m.threadId || Object.hasOwn(verbs, m.kind)).map(m => {
-    const task = tasks.get(m.taskId)
-    const stale = m.taskVersion != null && task && m.taskVersion !== task.version
-    const batchReport = m.kind === 'report' && m.reportStatus === 'answered' && batchTask(task)
-    return stale || batchReport ? {...m, stale: m.stale || stale, batchReport} : m
+    return taskMessage(m,tasks)
   })
   if(leadUI) entries=leadUI.centerRows(project,entries,earlier.has(projectId))
   // Inviting a member creates an audit entry, not a main conversation.
@@ -468,7 +465,7 @@ function renderProjectMode() {
   const hint = $('#project-mode-hint')
   const lead=project.lead
   const handoff = leadHandoff(project)
-  const policy = lead?.policy==='confirm' ? '派单前确认' : lead?.autoText===false ? '已分享背景，派单前确认' : '文本任务自动派发'
+  const policy = lead?.policy==='confirm' ? '派单前确认' : lead?.autoText===false ? '已分享背景，派单前确认' : lead?.policy==='cli' && !lead.background?.note && !lead.background?.sources?.length ? '授权内 CLI 自动派发' : '文本任务自动派发'
   const caption=handoff?.role==='coordinator' ? '原 Codex 临时担任主会话' : lead?.active
     ? (hasLeadFlow(project) ? (mode==='work' ? '下一轮按计划和验收推进' : '下一轮按创造模式推进')+' · ' : '')+
       policy+' · 最多 '+lead.maxParallel+' 项并行'
@@ -676,7 +673,7 @@ function exchangeEntry(m, childId) {
     project.messages.find(item => item.threadId === traceChild && item.id === x.messageId && (item.id !== m.id || !childId))?.id ||
     project.messages.find(item => item.threadId === traceChild && item.id === x.runId && item.id !== m.id)?.id
   const canTrace = projected || (project.threads.some(thread => thread.id === traceChild) && (!childId || trace))
-  const traceLabel = projected ? '在中栏定位原文' : trace ? '在子会话中定位' : '打开子会话'
+  const traceLabel = projected ? (project.lead?.active ? '在派单详情定位原文' : '在中栏定位原文') : trace ? '在子会话中定位' : '打开子会话'
   const expandedKey = draftKey('exchange:' + m.id)
   const expanded = sessionStorage.getItem(expandedKey) === '1'
   const canCancel = !projected && m.kind === 'prompt' && m.id === x.messageId &&
@@ -725,7 +722,6 @@ function exchangeEntry(m, childId) {
   return entry
 }
 function feedEntry(m, childId) {
-  if(m.kind==='coordination') return leadUI.coordinationEntry(m,project)
   const template = document.createElement('template')
   if (m.kind === 'activity') {
     template.innerHTML = `<article class="activity-entry" data-entry="${esc(m.id)}">
@@ -885,6 +881,18 @@ function needsUpdate(message, before) {
     JSON.stringify(message.media) !== JSON.stringify(before.media) ||
     JSON.stringify(message.exchange) !== JSON.stringify(before.exchange)
 }
+// A turn can contain several identical buttons. Never carry a pending
+// keystroke over to a different order when a status update removes one.
+function matchingControl(replacement, old) {
+  if (old.dataset.action) return [...replacement.querySelectorAll('[data-action]')].find(button =>
+    !button.disabled && ['action','id','child','entry'].every(key=>button.dataset[key]===old.dataset[key]) &&
+    button.closest('[data-order]')?.dataset.order===old.closest('[data-order]')?.dataset.order)
+  if (old.matches('.exchange-toggle')) return replacement.querySelector('.exchange-toggle')
+  if (old.matches('summary')) {
+    const key=old.parentElement.dataset.record
+    if (key) return replacement.querySelector(`details[data-record="${CSS.escape(key)}"] > summary`)
+  }
+}
 function feed(el, entries, preserveScroll = false, childId = '') {
   if (!feedEntries.has(el)) messageSizes.observe(el)
   const view = timelineView(el)
@@ -914,18 +922,7 @@ function feed(el, entries, preserveScroll = false, childId = '') {
       updateActivityEntry(item, message.activity, before.message.activity, Boolean(message.exchange && !message.threadId))
     } else if (!item || needsUpdate(message, before.message)) {
       const replacement = feedEntry(message,childId)
-      if (item?.contains(document.activeElement)) {
-        const old = document.activeElement
-        const action = old.dataset.action
-        if (action) {
-          // A turn can contain many "start" buttons. Never transfer Enter
-          // to another job when the old action disappears during an update.
-          focus = [...replacement.querySelectorAll('[data-action]')].find(button =>
-            ['action','id','child','entry'].every(key=>button.dataset[key]===old.dataset[key]) &&
-            button.closest('[data-order]')?.dataset.order===old.closest('[data-order]')?.dataset.order)
-        }
-        else if (document.activeElement.matches('.exchange-toggle')) focus = replacement.querySelector('.exchange-toggle')
-      }
+      if (item?.contains(document.activeElement)) focus = matchingControl(replacement,document.activeElement)
       if (item === cursor) cursor = item.nextElementSibling
       item?.remove()
       item = replacement
@@ -1413,6 +1410,29 @@ function memberList(threads) {
     `<button data-action="filter" data-id="${value}" aria-pressed="${filter === value}">${label} ${count}</button>`).join('')}</nav>
     <div class="thread-list">${content || `<p class="hint">${filter === 'archived' ? '暂无归档记录' : '当前没有子会话'}</p>`}</div>`
 }
+function memberAction(t) {
+  return memberOperation(project,t,isCli(t),runningChildren.has(t.id) || waitingThreads.has(t.id) ||
+    project.messages.some(m=>m.threadId===t.id && m.kind==='prompt' &&
+      ['scheduled','waiting','steering','steered','sending','queued','running','held','sent','unknown'].includes(m.delivery)))
+}
+function confirmMemberStatus(id) {
+  const p=project
+  const thread=p.threads.find(t=>t.id===id)
+  if(!thread) throw Error('会话已变化，请刷新列表。')
+  const op=memberAction(thread)
+  if(op.reason) throw Error(op.reason)
+  dialog(op.label+'子会话',`<p>${op.label}「${esc(thread.title)}」？</p><p>保留历史记录，不发送消息。</p>`,op.label,async()=>{
+    const current=project?.threads.find(t=>t.id===id)
+    const same=projectId===p.id && current && current.sessionId===thread.sessionId &&
+      current.provider===thread.provider && p.lead?.version===project.lead?.version
+    await submitMemberOperation(id,op,same && memberAction(current),(type,fields)=>
+      type==='setStatus'?change(type,fields,p.id):leadAction(p,type,fields))
+    if(projectId!==p.id) return
+    if(thread.status==='open' && sessionStorage.getItem('target:'+p.id)===id) sessionStorage.removeItem('target:'+p.id)
+    if(threadId===id) select(p.id,null,true)
+    notify('已'+op.label+'「'+thread.title+'」')
+  })
+}
 function rows(threads, group, latestTasks, dispatches) {
   return threads.map(t => {
     const value = memberState(t)
@@ -1430,7 +1450,7 @@ function rows(threads, group, latestTasks, dispatches) {
     const heading = dispatch?.job.title
     const briefTask = latestTasks.get(t.id)
     const {status:taskState,label:taskLabel} = taskDisplay(dispatch && briefTask?.messageId!==dispatch.messageId ? dispatch : briefTask)
-    return `<button class="thread-row" data-action="thread" data-id="${t.id}">
+    return `<div class="member-list-item"><button type="button" class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${memberDot(value)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
       ${attention || binding || taskLabel ? `<span class="thread-row-meta">
         ${attention ? `<span class="member-alert">${memberLabels[value]}</span>` : ''}
@@ -1439,7 +1459,8 @@ function rows(threads, group, latestTasks, dispatches) {
         ${taskLabel ? `<span class="brief-status" data-status="${esc(taskState)}" title="最近任务 · ${taskLabel}">任务 · ${taskLabel}</span>` : ''}
       </span>` : ''}
       ${heading && heading!==t.title ? `<span class="preview thread-dispatch" title="${esc(heading)}">最近任务 · ${esc(shortPreview(heading,40))}</span>` : ''}
-      ${summary ? `<span class="preview">${esc(summary)}</span>` : ''}</button>`
+      ${summary ? `<span class="preview">${esc(summary)}</span>` : ''}</button>
+      ${memberButton(t,memberAction(t),esc)}</div>`
   }).join('')
 }
 let workerListMarkup
@@ -1496,12 +1517,13 @@ function renderWorkers(preserveScroll = false) {
   const pane = $('#workers')
   const threads = [...project.threads].reverse()
   const close = button('dismiss','x','关闭子会话面板')
+  const dispatchLink=project.dispatchRecords?.length?'<button type="button" class="secondary" data-action="dispatches" aria-haspopup="dialog">派单详情</button>':''
   const invite = project.residentDispatch
     ? '<button type="button" class="invite-member" data-action="invite-member" aria-haspopup="dialog" title="邀请已有会话">邀请</button>' : ''
   if (!active) {
     const key = 'list:' + projectId + ':' + filter
     const markup = `<header class="topbar">${icon('chats')}<strong>子会话</strong><span class="count">${threads.length}</span>
-      <div class="spacer"></div>${invite}<span class="mobile">${close}</span></header>
+      <div class="spacer"></div>${dispatchLink}${invite}<span class="mobile">${close}</span></header>
       ${threads.length ? memberList(threads)
       : `<div class="worker-empty">
         <div class="sketch"><i></i><b><em></em></b></div>
@@ -1555,15 +1577,17 @@ function renderWorkers(preserveScroll = false) {
   }
   briefText(pane,'.detail-head h2',active.title)
   const controls = pane.querySelector('.member-controls')
-  const controlsKey = JSON.stringify([active.status,active.provider,active.model,active.effort,active.lastDelivery === 'running',original])
+  const operation = original ? null : memberAction(active)
+  const controlsKey = JSON.stringify([active.status,active.title,active.provider,active.model,active.effort,active.lastDelivery === 'running',original,operation])
   if (controls.dataset.key !== controlsKey) {
-    const focused = controls.contains(document.activeElement)
+    const focused = controls.contains(document.activeElement) && document.activeElement
     controls.dataset.key = controlsKey
-    controls.innerHTML = original ? '' : managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
+    const modelButton = managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
       title="${esc(cliChoice(active))}" ${done?'disabled':''}>
       ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>`
-      : `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`
-    if (focused) controls.querySelector('button')?.focus({preventScroll:true})
+      : ''
+    controls.innerHTML = operation ? modelButton + memberButton(active,operation,esc,true) : ''
+    if (focused) matchingControl(controls,focused)?.focus({preventScroll:true})
   }
   const executionLabel = pane.querySelector('.cli-execution')
   executionLabel.hidden = !managed || !Object.hasOwn(cliExecutionLabels, execution)
@@ -1589,7 +1613,7 @@ function renderWorkers(preserveScroll = false) {
       delete write.dataset.key
     }
     if (managed && !actingAsLead && !write.firstElementChild) write.innerHTML = '<p class="cli-note"></p>'
-    if (managed && !actingAsLead) briefText(write,'.cli-note',done?'归档记录，由 Coordinator 恢复':'原会话未确认或项目目录不可用，当前只读。')
+    if (managed && !actingAsLead) briefText(write,'.cli-note',done?'已归档，恢复后可在这里继续对话':'原会话未确认或项目目录不可用，当前只读。')
   }
   const details = pane.querySelector('.managed-details')
   if (managed) renderManagedDetails(details, active)
@@ -1689,11 +1713,20 @@ function search() {
 }
 function showBrief(taskId) {
   dialog('项目简报', `<nav class="brief-nav" aria-label="简报目录">
+    <button type="button" data-action="brief-section" data-id="brief-orders-title" hidden>派单详情</button>
     <button type="button" data-action="brief-section" data-id="brief-plan-title" hidden>工作计划</button>
     <button type="button" data-action="brief-section" data-id="brief-task-title">任务清单</button>
     <button type="button" data-action="brief-section" data-id="brief-inbox-title">成员来信</button>
   </nav><div class="brief-scroll">
     <p class="brief-project"></p>
+    <section id="brief-orders" hidden>
+      <h3 id="brief-orders-title" tabindex="-1">派单详情与协调记录</h3>
+      <details class="brief-steps" hidden><summary>任务进度与依赖</summary>
+        <p class="lead-work-next" hidden></p>
+        <ol class="lead-work-steps" aria-label="任务进度清单"></ol>
+      </details>
+      <div class="brief-orders-list"></div>
+    </section>
     <section class="brief-plan" aria-labelledby="brief-plan-title" hidden>
       <div class="brief-plan-header">
         <h3 tabindex="-1" id="brief-plan-title">${icon('board')}工作计划 <span class="brief-plan-version"></span></h3>
@@ -1927,9 +1960,51 @@ function syncBriefContexts(contexts) {
   for (const row of remaining.values()) row.remove()
   if(sourcesUI) sourcesUI.renderSources(section,project,leadAction,readSource)
 }
+function taskMessage(m,tasks) {
+  const task = tasks.get(m.taskId)
+  const stale = m.taskVersion != null && task && m.taskVersion !== task.version
+  const batchReport = m.kind === 'report' && m.reportStatus === 'answered' && batchTask(task)
+  return stale || batchReport ? {...m, stale: m.stale || stale, batchReport} : m
+}
+function syncDispatches() {
+  const section=modal.querySelector('#brief-orders')
+  workUI?.renderBriefSteps(section.querySelector('.brief-steps'),project)
+  const list=section.querySelector('.brief-orders-list')
+  const records=project.dispatchRecords||[]
+  const active=list.contains(document.activeElement) ? document.activeElement : null
+  let replacement
+  const tasks=new Map(project.brief?.tasks.map(task=>[task.id,task]))
+  const exchanges=project.lead?.active?project.messages.filter(m=>!m.threadId && m.exchange).map(m=>taskMessage(m,tasks)).reverse():[]
+  section.hidden=!records.length && !exchanges.length && !project.coordination?.work?.steps?.length
+  modal.querySelector('[data-id="brief-orders-title"]').hidden=section.hidden
+  const prior=new Map(Array.from(list.children,node=>[node.dataset.entry,node]))
+  let cursor=list.firstElementChild
+  for(const m of [...records,...exchanges]) {
+    let node=prior.get(m.id)
+    prior.delete(m.id)
+    if(node && m.kind==='activity' && node.record.kind==='activity') {
+      updateActivityEntry(node,m.activity,node.record.activity,true)
+      node.record=m
+    } else if(!node || needsUpdate(m,node.record) || node.guide!==project.coordination?.guide?.version) {
+      const next=m.kind==='coordination'?leadUI.coordinationEntry(m,project):feedEntry(m,'')
+      next.record=m
+      next.guide=project.coordination?.guide?.version
+      if(active && node?.contains(active)) replacement=matchingControl(next,active)
+      if(node===cursor) cursor=node.nextElementSibling
+      node?.remove()
+      node=next
+    }
+    if(node!==cursor) list.insertBefore(node,cursor)
+    cursor=node.nextElementSibling
+  }
+  for(const node of prior.values()) node.remove()
+  if(active && !active.isConnected) return replacement || section.querySelector('#brief-orders-title')
+}
 function renderBrief() {
   const tasks = project.brief?.tasks || []
-  const attention = tasks.filter(task => taskAttention.has(task.status)).length
+  const decisions=leadUI?.dispatchAttention(project) || new Set()
+  for(const task of tasks) if(taskAttention.has(task.status)) decisions.add(task.id)
+  const attention=decisions.size
   const trigger = $('#brief-button')
   briefText(trigger, '.brief-attention', String(attention))
   trigger.querySelector('.brief-attention').hidden = !attention
@@ -1940,6 +2015,7 @@ function renderBrief() {
   const inbox = project.brief?.inbox || []
   const threads = new Set(project.threads.map(thread => thread.id))
   briefText(modal, '.brief-project', project.name)
+  const restoreDispatch=syncDispatches()
   briefText(modal, '#brief-task-title .count', String(tasks.length))
   briefText(modal, '#brief-inbox-title .count', String(inbox.length))
   syncBriefPlan(project.brief?.plan)
@@ -1948,7 +2024,7 @@ function renderBrief() {
   syncBriefItems('#brief-inbox', inbox, false, threads)
   if (focused && (focused !== document.activeElement || focused.closest('[hidden]'))) {
     const fallback = focused.closest('details')?.querySelector('summary')
-    const candidate = focused.hidden ? fallback : focused
+    const candidate = restoreDispatch || (focused.hidden ? fallback : focused)
     const restore = candidate?.isConnected && !candidate.closest('[hidden]') && candidate
     const nextFocus = restore || modal.querySelector('header button')
     nextFocus.focus({preventScroll: true})
@@ -2331,6 +2407,7 @@ async function handle(action, el) {
         `<button data-action="result" data-id="${p.id}">${icon('folder')}${text(p.name)}</button>`).join('')}</div>`)
       break
     }
+    case 'dispatches':
     case 'brief': if (project) showBrief(); break
     case 'brief-task': if (project) showBrief(id); break
     case 'brief-section': {
@@ -2354,6 +2431,12 @@ async function handle(action, el) {
       if (el.hasAttribute('data-keep-thread') && id === projectId) {
         if (modal.open) modal.close()
       } else select(id, child || null)
+      if(!child && entry && (project.dispatchRecords?.some(m=>m.id===entry) ||
+          project.lead?.active && project.messages.some(m=>m.id===entry && m.exchange))) {
+        showBrief()
+        modal.querySelector(`#brief-orders [data-entry="${CSS.escape(entry)}"]`)?.scrollIntoView({block:'center'})
+        break
+      }
       const log = $(child ? '#workers .timeline' : '#timeline')
       const item = entry && log?.querySelector(`:scope > [data-entry="${CSS.escape(entry)}"]`)
       if (item) {
@@ -2425,9 +2508,7 @@ async function handle(action, el) {
       if (codex) void loadCodexCapabilities($('#dialog-form'))
       break
     }
-    case 'status':
-      await change('setStatus', {threadId, status: active.status === 'open' ? 'done' : 'open'})
-      break
+    case 'member-status': return confirmMemberStatus(id)
     case 'copy':
       {
         const bubble=el.closest('[data-entry]')?.querySelector('.rich-message')

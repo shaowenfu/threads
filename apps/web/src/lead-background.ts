@@ -32,7 +32,7 @@ export function readBackground(value:unknown):Background {
 }
 
 export const hasMaterial=(b?:Background)=>!!(b?.note || b?.sources.length)
-export const autoText=(lead:Lead)=>lead.policy==='auto' && (!hasMaterial(lead.background) || lead.background?.allowAuto===true)
+export const autoText=(lead:Lead)=>(lead.policy==='auto'||lead.policy==='cli') && (!hasMaterial(lead.background) || lead.background?.allowAuto===true)
 export const hasBackground=(b?:Background)=>!!(b?.name || hasMaterial(b))
 
 function select(scope:Scope,grant:Background,sources:Source[]):ProjectInfo {

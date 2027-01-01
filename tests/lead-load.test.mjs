@@ -329,6 +329,16 @@ test('two queued assignments for a busy member resume the same session in order'
   f.batches.set('follow',['second','third'].map(key=>job(key,'codex-cli',{member})))
   await f.send('follow')
   await f.until('same session queue',({orders})=>orders.length===3 && orders.slice(1).every(o=>o.reason))
+  const result=await f.query({key:'third'})
+  assert.equal(result.member,member)
+  const snapshot=JSON.parse(f.lookup.snapshot.slice(f.lookup.snapshot.indexOf('{')))
+  assert.ok(snapshot.members.some(m=>m.id===member && m.busy))
+  for(const key of ['first','second','third']) {
+    const task=snapshot.tasks.find(row=>row.key===key)
+    assert.equal(task.member,member)
+    assert.equal(task.agent,'codex-cli')
+    assert.equal(task.mode,'review')
+  }
   assert.equal(f.launches.length,1)
   for(const [i,key] of ['first','second','third'].entries()) {
     await f.until('start '+key,()=>f.launches.length===i+1)
