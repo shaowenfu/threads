@@ -31,6 +31,12 @@ jobs:
       - run: npm run check
       - run: node --test scripts/check-coordinator-binding.mjs
       - run: npm audit --omit=dev --audit-level=high
+      - name: Install the browser test dependency
+        run: npm ci --prefix scripts/ui-smoke --ignore-scripts
+      - name: Install matching Chromium and Linux libraries
+        run: npm --prefix scripts/ui-smoke run install-browser:ci
+      - name: Verify the workbench in Chromium with synthetic fixtures
+        run: npm --prefix scripts/ui-smoke test
 
   package:
     name: Package and test ${{ matrix.name }}

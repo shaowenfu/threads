@@ -8,13 +8,15 @@ import {createCliRunner,isCliProvider} from './cli-tasks.ts'
 import {contextRef,type ContextRef} from './shared-context.ts'
 import {retrySpec,type Retry} from './project-brief.ts'
 import {runClaude,claudeModels,claudeEfforts} from '../../../packages/adapters/src/claude-cli.ts'
-import {constants} from 'node:fs'
+import {once} from 'node:events'
+import {constants, lstatSync} from 'node:fs'
+import {createConnection} from 'node:net'
 import {open,mkdir,realpath} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import type {IncomingMessage, ServerResponse} from 'node:http'
 import {homedir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
-import {WorkbenchError, openWorkbench, readRequest, type Delivery} from './workbench-store.ts'
+import {WorkbenchError, lockWorkbenchServer, openWorkbench, prepareWorkbenchHome, readRequest, type Delivery} from './workbench-store.ts'
 import {activeTurn, steer, SteerRefused, connectDesktop, coordinatorIdle, inspectDelivery, sessions, submit, withdraw, type Call} from './codex-desktop.ts'
 import {history,idleBoundary} from './desktop-history.ts'
 import {createMedia} from './media.ts'
@@ -136,9 +138,67 @@ async function serveAsset(response: ServerResponse, method: string | undefined, 
   }
 }
 
-export function createWorkbenchServer(home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench'),
+const defaultHome = () => process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench')
+type Startup = {home: string; server: ReturnType<typeof createServer>; release: () => void}
+
+// Older workbenches predate the server lock. They listen on this socket even
+// without a connected Sidecar. Never send a command or unlink the old socket.
+async function checkExistingBridge(home: string) {
+  const path = defaultBridgeSocketPath(home)
+  if (Buffer.byteLength(path) > (process.platform === 'linux' ? 107 : 103)) {
+    throw new WorkbenchError(400, '工作台目录路径过长，请使用较短的 THREADS_HOME 绝对路径。')
+  }
+  let info
+  try { info = lstatSync(path) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw error
+  }
+  const unavailable = new WorkbenchError(409, '无法确认工作台目录可用。请检查本地桥接文件的权限和现有服务。')
+  if (!info.isSocket() || info.uid !== process.getuid?.()) throw unavailable
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection(path)
+    socket.setTimeout(1500, () => { socket.destroy(); reject(unavailable) })
+    socket.once('connect', () => {
+      socket.destroy()
+      reject(new WorkbenchError(409, '此工作台目录已有服务运行。请连接原端口或使用独立的 THREADS_HOME。'))
+    })
+    socket.once('error', error => {
+      // The existing bridge startup handles dead sockets with an inode check.
+      if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') resolve()
+      else reject(unavailable)
+    })
+  })
+}
+
+// Both production entry points reserve the actual port before opening the
+// database. Test fixtures can still construct an unbound HTTP server directly.
+export async function startWorkbenchServer(port: number, home = defaultHome()) {
+  if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new WorkbenchError(400, 'PORT 必须是有效端口。')
+  const pending = (request: IncomingMessage) => { request.destroy() }
+  const server = createServer(pending)
+  let release: (() => void) | undefined
+  try {
+    server.listen(port, '127.0.0.1')
+    await once(server, 'listening')
+    prepareWorkbenchHome(home)
+    await checkExistingBridge(home)
+    release = lockWorkbenchServer(home)
+    server.off('request', pending)
+    return createWorkbenchServer({home, server, release})
+  } catch (error) {
+    server.close()
+    server.closeAllConnections()
+    release?.()
+    if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') throw new WorkbenchError(409, `端口 ${port} 已被占用。`)
+    throw error
+  }
+}
+
+export function createWorkbenchServer(source: string | Startup = defaultHome(),
   socketPath?:string, claudeRegistry?:ClaudeRegistryOptions, activityRoots?:ActivityRoots, run=runClaude,agy?:RunAgy,
   models:typeof createModelAccounts=createModelAccounts) {
+  const {home, server, release} = typeof source === 'string'
+    ? {home:source, server:createServer(), release:undefined} : source
   // An installed desktop bundle is not a project directory.
   const store = openWorkbench(home, process.env.THREADS_DESKTOP_EMBEDDED==='1'?'':undefined)
   const media = createMedia(socketPath,home,store.lead.viewImage)
@@ -680,7 +740,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   let stopping = false, httpClosed = false, handlers = 0
   let flushTimer: NodeJS.Timeout | undefined
   const responses = new Set<ServerResponse>()
-  const server = createServer(async (request, response) => {
+  server.on('request', async (request, response) => {
     if (stopping) return response.writeHead(503, {Connection: 'close'}).end()
     handlers++
     responses.add(response)
@@ -856,6 +916,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     clearInterval(activityMonitor)
     clearInterval(heartbeat)
     store.close()
+    release?.()
   }
   server.once('close', () => {
     httpClosed = true
@@ -882,19 +943,14 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
 
 if (import.meta.main) {
   try {
-    const port = Number(process.env.PORT ?? 4317)
-    if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('PORT 必须是有效端口。')
-    const {server, close} = createWorkbenchServer()
-    server.once('error', error => {
-      const code = (error as NodeJS.ErrnoException).code
-      console.error(code === 'EADDRINUSE' ? `端口 ${port} 已被占用。` : '无法启动工作台。')
+    const {server, close} = await startWorkbenchServer(Number(process.env.PORT ?? 4317))
+    server.once('error', () => {
+      console.error('工作台监听失败。')
       process.exitCode = 1
       close()
     })
-    server.listen(port, '127.0.0.1', () => {
-      const address = server.address()
-      if (address && typeof address !== 'string') console.log(`Threads 工作台 http://127.0.0.1:${address.port}`)
-    })
+    const address = server.address()
+    if (address && typeof address !== 'string') console.log(`Threads 工作台 http://127.0.0.1:${address.port}`)
     process.once('SIGINT', close)
     process.once('SIGTERM', close)
   } catch (error) {

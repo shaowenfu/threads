@@ -1,0 +1,16 @@
+{
+  "name": "threads-ui-smoke",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node run.mjs",
+    "install-browser": "playwright-core install --only-shell chromium",
+    "install-browser:ci": "playwright-core install --with-deps --only-shell chromium"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

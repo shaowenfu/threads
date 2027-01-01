@@ -255,7 +255,7 @@ function getBranch(path: string) {
   }
 }
 
-function openDatabase(home: string) {
+export function prepareWorkbenchHome(home: string) {
   if (!isAbsolute(home)) throw new Error('THREADS_HOME 必须是绝对路径。')
   mkdirSync(home, {recursive: true, mode: 0o700})
   const owner = process.getuid?.()
@@ -263,8 +263,12 @@ function openDatabase(home: string) {
   if (!directory.isDirectory() || (owner !== undefined && (directory.uid !== owner || (directory.mode & 0o022) !== 0))) {
     throw new Error('工作台需要当前用户独占写权限的目录。')
   }
+}
 
-  const path = join(home, 'workbench.sqlite')
+function openDatabase(home: string, name = 'workbench.sqlite', timeout = 5000) {
+  prepareWorkbenchHome(home)
+  const owner = process.getuid?.()
+  const path = join(home, name)
   try {
     closeSync(openSync(path, 'wx', 0o600))
   } catch (error) {
@@ -274,7 +278,23 @@ function openDatabase(home: string) {
   if (!file.isFile() || file.nlink !== 1 || (owner !== undefined && (file.uid !== owner || (file.mode & 0o077) !== 0))) {
     throw new Error('工作台需要当前用户独占访问权限的数据库文件。')
   }
-  return new DatabaseSync(path, {timeout: 5000})
+  return new DatabaseSync(path, {timeout})
+}
+
+// Take an OS-backed SQLite lock on a separate, empty file. Never unlink it:
+// replacing its inode would let a second server lock a different file.
+export function lockWorkbenchServer(home: string) {
+  const lock = openDatabase(home, '.workbench-lock.sqlite', 0)
+  try {
+    lock.exec('BEGIN EXCLUSIVE')
+    return () => lock.close()
+  } catch (error) {
+    lock.close()
+    if ((error as {errcode?: number}).errcode === 5) { // SQLITE_BUSY
+      throw new WorkbenchError(409, '此工作台目录已有服务运行。请连接原端口或使用独立的 THREADS_HOME。')
+    }
+    throw error
+  }
 }
 
 export function openWorkbench(home: string, initialProjectPath = repoPath) {
