@@ -622,7 +622,7 @@ dialog .error { color: #df5955 }
 .exchange-toggle > svg { width: 13px; height: 13px; color: var(--muted); transform: rotate(-90deg) }
 .exchange-toggle[aria-expanded=true] > svg { transform: none }
 .exchange-toggle time { margin-inline-start: auto; font-size: 11px }
-.exchange-status { max-width: 37%; padding: 1px 4px; color: var(--low); background: var(--paper); border-radius: 4px; font-size: 11px }
+.exchange-status { flex-shrink: 0; max-width: 37%; padding: 1px 4px; color: var(--low); background: var(--paper); border-radius: 4px; font-size: 11px }
 .exchange-status:is([data-status=failed],[data-status=unknown],[data-status=blocked],[data-status=stale]) { color: var(--brief-alert) }
 .exchange-row .icon, .exchange-links .icon { width: 25px; height: 25px }
 .exchange-row .icon svg, .exchange-links svg { width: 14px; height: 14px }

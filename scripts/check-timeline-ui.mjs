@@ -35,10 +35,17 @@ try {
     kind,from:'Coordinator',to:'Codex 成员',threadId:'worker',messageId,runId:'child-assignment',
     taskId:'task',version:1,attempt:2,status:'running',...fields,
   })
-  const note = '【成员交流 · 提问】\n这仍是用户正文，不是内信。'
-  const answer = '**已核对**\n\n- 原文必须保留。\n- 结论可以复制。'
+  const note = '【成员交流 · 提问】\n这仍是用户正文，不是内信。\n**说明：**纯文本'
+  const answer = [
+    '**已核对**', '', '- 原文必须保留。', '- 结论可以复制。', '',
+    '**净入库：**312 + 126 = **438 件**', '**期末账面：**886', '**说明：**中文紧接', '',
+    '`**代码：**原样`', '\\*\\*转义：**原样', '',
+    '```text', '**围栏：**原样', '```', '',
+    '[**链接：**原样](https://example.test/)', '[无效链接](javascript:alert%281%29)',
+    '<img src=x onerror=alert(1)>',
+  ].join('\n')
   const mirror = entry('center-report',answer,{kind:'report',provider:'codex-cli',reportStatus:'answered',
-    exchange:exchange('report','child-answer',{from:'Codex 成员',to:'Coordinator',status:'answered'})})
+    exchange:exchange('report','child-answer',{from:'合成库存十一月入库、出库与期末账面独立核对成员',to:'Coordinator',status:'answered'})})
   const notice = entry('center-notice','请核对示例范围。',{kind:'prompt',sender:'antigravity',delivery:'waiting',
     exchange:exchange('notice','center-notice',{from:'Antigravity 成员',to:'Coordinator',threadId:'desktop',runId:'center-notice',status:'waiting'})})
   const noticeReply = entry('center-notice-reply','已收到核对请求。',{kind:'reply',
@@ -137,6 +144,16 @@ try {
 
   await centerReport.locator('.exchange-toggle').click()
   await centerReport.getByText('已核对',{exact:true}).waitFor()
+  const rich = centerReport.locator('.rich-message')
+  assert.deepEqual(await rich.locator('strong').allTextContents(),['已核对','净入库：','438 件','期末账面：','说明：'])
+  assert.equal(await rich.locator('p > code').textContent(),'**代码：**原样')
+  assert.equal((await rich.locator('pre > code').textContent()).trimEnd(),'**围栏：**原样')
+  const richText = await rich.textContent()
+  assert.ok(richText.includes('**转义：**原样'))
+  assert.ok(richText.includes('<img src=x onerror=alert(1)>'))
+  assert.equal(await rich.locator('img').count(),0)
+  assert.deepEqual(await rich.locator('a').allTextContents(),['**链接：**原样'])
+  assert.equal(await rich.locator('a').getAttribute('href'),'https://example.test/')
   await centerReport.getByText('第 2 次派发',{exact:true}).waitFor()
   await centerReport.getByRole('button',{name:'复制原文'}).click()
   assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),answer)
@@ -147,6 +164,14 @@ try {
   await row(child,'child-answer').filter({visible:true}).waitFor()
   await child.locator(':scope > [data-entry="child-answer"].highlight').waitFor()
   assert.equal(await row(child,'child-answer').locator('.exchange-body').isVisible(),false)
+  const summary = row(child,'child-answer').locator('.exchange-toggle')
+  assert.equal(await summary.locator('.exchange-status').textContent(),'已回复')
+  assert.deepEqual(await summary.evaluate(toggle => {
+    const direction = toggle.querySelector('.truncate')
+    const status = toggle.querySelector('.exchange-status')
+    return {truncatedTitle:direction.scrollWidth>direction.clientWidth,
+      fullStatus:status.scrollWidth<=status.clientWidth}
+  }),{truncatedTitle:true,fullStatus:true})
   assert.equal(await row(child,'activity-child-assignment').locator('details').getAttribute('open'),'')
   const failed = row(child,'child-failed')
   await failed.getByText('发送或执行失败',{exact:true}).waitFor()

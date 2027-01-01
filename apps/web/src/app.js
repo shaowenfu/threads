@@ -95,6 +95,7 @@ let projectId = sessionStorage.getItem('project')
 let threadId = sessionStorage.getItem('thread')
 const draftKey = (id = '') => 'draft:' + projectId + ':' + id
 const sendingDrafts = new Set()
+const textOutboxes = new Map()
 const switchingModes = new Set()
 const settingUpCoordinators = new Set()
 const notesKey = id => 'local-notes:' + id
@@ -193,6 +194,7 @@ async function refresh() {
     if (next.projects.some(p => p.id === prior.id)) continue
     if (modal.open && modal.querySelector('#query')) modal.close()
     const prefix = 'draft:' + prior.id + ':'
+    for (const key of textOutboxes.keys()) if (key.startsWith(prefix)) textOutboxes.delete(key)
     for (const key of Object.keys(sessionStorage)) {
       if (key.startsWith(prefix) || key === notesKey(prior.id) || key === 'target:' + prior.id) sessionStorage.removeItem(key)
     }
@@ -865,6 +867,7 @@ function composer(el, id = '') {
         <div class="target"></div>
         ${main ? '' : '<div class="draft-images"></div>'}
         <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
+        ${lead || managed ? '<div data-outbox-note hidden><div class="delivery"><span role="status"></span><span hidden><button type="button">取回草稿</button></span></div></div>' : ''}
         <div class="tools">
           ${main ? button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
           ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
@@ -891,9 +894,11 @@ function composer(el, id = '') {
   form.dataset.draft = key
   if (newDraft) showPictures(form)
   form.dataset.lead=lead?.conversation || ''
+  form.dataset.leadVersion = lead?.version ?? ''
   form.dataset.coordinator = coordinator?.id || ''
   form.dataset.externalSession = sessionId || ''
   form.dataset.externalProvider = provider
+  if (lead || managed) bindTextOutbox(form,lead,thread)
   const send = form.querySelector('.send')
   if (managed) {
     const busy = thread.lastDelivery === 'running'
@@ -949,7 +954,119 @@ function updateSendButton(area) {
 }
 function updateComposer(area) {
   updateSendButton(area)
-  sessionStorage.setItem(area.form.dataset.draft, area.value)
+  const {draft,outbox:key,binding} = area.form.dataset
+  if (area.value) sessionStorage.setItem(draft,area.value)
+  else sessionStorage.removeItem(draft)
+  const outbox = textOutboxes.get(key)
+  if (outbox) {
+    outbox.draft = area.value ? {draft,binding,text:area.value} : null
+    saveTextOutbox(outbox)
+  }
+}
+
+function saveTextOutbox(outbox) {
+  if (textOutboxes.get(outbox.key)!==outbox) return
+  // Reloading is never an instruction to send. Even an in-flight send can
+  // have committed before its response was lost.
+  const items = outbox.items.map(({text,status})=>({text,status}))
+  try {
+    if (items.length || outbox.draft) sessionStorage.setItem(outbox.key,JSON.stringify({items,draft:outbox.draft}))
+    else sessionStorage.removeItem(outbox.key)
+  } catch { /* An unavailable browser store leaves the current tab's outbox intact. */ }
+}
+
+function showTextOutbox(form, outbox) {
+  const note = form.querySelector('[data-outbox-note]')
+  const [status,recovery] = note.firstElementChild.children
+  const button = recovery.firstElementChild
+  const counts = {queued:0,sending:0,draft:0,unknown:0}
+  for (const item of outbox.items) counts[item.status]++
+  status.textContent = [counts.sending?'正在发送':'',counts.queued?counts.queued+' 条本机待发':'',
+    counts.unknown?counts.unknown+' 条发送结果待核对':'',counts.draft?counts.draft+' 条草稿待取回':''].filter(Boolean).join(' · ')
+  note.hidden = !status.textContent
+  const saved = outbox.items.find(item=>item.status==='draft' || item.status==='unknown')
+  recovery.hidden = !saved
+  button.textContent = saved?.status==='unknown'?'取回待核对原文':'取回草稿'
+  button.onclick = () => {
+    if (!saved) return
+    const area = form.querySelector('textarea')
+    if (area.value) outbox.items.push({text:area.value,status:'draft'})
+    outbox.items.splice(outbox.items.indexOf(saved),1)
+    area.value = saved.text
+    updateComposer(area)
+    showTextOutbox(form,outbox)
+    area.focus()
+    if (saved.status==='unknown') notify('请先在原会话核对发送结果，再决定是否发送取回的原文。')
+  }
+}
+
+function bindTextOutbox(form, lead, thread) {
+  const key = draftKey('outbox:'+(thread?.id ?? 'lead'))
+  let outbox = textOutboxes.get(key)
+  if (!outbox) {
+    let saved = {}
+    try { saved = JSON.parse(sessionStorage.getItem(key)) || {} } catch { /* Ignore invalid saved state. */ }
+    const items = (saved.items || []).map(({text,status})=>({text,status:status==='sending' || status==='unknown'?'unknown':'draft'}))
+    outbox = {key,items,draft:saved.draft,running:false}
+    textOutboxes.set(key,outbox)
+  }
+  const binding = JSON.stringify([project.coordinator?.id,lead?.conversation,lead?.version,
+    externalProvider(thread),externalSession(thread)])
+  form.dataset.outbox = key
+  form.dataset.binding = binding
+  if (outbox.draft && outbox.draft.binding!==binding) {
+    const saved = outbox.draft
+    const area = form.querySelector('textarea')
+    outbox.items.push({text:saved.text,status:'draft'})
+    if (sessionStorage.getItem(saved.draft)===saved.text) sessionStorage.removeItem(saved.draft)
+    if (form.dataset.draft===saved.draft && area.value===saved.text) area.value = ''
+    outbox.draft = null
+    saveTextOutbox(outbox)
+  }
+  showTextOutbox(form,outbox)
+}
+
+async function drainTextOutbox(outbox) {
+  if (outbox.running) return
+  outbox.running = true
+  const render = () => {
+    saveTextOutbox(outbox)
+    const form = app.querySelector(`[data-outbox="${CSS.escape(outbox.key)}"]`)
+    if (form) showTextOutbox(form,outbox)
+    return form
+  }
+  for (let item; (item=outbox.items.find(entry=>entry.status==='queued'));) {
+    try {
+      const p = state?.projects.find(project=>project.id===item.data.projectId)
+      const thread = p?.threads.find(thread=>thread.id===item.data.threadId)
+      const bound = item.conversation ? p?.lead?.active && p.lead.conversation===item.conversation && p.lead.version===item.data.version
+        : thread?.status==='open' && externalProvider(thread)===item.provider && externalSession(thread)===item.data.sessionId
+      if (!bound || p.coordinator?.id!==item.owner) throw Error('会话绑定或设置已变化。')
+      item.status = 'sending'
+      render()
+      const response = await fetch(item.conversation?'/api/lead':'/api/action',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(item.data),
+        signal:AbortSignal.timeout(30000),
+      })
+      const result = await response.json()
+      if (!response.ok) {
+        if (response.status<500 && response.status!==408) item.status = 'draft'
+        throw Error(result.error || '工作台暂时无法确认发送。')
+      }
+      if (!result.id) throw Error('未收到消息回执。')
+      outbox.items.splice(outbox.items.indexOf(item),1)
+      render()
+      // HTTP acceptance and UI refresh are separate. A delayed refresh must
+      // not turn a confirmed send into an automatic retry.
+      void refresh().catch(()=>{})
+    } catch (issue) {
+      if (item.status==='sending') item.status = 'unknown'
+      for (const pending of outbox.items) if (pending.status==='queued') pending.status = 'draft'
+      if (render()) notify(issue.message+' 可从发送框取回原文。')
+      break
+    }
+  }
+  outbox.running = false
 }
 function latestMemberTasks() {
   const latestTasks = new Map()
@@ -2011,16 +2128,24 @@ app.addEventListener('submit', async e => {
   const mode = e.submitter?.value || form.querySelector('.send').value
   const savedProject = projectId
   const value = area.value
+  const outbox = textOutboxes.get(form.dataset.outbox)
+  if (outbox) {
+    const destination = form.dataset.lead
+      ? {type:'send',version:Number(form.dataset.leadVersion)}
+      : {type:'sendMemberChat',threadId:rightThread,sessionId}
+    outbox.items.push({text:value,status:'queued',owner:project.coordinator?.id,conversation:form.dataset.lead,provider,
+      data:{...destination,projectId:savedProject,text:value,requestId:crypto.randomUUID()}})
+    area.value = ''
+    updateComposer(area)
+    showTextOutbox(form,outbox)
+    area.focus({preventScroll:true})
+    void drainTextOutbox(outbox)
+    return
+  }
   sendingDrafts.add(key)
   updateComposer(area)
   try {
-    if (form.dataset.lead) {
-      if(form.dataset.lead!==project.lead?.conversation || !project.lead.active) throw Error('主会话已改变，草稿已保留。')
-      await leadAction(project,'send',{text:value})
-    } else if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value, mode})
-    else if (rightThread && isCli(childThread)) {
-      await change('sendMemberChat', {threadId:rightThread,sessionId,text:value}, savedProject)
-    }
+    if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value, mode})
     else {
       const pictures = images?.length ? await Promise.all(images.map(encodeImage)) : undefined
       const details = {threadId: child, text: value, pictures}

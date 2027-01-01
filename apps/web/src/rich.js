@@ -44,6 +44,19 @@ const inlineMath = {
   renderer: token => `<span class="math-inline">${escapeHtml(token.text)}</span>`
 }
 
+const tightLabel = {
+  name: 'tightLabel',
+  level: 'inline',
+  tokenizer(source) {
+    if (this.lexer.state.inLink || this.lexer.state.inRawBlock) return
+    // A colon followed by closing stars and a word is not a Markdown
+    // closing delimiter. Treat this common plain-label form as emphasis.
+    const match = /^\*\*([\p{L}\p{N}][\p{L}\p{M}\p{N} /()（）·、-]*[：:])\*\*(?=[\p{L}\p{N}])/u.exec(source)
+    if (match) return {type: 'tightLabel', raw: match[0], text: match[1]}
+  },
+  renderer: token => `<strong>${escapeHtml(token.text)}</strong>`
+}
+
 const writingBlock = {
   name: 'writingBlock',
   level: 'block',
@@ -90,7 +103,7 @@ function markdown(text, images, inBody) {
       return external ? externalLink(external, escapeHtml(label), '打开外部图片') : escapeHtml(label)
     }
   }
-  const parser = new globalThis.marked.Marked({gfm: true, breaks: true, renderer, extensions: [displayMath, inlineMath, writingBlock]})
+  const parser = new globalThis.marked.Marked({gfm: true, breaks: true, renderer, extensions: [displayMath, inlineMath, tightLabel, writingBlock]})
   return globalThis.DOMPurify.sanitize(parser.parse(text), markdownPolicy)
 }
 
