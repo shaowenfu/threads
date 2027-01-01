@@ -1,6 +1,6 @@
 // Node 24 + Chromium. Uses a temporary workbench and synthetic Desktop sockets only.
 import assert from 'node:assert/strict'
-import {openDispatches} from './check-dispatch-panel.mjs'
+import {showOrder} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {chmodSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs'
@@ -87,8 +87,8 @@ async function fixture(t,accounts) {
   const origin='http://127.0.0.1:'+app.server.address().port
   const state=async()=> (await fetch(origin+'/api/state')).json()
   const project=async id=>(await state()).projects.find(item=>item.id===id)
-  async function post(action,status=200) {
-    const response=await fetch(origin+'/api/action',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},
+  async function post(action,status=200,endpoint='/api/action') {
+    const response=await fetch(origin+endpoint,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},
       body:JSON.stringify({requestId:randomUUID(),...action})})
     const value=await response.json()
     assert.equal(response.status,status,value.error)
@@ -178,7 +178,7 @@ async function fixture(t,accounts) {
   const inviteButton=id=>panel.locator('.repo-list button[title="'+id+'"]')
   const releaseButton=id=>panel.locator('.line:has(span[title="'+id+'"]) [data-release]')
   const composer=page.locator('#workers .child-write textarea')
-  const connection=page.locator('#workers .thread-connection [role=status]')
+  const connection=page.locator('#workers .member-state[role=status]')
   const openMember=id=>page.locator('#workers .thread-row[data-id="'+id+'"]').click()
   const waitComposer=id=>page.locator('#workers form[data-external-session="'+id+'"] textarea').waitFor()
   async function send(text) {
@@ -236,7 +236,7 @@ test('project settings invite exact same-name Desktop members, reconnect and rel
   await f.waitComposer(f.gravityA.id)
   const gravityThread=(await f.project(projectA)).threads.find(row=>row.sessionId===f.gravityA.id)
   assert.equal(f.requests.at(-1).sessionId,f.gravityA.id)
-  await f.connection.getByText('Antigravity Desktop 已连接 · 空闲',{exact:true}).waitFor()
+  await f.connection.getByText('空闲',{exact:true}).waitFor()
   f.gravityA.status='active'
   await f.connection.getByText('Antigravity Desktop 处理中 · 可排队',{exact:true}).waitFor()
   f.gravityA.status='idle'
@@ -370,9 +370,10 @@ test('the Coordinator dispatches an approved Antigravity assignment across a sid
   await f.inviteButton(original.id).click()
   await f.waitComposer(original.id)
   target=(await f.project(project)).threads.find(row=>row.sessionId===original.id).id
-  await page.locator('#write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible').click()
+  await page.locator('#write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible').first().click()
   await page.locator('#lead-profile').selectOption(profileId)
   await page.locator('#lead-model').selectOption(model)
+  await page.locator('.lead-setup [data-lead-members] > summary').click()
   await page.locator('#lead-policy').selectOption('auto')
   const check=page.locator('input[name=resident]')
   assert.equal(await check.count(),1)
@@ -384,8 +385,7 @@ test('the Coordinator dispatches an approved Antigravity assignment across a sid
   const input=page.locator('#write form[data-lead]:not([data-lead=""]) textarea')
   await input.fill(question)
   await input.press('Enter')
-  await openDispatches(page)
-  await page.locator('#brief-orders .lead-task [data-action=lead-approve]').click()
+  await page.locator('#timeline .lead-task [data-action=lead-approve]').click()
   const preview=page.locator('#dialog-form .lead-dispatch-preview')
   await preview.waitFor()
   assert.ok((await preview.innerText()).includes(original.id.slice(-8)))
@@ -419,17 +419,22 @@ test('the Coordinator dispatches an approved Antigravity assignment across a sid
   assert.ok(!JSON.stringify(calls).includes(privateAnswer))
   const done=await f.project(project)
   assert.equal(done.coordination.turns.filter(r=>r.origin==='reports').length,1)
-  const card=page.locator('#brief-orders .lead-task[data-order="'+order.id+'"]')
-  await openDispatches(page)
-  await card.locator('[data-action=lead-review]').click()
-  await page.locator('#dialog-form').getByText('成员原始回报').click()
-  await page.locator('#dialog-form').getByText(result,{exact:true}).waitFor()
-  await page.locator('#dialog-form [name=verdict]').selectOption('accept')
-  await page.locator('#dialog-form [name=text]').fill('已复算 126 + 55。')
-  await page.locator('#dialog-form button[type=submit]').click()
-  await page.getByRole('dialog',{name:'核验交付'}).waitFor({state:'hidden'})
-  await openDispatches(page)
-  await card.getByText('已验收',{exact:true}).waitFor()
+  const completed=done.coordination.orders.find(row=>row.id===order.id)
+  assert.equal(completed.status,'review')
+  assert.ok(!completed.verdict)
+  const card=await showOrder(page,order.id)
+  assert.equal(await card.locator('[data-action=lead-review]').count(),0)
+  // Import a historical decision through the legacy action, never the chat UI.
+  const evidence='已复算 126 + 55。'
+  await f.post({type:'review',projectId:project,version:done.lead.version,id:order.id,
+    messageId:completed.messageId,taskVersion:completed.version,verdict:'accept',text:evidence},200,'/api/lead')
+  const accepted=await showOrder(page,order.id)
+  await accepted.locator('[data-status=accepted]').waitFor()
+  const details=accepted.locator('details[data-record="'+order.id+'"]')
+  await details.locator(':scope > summary').click()
+  const note=details.locator('details[data-record="review-'+order.id+'"]')
+  await note.locator(':scope > summary').click()
+  assert.equal(await note.locator('.lead-original').textContent(),evidence)
   assert.equal(sends.length,2)
 })
 

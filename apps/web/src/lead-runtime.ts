@@ -211,6 +211,19 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       const save=pictures && (()=>write(pictures).map((name,index)=>({name,encoded:pictures[index]})))
       return data.clarifications.send(lead,readText(p.text,'消息',32000,!!save),p,save)
     })
+    const scopedReview=p.continueWith!==undefined || p.finishReply!==undefined || p.workspaceChecked!==undefined
+    if(p.type==='review' && scopedReview) return data.transact(requestId,p,()=>{
+      const lead=check(project,p)
+      const row=orders.expecting(lead,readId(p.id,'任务编号'))
+      if(p.verdict!=='accept' || !row.taskId || p.messageId!==row.messageId || p.taskVersion!==row.version) {
+        return conflict('任务版本或执行轮次已更新。')
+      }
+      orders.checkContinuation(lead,row,p)
+      // Adopting a reply is never an instruction to archive the member,
+      // including on receipt replay.
+      return store.brief.acceptInTransaction({requestId,coordinatorId:lead.owner,taskId:row.taskId,
+        version:row.version,messageId:row.messageId,text:p.text,verdict:p.verdict})
+    })
     const lead=check(project,p)
     // Existing review and CLI actions already own their transactions and
     // idempotence checks. Bind them to the selected run, never caller IDs.
@@ -232,7 +245,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         if(p.type==='resolve' && p.confirm===true) return data.transact(requestId,p,()=>orders.closeResident(row,true))
         return conflict('请在原客户端管理常驻成员。')
       }
-      if(p.type==='archive' && (!row.verdict || row.stale || row.delivery!=='answered' || !orders.canArchive(lead,row,p.confirm===true))) {
+      if(p.type==='archive' && !orders.canArchive(lead,row,p.confirm===true,p.allowReported===true)) {
         return conflict('先核对该次交付，再归档成员。')
       }
       if(p.type!=='state' && p.confirm!==true) return conflict('请确认对当前成员执行此操作。')

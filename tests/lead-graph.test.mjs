@@ -3,6 +3,7 @@ import {randomUUID} from 'node:crypto'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import {test} from 'node:test'
 import {setImmediate as tick} from 'node:timers/promises'
 import {createCliRunner} from '../apps/web/src/cli-tasks.ts'
@@ -18,7 +19,7 @@ const job=(key,after=[],priority=1)=>tool('dispatch',{
   deliverable:'One finding.',acceptance:'Give an example.',after,priority
 })
 
-function graph(t,{failBeforeIdentity=false,onReport,onAssessment,...options}={}) {
+function graph(t,{failBeforeIdentity=false,onReport,onAssessment,alternateProfile,...options}={}) {
   const home=mkdtempSync(join(tmpdir(),'threads-lead-graph-'))
   const store=openWorkbench(home)
   const create=name=>store.action(readRequest({type:'createProject',requestId:randomUUID(),name})).id
@@ -56,9 +57,10 @@ function graph(t,{failBeforeIdentity=false,onReport,onAssessment,...options}={})
         toolCalls,text:toolCalls.length?'':'Recorded.'}
     }
   }
+  const profiles=alternateProfile?[profileId,alternateProfile]:[profileId]
   runtime=createLeadRuntime(store,cli,{
-    state:()=>({accounts:[{provider,profileId,canInfer:true,status:'ready',models:[{id:model,label:model}]}]}),
-    provider:(p,id)=>p===provider && id===profileId?fake:undefined
+    state:()=>({accounts:profiles.map(profileId=>({provider,profileId,canInfer:true,status:'ready',models:[{id:model,label:model}]}))}),
+    provider:(p,id)=>p===provider && profiles.includes(id)?fake:undefined
   },changed)
   t.after(()=>{
     runtime.close()
@@ -101,7 +103,7 @@ function graph(t,{failBeforeIdentity=false,onReport,onAssessment,...options}={})
   }
   const review=(row,verdict='accept')=>action('review',{...ids(row),verdict,text:'Checked the example.'})
   const retry=(row,text='Check again.')=>action('retry',{...ids(row),text,confirm:true})
-  return {action,direct,settle,view,order,worker,runs,submit,review,retry,otherProject,store,projectId,profileId}
+  return {action,direct,settle,view,order,worker,runs,submit,review,retry,otherProject,store,projectId,profileId,home}
 }
 
 test('forward dependencies require acceptance of every current version before release',async t=>{
@@ -489,11 +491,11 @@ test('same titles never infer a member and a mismatched follow never opens a rep
   assert.equal(f.view().orders.length,2)
 })
 
-test('chat projection keeps concurrent dispatch controls in the brief across streaming, replay and switching',async t=>{
+test('chat keeps approvals inline and everyday member replies folded across streaming, replay and switching',async t=>{
   globalThis.window={addEventListener(){}}
   globalThis.document={createElement:()=>({dataset:{},querySelectorAll:()=>[]})}
   t.after(()=>{delete globalThis.window;delete globalThis.document})
-  const {projectRows,centerRows,coordinationEntry,dispatchAttention}=await import('../apps/web/src/lead.js')
+  const {projectRows,centerRows,coordinationEntry}=await import('../apps/web/src/lead.js')
   const f=graph(t,{policy:'cli',maxParallel:2})
   await f.submit(job('left'),job('right'),job('queue'),cliJob('held',{requireApproval:true}))
   f.worker('left').finish()
@@ -512,14 +514,16 @@ test('chat projection keeps concurrent dispatch controls in the brief across str
     projectRows(project)
     for(const history of [false,true]) {
       const chat=centerRows(project,project.messages,history)
-      assert.ok(chat.every(m=>!m.exchange && m.kind!=='coordination'))
+      assert.equal(chat.some(m=>m.exchange),history)
+      assert.ok(!chat.some(m=>m.id==='legacy'))
+      assert.deepEqual(chat.filter(m=>m.kind==='coordination').map(m=>m.id),project.dispatchRecords.map(m=>m.id))
       assert.equal(chat.filter(m=>m.text===text).length,1)
       assert.equal(chat.some(m=>m.id==='old'),history)
       assert.ok(chat.some(m=>m.text===turn.input))
     }
-    assert.ok(dispatchAttention(project).size>=2)
     const html=project.dispatchRecords.map(m=>coordinationEntry(m,project).innerHTML).join('')
-    for(const fragment of ['派单详情','进入成员对话','任务与交付','lead-approve','lead-cancel','停止','lead-review'])
+    assert.doesNotMatch(html,/核验交付|任务与交付|lead-review|lead-revise|待验收|brief-task/u)
+    for(const fragment of ['派单详情','lead-turn-details','lead-approve','lead-cancel','停止','data-action="thread"'])
       assert.ok(html.includes(fragment),fragment)
     assert.equal(project.messages.find(m=>m.id==='report').text,'Delivered')
     assert.deepEqual(centerRows({lead:{active:true,conversation:'another'}},project.messages,false),[])
@@ -647,4 +651,210 @@ test('an approved one-shot member archives only after a completed assessment',as
   assert.equal(f.order('temporary').status,'accepted')
   assert.equal(f.order('temporary').archived,1)
   assert.equal(f.runs.size,1)
+})
+
+test('a summarized one-shot report gives the model no archive or dependency authority',async t=>{
+  const f=graph(t,{policy:'cli'})
+  await f.submit(cliJob('note',{oneShot:true}))
+  f.worker('note').finish()
+  await f.settle()
+  const row=f.order('note')
+  assert.equal(row.reported,true)
+  assert.equal(row.archived,0)
+  await f.submit(retireJob('note'))
+  assert.equal(f.order('note').archived,0)
+  assert.equal(f.order('note').verdict,null)
+  await f.submit(job('next',['note']))
+  assert.equal(f.order('note').reported,false)
+  assert.equal(f.order('next').status,'queued')
+  assert.equal(f.runs.size,1)
+})
+
+test('withdrawing an undispatched dependent restores explicit archive and account change without acceptance',async t=>{
+  const alternateProfile=randomUUID()
+  const f=graph(t,{policy:'cli',alternateProfile})
+  await f.submit(cliJob('note',{oneShot:true}))
+  f.worker('note').finish()
+  await f.settle()
+  const note=f.order('note')
+  assert.equal(note.reported,true)
+  const lead=f.store.lead.get(f.projectId)
+  const switchAccount=()=>f.action('configure',{config:{...lead,profileId:alternateProfile},expectedOwner:lead.owner,
+    consent:true,allowReported:true})
+  const archive=allowReported=>f.action('archive',{...ids(note),confirm:true,allowReported})
+  await f.submit(job('next',['note']))
+  const next=f.order('next')
+  assert.equal(next.status,'queued')
+  assert.equal(f.order('note').reported,false)
+  conflict(()=>archive(true))
+  conflict(switchAccount)
+  const stale={...ids(note),verdict:'accept',text:'Continue with the queued task.',continueWith:[next.id]}
+  f.action('cancel',{id:next.id})
+  conflict(()=>f.action('review',stale))
+  conflict(()=>f.action('review',{...stale,continueWith:[]}))
+  conflict(()=>f.action('review',{...stale,continueWith:[],finishReply:true}))
+  await f.settle()
+  assert.equal(f.order('next').status,'withdrawn')
+  assert.equal(f.order('next').messageId,null)
+  assert.equal(f.order('note').reported,true)
+  assert.equal(f.order('note').verdict,null)
+  assert.equal(f.order('note').archived,0)
+  conflict(()=>archive(false))
+  archive(true)
+  assert.equal(f.order('note').archived,1)
+  switchAccount()
+  assert.equal(f.store.lead.get(f.projectId).profileId,alternateProfile)
+  assert.equal(f.order('note').verdict,null)
+  assert.equal(f.runs.size,1)
+})
+
+test('continue checks the exact queued orders before accepting a response and replays the receipt only',async t=>{
+  const f=graph(t,{maxParallel:3})
+  await f.submit(job('base'),job('first',['base']))
+  f.worker('base').finish()
+  await f.settle()
+  const base=f.order('base'),first=f.order('first')
+  const decision={...ids(base),verdict:'accept',text:'Use this reply.',continueWith:[first.id]}
+  await f.submit(job('second',['base']))
+  const second=f.order('second')
+  const both=[first.id,second.id].sort()
+  conflict(()=>f.action('review',decision))
+  conflict(()=>f.action('review',{...decision,continueWith:[first.id,first.id]}))
+  conflict(()=>f.action('review',{...decision,continueWith:both,taskVersion:base.version+1}))
+  conflict(()=>f.action('review',{...decision,continueWith:both,messageId:randomUUID()}))
+  f.action('cancel',{id:first.id})
+  conflict(()=>f.action('review',{...decision,continueWith:both}))
+  conflict(()=>f.action('review',decision))
+  await f.settle()
+  assert.equal(f.order('base').reported,false)
+  assert.equal(f.order('base').verdict,null)
+  assert.equal(f.order('second').status,'queued')
+  assert.equal(f.runs.size,1)
+  conflict(()=>f.action('review',{...decision,continueWith:[],finishReply:true}))
+  conflict(()=>f.action('review',{...decision,continueWith:[second.id],finishReply:true}))
+  const valid={...decision,requestId:randomUUID(),continueWith:[second.id]}
+  const receipt=f.action('review',valid)
+  await f.settle()
+  assert.equal(f.order('base').verdict,'accepted')
+  assert.equal(f.order('first').status,'withdrawn')
+  assert.equal(f.order('second').status,'running')
+  assert.deepEqual(f.action('review',valid),receipt)
+  conflict(()=>f.action('review',{...valid,continueWith:both}))
+  await f.settle()
+  assert.equal(f.runs.size,2)
+})
+
+test('a held assessment stays actionable even without any dependent tasks',async t=>{
+  const f=graph(t,{...autoReviewConfig,onReport:events=>[assess(events[0].messageId,'hold')]})
+  await f.submit(job('held'))
+  f.worker('held').finish()
+  await f.settle()
+  const row=f.order('held')
+  assert.equal(row.assessment.verdict,'hold')
+  assert.equal(row.reported,false)
+  assert.equal(f.view().work.attention,1)
+  conflict(()=>f.action('archive',{...ids(row),confirm:true,allowReported:true}))
+  assert.equal(f.order('held').verdict,null)
+})
+
+test('adopting a protected reply is explicit and never archives a one-shot member',async t=>{
+  const f=graph(t,{...autoReviewConfig,onReport:events=>[assess(events[0].messageId,'hold')]})
+  await f.submit(cliJob('held',{oneShot:true}))
+  f.worker('held').finish()
+  await f.settle()
+  const row=f.order('held')
+  assert.equal(row.assessment.verdict,'hold')
+  const finish={...ids(row),requestId:randomUUID(),verdict:'accept',text:'Checked the held reply.',finishReply:true,continueWith:[]}
+  conflict(()=>f.action('review',{...finish,finishReply:false}))
+  conflict(()=>f.action('review',{...finish,continueWith:undefined}))
+  conflict(()=>f.action('review',{...finish,taskVersion:row.version+1}))
+  assert.equal(f.order('held').verdict,null)
+  const receipt=f.action('review',finish)
+  await f.settle()
+  assert.deepEqual(f.action('review',finish),receipt)
+  assert.equal(f.order('held').verdict,'accepted')
+  assert.equal(f.order('held').archived,0)
+  assert.equal(f.runs.size,1)
+})
+
+test('changing a prerequisite invalidates a pending decision on the dependent reply',async t=>{
+  const f=graph(t)
+  await f.submit(job('source'),job('dependent',['source']))
+  f.worker('source').finish()
+  await f.settle()
+  const source=f.order('source')
+  f.review(source)
+  await f.settle()
+  f.worker('dependent').finish()
+  await f.settle()
+  const dependent=f.order('dependent')
+  assert.equal(dependent.status,'review')
+  assert.equal(dependent.reported,false)
+  const decision={...ids(dependent),verdict:'accept',text:'Use the dependent reply.',finishReply:true,continueWith:[]}
+  f.action('revise',{...ids(source),text:'The source requirements changed.'})
+  conflict(()=>f.action('review',decision))
+  assert.equal(f.order('dependent').verdict,null)
+  assert.equal(f.runs.size,2)
+})
+
+// Inject verification outcomes into the temporary workbench. The scheduler,
+// delivery, receipt lookup and review still run against its actual tables.
+function workspaceFixture(f,...checks) {
+  f.store.cli.jobs.prepare=async ()=>({path:f.home})
+  f.store.cli.jobs.verify=async messageId=>{
+    const status=checks.shift()
+    const result={status,paths:['sample.txt'],passed:status==='passed'}
+    if(status) {
+      const db=new DatabaseSync(join(f.home,'workbench.sqlite'))
+      try {
+        db.prepare('INSERT INTO run_evidence(message_id,verification) VALUES(?,?)').run(messageId,JSON.stringify(result))
+      } finally {db.close()}
+    }
+    return result
+  }
+}
+
+test('only the original workspace check and explicit confirmation can release a dependency',async t=>{
+  const f=graph(t,{policy:'cli'})
+  workspaceFixture(f,'unverified')
+  await f.submit(cliJob('change',{mode:'workspace'}),job('dependent',['change']))
+  f.worker('change').finish()
+  await f.settle()
+  const original=f.order('change')
+  assert.equal(original.status,'review')
+  const accept={...ids(original),verdict:'accept',text:'Checked the patch.',continueWith:[f.order('dependent').id]}
+  conflict(()=>f.action('review',accept))
+  conflict(()=>f.action('review',{...accept,workspaceChecked:'true'}))
+  conflict(()=>f.action('review',{...accept,workspaceChecked:true,finishReply:true,continueWith:[]}))
+  assert.equal(f.order('dependent').status,'queued')
+  assert.equal(f.order('change').verdict,null)
+  f.action('review',{...accept,workspaceChecked:true})
+  await f.settle()
+  assert.equal(f.order('dependent').status,'running')
+  assert.equal(f.order('change').verdict,'accepted')
+})
+
+test('a later passing check cannot replace missing, failed or invalid evidence on the original run',async t=>{
+  const f=graph(t,{policy:'cli'})
+  workspaceFixture(f,null,'failed','invalid','passed')
+  let member
+  for(const key of ['missing','failed','invalid','passed']) {
+    await f.submit(cliJob(key,{mode:'workspace',member}))
+    f.worker(key).finish()
+    await f.settle()
+    const row=f.order(key)
+    assert.equal(row.status,'review')
+    member??=row.threadId
+    assert.equal(row.threadId,member)
+  }
+  const finish={verdict:'accept',text:'Checked the files.',continueWith:[],finishReply:true,workspaceChecked:true}
+  for(const key of ['missing','failed','invalid']) {
+    conflict(()=>f.action('review',{...finish,...ids(f.order(key))}))
+    assert.equal(f.order(key).verdict,null)
+  }
+  const passed=f.order('passed')
+  conflict(()=>f.action('review',{...finish,...ids(passed),workspaceChecked:false}))
+  f.action('review',{...finish,...ids(passed)})
+  assert.equal(f.order('passed').verdict,'accepted')
+  assert.equal(f.order('passed').archived,0)
 })

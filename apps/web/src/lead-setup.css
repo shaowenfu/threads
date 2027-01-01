@@ -8,8 +8,8 @@
 .lead-setup .lead-project { margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .lead-setup .lead-close { flex: none; align-self: flex-start; width: 32px; height: 32px; font-size: 22px; line-height: 1; color: var(--low) }
 .lead-setup-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-inline: clamp(14px, 4vw, 23px) }
-.lead-setup section { padding-block: 14px; display: grid; gap: 8px }
-.lead-setup section + section { border-top: 1px solid var(--line) }
+.lead-setup-body > section { padding-block: 13px; display: grid; gap: 8px }
+.lead-setup-body > section + section { border-top: 1px solid var(--line) }
 .lead-setup h3 { margin: 0; font-size: 14px; font-weight: 620 }
 .lead-setup .lead-adopt label { padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px }
 .lead-setup p { margin: 0; font-size: 12px; line-height: 1.6 }
@@ -20,7 +20,16 @@
   border: 1px solid var(--edge); border-radius: 8px; background: var(--paper); color: inherit; font: inherit;
 }
 .lead-setup .lead-model-search-status { margin-top: 4px }
-.lead-model-alias { overflow-wrap: anywhere }
+.lead-model-alias, .lead-scope { overflow-wrap: anywhere }
+.lead-options > summary { cursor: pointer; font-size: 13px; padding: 4px 0 }
+.lead-options > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 4px }
+.lead-options > summary span { margin-inline-start: 8px; color: var(--low); overflow-wrap: anywhere }
+.lead-option-fields { display: grid; margin: 6px 0 4px; gap: 9px }
+.lead-option-fields > :is([data-cli-policy],.lead-member-policy) > p { margin-block: 5px }
+.lead-option-fields [data-cli-policy] .lead-checkbox { margin-top: 7px }
+.lead-setup .lead-optional { gap: 1px }
+.lead-setup .lead-scope { color: var(--ink) }
+.lead-setup .lead-scope-warning { color: var(--brief-alert) }
 .lead-setup select:disabled, .lead-setup .secondary:disabled { opacity: .62 }
 .lead-setup :is(select,input):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
 .lead-account-actions, .lead-agents { display: flex; flex-wrap: wrap; gap: 6px }
@@ -48,7 +57,7 @@
 .lead-setup footer { border-top: 1px solid var(--line); background: var(--paper) }
 @media (max-width: 360px) {
   .lead-setup header, .lead-setup footer { padding-block: 10px }
-  .lead-setup section { padding-block: 11px }
+  .lead-setup-body > section { padding-block: 11px }
   .lead-grid { column-gap: 7px }
   .lead-setup .lead-resident-list .lead-checkbox { grid-template-columns: auto minmax(0,1fr); row-gap: 1px }
   .lead-resident-list small { grid-column: 2 }

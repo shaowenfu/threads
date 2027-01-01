@@ -1,6 +1,7 @@
 // Optional Chromium check. Use an installed Playwright module or set THREADS_UI_PLAYWRIGHT_MODULE.
 // THREADS_UI_CHROMIUM can point to a local Chromium executable.
 import assert from 'node:assert/strict'
+import {openOptions,openSettings} from './check-dispatch-panel.mjs'
 import {readFile} from 'node:fs/promises'
 
 const playwright = process.env.THREADS_UI_PLAYWRIGHT_MODULE || 'playwright'
@@ -165,7 +166,7 @@ try {
   await path.fill('/fixture/manual')
   await start()
   await composer.waitFor()
-  assert.match(await composer.getAttribute('placeholder'), /目标和验收/)
+  assert.match(await composer.getAttribute('placeholder'), /告诉 Coordinator 你想做什么/u)
   assert.equal(await composer.evaluate(el => document.activeElement === el),true)
   assert.deepEqual(calls.map(({type})=>type), ['createProject','editProject','createCoordinator'])
   assert.deepEqual(Object.keys(calls.at(-1)).sort(),['pathname','projectId','requestId','type'])
@@ -176,10 +177,9 @@ try {
   assert.equal(calls.at(-1).type,'sendCoordinator')
   assert.equal(calls.at(-1).sessionId,'codex-new')
   assert.equal(Object.hasOwn(calls.at(-1),'roleVersion'),false)
-  await page.getByRole('button',{name:/实现.*Codex CLI/}).click()
+  await page.locator('#workers .thread-row[data-id=child]').click()
   const managed = page.locator('#workers')
-  await managed.getByText('工作区交付', {exact:true}).waitFor()
-  await managed.getByText(/输入 1,234 · 输出 45 · 缓存输入 0/).waitFor()
+  await managed.locator('.cli-execution').waitFor()
   await managed.getByText('文件变更').click()
   await managed.getByText('src/a.js').waitFor()
   const direct=managed.getByRole('textbox',{name:'子会话消息'})
@@ -221,7 +221,8 @@ try {
   thread.execution = 'review'
   state.version++
   await page.reload()
-  await managed.getByText('只读评审', {exact:true}).waitFor()
+  await direct.waitFor()
+  assert.equal(await managed.locator('.cli-execution').isVisible(),false)
   await select('empty')
   await start()
   await composer.waitFor()
@@ -337,7 +338,7 @@ try {
   const draftForm = page.locator('#write form[data-setup-draft]')
   await draftForm.waitFor()
   const draftSetup = draftForm.getByRole('button',{name:'设置自建 Coordinator',exact:true})
-  const modelDialog = page.getByRole('dialog',{name:'自建 Coordinator'})
+  const modelDialog = page.locator('.lead-setup')
   const configure = modelDialog.getByRole('button',{name:'保存设置'})
   const chooseModel = async ()=>{
     await modelDialog.getByLabel('账号',{exact:true}).selectOption('fixture-account')
@@ -384,7 +385,7 @@ try {
   modelReady = true
   await draftSetup.click()
   await chooseModel()
-  await consent.check()
+  if(await consent.isVisible()) await consent.check()
   await configure.click()
   await modelDialog.waitFor({state:'hidden'})
   await page.locator('#write form[data-lead="conversation-phase-start"]').waitFor()
@@ -395,9 +396,9 @@ try {
   await page.locator('#timeline').getByText('待讨论的目标',{exact:true}).waitFor()
   const phaseStart = state.projects.find(p=>p.id==='phase-start')
   const leadName = await page.locator('#write .mode').textContent()
-  const modeWork = page.getByRole('button',{name:'持续工作',exact:true})
+  const modeWork = (await openOptions(page)).locator('[data-action=project-mode][data-id=work]')
   await modeWork.click()
-  await page.getByText(/下一轮按计划和验收推进/u).waitFor()
+  await page.locator('#conversation-options[data-mode=work]:not([open])').waitFor()
   assert.equal(await modeWork.getAttribute('aria-pressed'),'true')
   assert.equal(phaseStart.coordination.turns[0].status,'running')
   assert.equal(phaseStart.lead.conversation,'conversation-phase-start')
@@ -406,13 +407,15 @@ try {
   await composer.press('Enter')
   await page.locator('#timeline').getByText('在持续工作模式接着问',{exact:true}).waitFor()
   assert.equal(calls.at(-1).pathname,'/api/lead')
-  assert.equal(await page.getByRole('button',{name:'临时恢复原 Codex'}).count(),0)
+  const options = await openOptions(page)
+  assert.equal(await options.locator('.lead-handoff').isVisible(),false)
+  await page.keyboard.press('Escape')
 
   await select('phase-adopt')
-  await page.getByRole('button',{name:'自建 Coordinator',exact:true}).click()
+  await openSettings(page)
   await chooseModel()
-  await consent.check()
-  const adoption = modelDialog.getByLabel('确认把原 Codex 主会话改为常驻成员')
+  if(await consent.isVisible()) await consent.check()
+  const adoption = modelDialog.getByLabel('确认将原 Codex 主会话移到右栏')
   assert.equal(await adoption.isChecked(),false)
   assert.equal(await configure.isDisabled(),true)
   await adoption.check()
@@ -436,7 +439,7 @@ try {
   handoffBlocked = false
   await configure.click()
   await modelDialog.waitFor({state:'hidden'})
-  await page.getByRole('button',{name:'全部历史',exact:true}).click()
+  await (await openOptions(page)).locator('[data-action=lead-history]').click()
   await page.getByText('原项目历史仍留在本机。',{exact:true}).waitFor()
   const originalMember = managed.locator('.thread-row[data-id=original-member]')
   await originalMember.click()
@@ -455,10 +458,16 @@ try {
 
   const restore = page.locator('.lead-handoff')
   await page.setViewportSize({width:320,height:548})
-  assert.equal(await restore.evaluate(el=>el.getBoundingClientRect().right<=innerWidth),true)
-  assert.ok(await page.locator('#project-mode-hint').isVisible())
-  await page.setViewportSize({width:1280,height:800})
+  // Dismiss the mobile member overlay without deselecting that conversation.
+  await page.keyboard.press('Escape')
+  await openOptions(page)
+  await restore.waitFor()
+  assert.equal(await restore.evaluate(el=>{
+    const rect=el.getBoundingClientRect()
+    return rect.width>0 && rect.left>=0 && rect.right<=innerWidth
+  }),true)
   await restore.click()
+  await page.setViewportSize({width:1280,height:800})
   handoffBlocked = true
   const handoffDialog = page.getByRole('dialog')
   const confirmRestore = handoffDialog.getByRole('button',{name:'临时恢复原 Codex',exact:true})
@@ -472,7 +481,7 @@ try {
   assert.equal(await direct.isVisible(),true)
   handoffBlocked = false
   await confirmRestore.click()
-  await page.getByText('原 Codex 临时担任主会话',{exact:true}).waitFor()
+  await page.locator('#conversation-options .lead-handoff').filter({hasText:'回到自建 Coordinator'}).waitFor({state:'attached'})
   assert.equal(await direct.isVisible(),false)
   assert.equal(calls.at(-1).role,'coordinator')
   assert.equal(calls.at(-1).handoffStamp,'fixture-handoff-history')
@@ -481,6 +490,7 @@ try {
   await page.locator('#timeline').getByText('临时用原主会话继续',{exact:true}).waitFor()
   assert.equal(calls.at(-1).type,'sendCoordinator')
   assert.equal(calls.at(-1).roleVersion,2)
+  await openOptions(page)
   await restore.click()
   const giveBack = handoffDialog.getByRole('button',{name:'回到自建 Coordinator',exact:true})
   assert.equal(await giveBack.isDisabled(),true)
@@ -492,17 +502,18 @@ try {
   assert.equal(await direct.isVisible(),true)
 
   await select('phase-managed')
-  await page.getByRole('button',{name:'自建 Coordinator',exact:true}).click()
-  await modelDialog.getByText('保留原托管 Codex',{exact:true}).waitFor()
+  await openSettings(page)
+  await modelDialog.getByText('原 Codex 会话',{exact:true}).waitFor()
   assert.equal(await adoption.count(),0)
   await chooseModel()
-  await consent.check()
+  if(await consent.isVisible()) await consent.check()
   await configure.click()
   await modelDialog.waitFor({state:'hidden'})
   assert.equal(Object.hasOwn(calls.at(-1),'adopt'),false)
+  await openOptions(page)
   await restore.click()
   await page.getByRole('dialog').getByRole('button',{name:'临时恢复原 Codex',exact:true}).click()
-  await page.getByText('原 Codex 临时担任主会话',{exact:true}).waitFor()
+  await page.locator('#conversation-options .lead-handoff').filter({hasText:'回到自建 Coordinator'}).waitFor({state:'attached'})
   assert.equal(await managed.locator('.thread-row').count(),0)
   assert.match(await page.locator('#write .mode').textContent(),/Codex Coordinator.*已托管 Codex/u)
 

@@ -8,7 +8,7 @@ import {join} from 'node:path'
 import {setTimeout as wait} from 'node:timers/promises'
 import {createWorkbenchServer} from '../apps/web/src/index.ts'
 import {createModelAccounts} from '../apps/web/src/model-accounts.ts'
-import {openDispatches,closeDispatches} from './check-dispatch-panel.mjs'
+import {showOrder} from './check-dispatch-panel.mjs'
 
 if(process.argv.some(arg=>arg==='--live' || arg==='--live-members')) throw Error('This check uses only synthetic sessions.')
 const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE || 'playwright')
@@ -19,6 +19,7 @@ const first='先建议核对合成订单。'
 const follow='续接已恢复的成员。'
 const pause='让成员核对一份可以停止的样例。'
 const ping='你忙时我能继续使用主对话吗？'
+const dependency='用刚才复核的结果核对下一批。'
 const requestTest='申请运行示例项目测试。'
 const finalReport='合成订单中的四个字段已逐项核对。'
 const pingReply='可以，主对话仍然可用。'
@@ -51,6 +52,7 @@ async function upstream(url,settings) {
   const job=last.content===first ? spec('check','核对合成订单','核对合成订单的四个字段。',{requireApproval:true})
     : last.content===follow ? spec('follow','续接复核','在原会话复核已交付字段。',{member:memberId})
     : last.content===pause ? spec('stop','停止样例','保持这一轮运行，等待用户手动停止。')
+    : last.content===dependency ? spec('later','核对另一批','复查另一组合成样例。',{after:['follow']})
     : last.content===requestTest ? spec('tests','项目测试需先确认','申请运行 node 测试。',{mode:'workspace',projectTest:'node'})
     : assert.fail('Unexpected model input')
   return completion('',[{type:'function_call',id:'item-'+job.key,call_id:'call-'+job.key,
@@ -63,6 +65,7 @@ async function worker(job,show,signal) {
     await release.promise
     return finalReport
   }
+  if(job.text.includes('复查另一组')) return '另一组也已检查。'
   if(job.text.includes('手动停止')) {
     await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))
     job.onStopped?.()
@@ -86,7 +89,6 @@ async function until(label,predicate) {
   }
   assert.fail(label+': '+JSON.stringify(p.coordination?.orders.map(o=>[o.key,o.status,o.error??o.reason])))
 }
-const card=id=>page.locator('#brief-orders .lead-task[data-order="'+id+'"]')
 const section=()=>page.locator('#workers')
 const member=id=>section().locator('.member-list-item').filter({has:page.locator('.thread-row[data-id="'+id+'"]')})
 const action=id=>member(id).locator('[data-action=member-status]')
@@ -100,10 +102,6 @@ async function submit(title,label) {
   await dialog.getByRole('button',{name:label,exact:true}).click()
   await dialog.waitFor({state:'hidden'})
 }
-async function assertCleanChat() {
-  assert.equal(await page.locator('#timeline .lead-task, #timeline .lead-record, #timeline .exchange-entry').count(),0)
-}
-
 try {
   await mkdir(source)
   app=createWorkbenchServer(home,join(home,'no-codex.sock'),{dir:join(home,'no-claude-registry')},
@@ -135,10 +133,12 @@ try {
   await settings.getByText(/选择账号后可查看模型|账号已授权/u).waitFor()
   await settings.locator('#lead-profile').selectOption({index:1})
   await settings.locator('#lead-model').selectOption(model)
+  await settings.locator('[data-lead-members] > summary').click()
   await settings.locator('#lead-policy').selectOption('cli')
   await settings.locator('[value=claude-cli]').check()
   assert.equal(await settings.locator('[type=submit]').isDisabled(),true)
-  await settings.getByText(/共享附件、未授权的项目测试和常驻成员派单仍需确认/u).waitFor()
+  await settings.getByText(/共享附件、未授权的测试和桌面会话派发需要确认/u).waitFor()
+  await settings.locator('[data-lead-advanced] > summary').click()
   assert.equal(await settings.locator('[name=autoTest]').inputValue(),'')
   assert.equal(await settings.locator('[name=autoReview]').isChecked(),false)
   await settings.locator('[name=consent]').check()
@@ -148,35 +148,31 @@ try {
   await send(first)
   const suggested=order(await until('explicit confirmation',p=>order(p,'check')?.status==='suggested'),'check')
   assert.equal(launches.length,0)
-  await assertCleanChat()
-  await page.locator('main [data-action=dispatches]').first().click()
-  await card(suggested.id).getByRole('button',{name:'启动',exact:true}).click()
-  await closeDispatches(page)
+  await page.locator('#timeline .lead-task[data-order="'+suggested.id+'"] [data-action=lead-approve]').click()
   const running=order(await until('started',p=>order(p,'check')?.status==='running'),'check')
   memberId=running.threadId
-  await member(memberId).getByText('执行中或有消息排队',{exact:true}).waitFor()
+  await member(memberId).getByText('正在工作',{exact:true}).waitFor()
   assert.equal(await action(memberId).isDisabled(),true)
+  assert.equal(await action(memberId).getAttribute('aria-description'),'执行中或有消息排队')
   await send(ping)
   await page.locator('#timeline').getByText(pingReply,{exact:true}).waitFor()
   assert.equal(order(await project(),'check').status,'running')
   release.resolve()
-  await until('reviewable',p=>order(p,'check')?.status==='review')
-  await member(memberId).getByText('请先处理未完成任务或验收交付',{exact:true}).waitFor()
-  assert.equal(await action(memberId).isDisabled(),true)
-  await assertCleanChat()
-  await section().getByRole('button',{name:'派单详情',exact:true}).click()
-  await card(running.id).getByRole('button',{name:'核验交付',exact:true}).click()
-  const review=page.getByRole('dialog',{name:'核验交付',exact:true})
-  await review.locator('[name=verdict]').selectOption('accept')
-  await review.locator('[name=text]').fill('已人工核对四个字段。')
-  await submit('核验交付','记录结论')
-  const accepted=await until('accepted',p=>order(p,'check')?.status==='accepted')
-  const sessionId=accepted.threads.find(t=>t.id===memberId).sessionId
+  const reported=await until('reported',p=>order(p,'check')?.reported)
+  assert.equal(order(reported,'check').status,'review')
+  assert.ok(!order(reported,'check').verdict)
+  const sessionId=reported.threads.find(t=>t.id===memberId).sessionId
+  const finished=await showOrder(page,running.id)
+  assert.equal(await finished.locator('[data-action=lead-review],[data-action=lead-finishReply],[data-action=lead-setAside],[data-action=lead-continue]').count(),0)
+  await action(memberId).and(page.locator(':enabled')).waitFor()
   await member(memberId).locator('.thread-row').click()
-  await section().locator('.detail-head .cli-choice').waitFor()
+  await section().locator('.child-write .cli-choice').waitFor()
+  assert.equal(await section().locator('[data-action=cli-settings]').count(),1)
   await section().locator('.member-controls [data-action=member-status]').click()
   await submit('归档子会话','归档')
-  await until('archived',p=>p.threads.find(t=>t.id===memberId)?.status==='done')
+  const archived=await until('archived',p=>p.threads.find(t=>t.id===memberId)?.status==='done')
+  assert.equal(order(archived,'check').status,'review')
+  assert.ok(!order(archived,'check').verdict)
   await section().getByRole('button',{name:/^已归档/u}).click()
   await action(memberId).click()
   await submit('恢复子会话','恢复')
@@ -188,34 +184,37 @@ try {
   assert.equal(same.threadId,memberId)
   assert.deepEqual(launches.map(({session,resume})=>({session,resume})),
     [{session:sessionId,resume:false},{session:sessionId,resume:true}])
-  await openDispatches(page)
-  await card(same.id).getByRole('button',{name:'设置状态',exact:true}).click()
-  const stateDialog=page.getByRole('dialog',{name:'成员状态',exact:true})
-  await stateDialog.locator('[name=state]').selectOption('blocked')
-  await stateDialog.locator('[name=reason]').fill('缺少合成输入。')
-  await submit('成员状态','保存')
-  await section().locator('[data-action=filter][data-id=all]').click()
-  await member(memberId).getByText('受阻',{exact:true}).waitFor()
-  await member(memberId).locator('.member-status-reason').getByText('缺少合成输入。',{exact:true}).waitFor()
-  assert.equal(await action(memberId).isDisabled(),true)
+  assert.equal(await (await showOrder(page,same.id)).locator('[data-action=lead-state]').count(),0)
   await send(pause)
   const stopping=order(await until('stoppable task',p=>order(p,'stop')?.status==='running'),'stop')
-  await openDispatches(page)
-  await card(stopping.id).getByRole('button',{name:'停止',exact:true}).click()
+  await (await showOrder(page,stopping.id)).getByRole('button',{name:'停止',exact:true}).click()
   await submit('停止任务','确认')
   await until('confirmed stop',p=>order(p,'stop')?.status==='cancelled')
+  await send(dependency)
+  const held=await until('specific follow-up is waiting',p=>order(p,'later')?.status==='queued')
+  assert.equal(order(held,'follow').verdict,null)
+  const use=page.locator('#timeline [data-order="'+same.id+'"] [data-action=lead-continue]')
+  await use.click()
+  const decision=page.getByRole('dialog',{name:'使用这条回复继续'})
+  await decision.getByText('核对另一批',{exact:true}).waitFor()
+  await decision.getByText('原会话已复核。',{exact:true}).waitFor()
+  assert.equal(await decision.locator('input,textarea').count(),0)
+  assert.equal(launches.length,3)
+  await submit('使用这条回复继续','确认继续')
+  const continued=await until('only the requested follow-up runs',p=>order(p,'later')?.status==='review')
+  assert.equal(order(continued,'follow').verdict,'accepted')
+  assert.equal(order(continued,'check').verdict,null)
   await send(requestTest)
   const guarded=order(await until('test remains gated',p=>order(p,'tests')?.status==='suggested'),'tests')
-  assert.equal(launches.length,3)
-  await openDispatches(page)
-  await card(guarded.id).getByRole('button',{name:'启动',exact:true}).click()
+  assert.equal(launches.length,4)
+  await page.locator('#timeline .lead-task[data-order="'+guarded.id+'"] [data-action=lead-approve]').click()
   await page.getByRole('dialog',{name:'确认派发',exact:true}).getByText(/项目回放.*node --test/u).waitFor()
   await page.keyboard.press('Escape')
-  await assertCleanChat()
-  assert.deepEqual(calls.filter(item=>item.role==='user').map(item=>item.content),[first,ping,follow,pause,requestTest])
+  assert.equal(order(await project(),'tests').status,'suggested')
+  assert.deepEqual(calls.filter(item=>item.role==='user').map(item=>item.content),[first,ping,follow,pause,dependency,requestTest])
   assert.deepEqual(outside,[])
   assert.deepEqual(errors,[])
-  console.log('PASS: compact chat, dispatch approval, live chat during work, manual acceptance and stop, archive and restore, same-session reuse and separate test permission')
+  console.log('PASS: chat approval, live chat, archive without acceptance, same-session restore, stop and separate test permission')
 } finally {
   release.resolve()
   await browser?.close()

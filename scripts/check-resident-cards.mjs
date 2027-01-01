@@ -1,6 +1,6 @@
 // Offline Chromium check for resident dispatch cards. All requests are intercepted.
 import assert from 'node:assert/strict'
-import {openDispatches} from './check-dispatch-panel.mjs'
+import {openOptions,reveal,showOrder} from './check-dispatch-panel.mjs'
 import {readFile} from 'node:fs/promises'
 import {after,before,test} from 'node:test'
 
@@ -87,7 +87,7 @@ async function fixture(t,orders,{threads=[codex,gravity],proposals=[],messages=[
         else row.state=row.status
       } else if(action.type==='retry') {
         orders.push(order(row.id+'-retry',codex,'suggested',{key:row.key,revision:row.revision+1,supplement:action.text}))
-      } else if(action.type!=='review' && action.type!=='revise') unexpected.push(action.type)
+      } else unexpected.push(action.type)
       state.version++
       state.leadRevision++
       return route.fulfill({json:{id:'fixture-receipt'}})
@@ -102,18 +102,23 @@ async function fixture(t,orders,{threads=[codex,gravity],proposals=[],messages=[
     return route.fulfill({contentType:type,body:await readFile(new URL('../apps/web/src/'+file,import.meta.url))})
   })
   await page.goto(origin)
-  await openDispatches(page)
-  const card=id=>page.locator('#brief-orders [data-order="'+id+'"]')
+  const card=id=>page.locator('#timeline .lead-task[data-order="'+id+'"]')
+  const reveal=id=>showOrder(page,id)
+  async function details(id) {
+    const order=await reveal(id)
+    const record=order.locator('details[data-record="'+id+'"]')
+    if(await record.getAttribute('open')===null) await record.locator(':scope > summary').click()
+    return order
+  }
   const dialog=page.getByRole('dialog')
   async function refresh() {
     state.version++
     state.leadRevision++
     await page.evaluate(()=>window.refreshFixture())
   }
-  return {page,card,dialog,actions,project,refresh,submit:async name=>{
+  return {page,card,reveal,details,dialog,actions,project,refresh,submit:async name=>{
     await dialog.getByRole('button',{name,exact:true}).click()
     await dialog.waitFor({state:'hidden'})
-    await openDispatches(page)
   }}
 }
 
@@ -121,13 +126,13 @@ test('single and all-desktop approvals show the complete pinned dispatch before 
   const a=order('first',codex), b=order('second',gravity), c=order('third',gravity)
   const {page,card,dialog,actions,submit}=await fixture(t,[a,b,c])
   const first=card(a.id)
-  await first.getByText(/Codex Desktop · 原桌面会话/u).waitFor()
   await first.getByText(/合成 Codex 原会话 · 会话尾号 11223344/u).waitFor()
   assert.ok(!(await first.textContent()).includes(codex.sessionId))
-  await first.getByRole('button',{name:'启动',exact:true}).click()
+  await first.locator('[data-action=lead-approve]').click()
   await dialog.getByRole('heading',{name:'确认派发'}).waitFor()
   assert.equal(actions.length,0)
   const disclosure=await dialog.textContent()
+  assert.ok(disclosure.includes('Codex Desktop'))
   assert.ok(disclosure.includes('合成 Codex 原会话 · 会话尾号 11223344'))
   assert.ok(!disclosure.includes(codex.sessionId))
   for(const text of ['唤起指定的原会话','原账号额度','回复摘录将交给主模型','原客户端权限','无独立工作副本']) {
@@ -139,7 +144,7 @@ test('single and all-desktop approvals show the complete pinned dispatch before 
   await submit('确认派发')
   assert.deepEqual(actions.map(action=>action.ids),[[a.id]])
 
-  await page.getByRole('button',{name:'全部启动',exact:true}).click()
+  await page.locator('#timeline [data-action=lead-all]').click()
   await dialog.getByText(/Antigravity Desktop/u).first().waitFor()
   assert.equal(actions.length,1)
   assert.equal(await dialog.getByText('合成 Antigravity 原会话 · 会话尾号 22334455',{exact:false}).count(),2)
@@ -149,11 +154,11 @@ test('single and all-desktop approvals show the complete pinned dispatch before 
   assert.equal(await dialog.locator('.lead-dispatch-note').count(),2)
   await submit('确认派发')
   assert.deepEqual(actions.map(action=>action.ids),[[a.id],[b.id,c.id]])
-  await first.getByRole('button',{name:'进入成员对话 ↗',exact:true}).click()
+  await (await showOrder(page,a.id)).locator('[data-action=thread]').click()
   await page.locator('#workers .detail-head').getByRole('heading',{name:codex.title}).waitFor()
 })
 
-test('resident actions distinguish local withdrawal, native delivery, uncertainty and explicit review',async t=>{
+test('resident actions distinguish local withdrawal, native delivery and uncertainty',async t=>{
   const suggested=order('suggested',codex), queued=order('waiting',codex,'queued')
   const scheduled=order('scheduled',codex,'scheduled'), sending=order('sending',gravity,'sending')
   const native=order('native',gravity,'native-queued'), running=order('running',codex,'running')
@@ -165,49 +170,41 @@ test('resident actions distinguish local withdrawal, native delivery, uncertaint
   const staleAnswered=order('stale-answered',codex,'stale',{...revised,delivery:'answered'})
   const reply={id:review.replyId,threadId:codex.id,kind:'reply',provider:codex.provider,createdAt:at,text:'原会话合成证据。'}
   const proposals=[{id:'advice',turnId:native.turnId,orderId:native.id,action:'cancel',reason:'是否还可撤回？',status:'suggested'}]
-  const {page,card,dialog,actions,submit}=await fixture(t,[suggested,queued,scheduled,sending,native,running,unknown,review,failed,staleSent,staleAnswered],
+  const {page,card,reveal,dialog,actions,submit}=await fixture(t,[suggested,queued,scheduled,sending,native,running,unknown,review,failed,staleSent,staleAnswered],
     {messages:[reply],proposals})
-  await card(staleAnswered.id).getByRole('button',{name:'按 v2 重派'}).waitFor()
+  await (await reveal(staleAnswered.id)).getByRole('button',{name:'按 v2 重派'}).waitFor()
   assert.equal(await card(staleSent.id).locator('[data-action=lead-retry]').count(),0)
   for(const row of [sending,native,running]) {
-    await card(row.id).getByText('请到原软件核对投递或执行状态。',{exact:true}).waitFor()
-    assert.equal(await card(row.id).locator('[data-action=lead-cancel]').count(),0)
+    const current=await reveal(row.id)
+    await current.locator('[data-status="'+row.status+'"]').waitFor()
+    assert.equal(await current.locator('[data-action=lead-cancel]').count(),0)
   }
   await card(native.id).getByText('原会话已排队',{exact:true}).waitFor()
   assert.equal(await page.locator('.lead-suggestion [data-action=lead-cancel]').count(),0)
-  assert.equal(await page.locator('.lead-task').locator('[data-action=lead-archive],[data-action=lead-state],[data-action=lead-replace]').count(),0)
+  assert.equal(await page.locator('.lead-task').locator('[data-action=lead-archive],[data-action=lead-state],[data-action=lead-replace],[data-action=lead-review],[data-action=lead-revise]').count(),0)
   for(const row of [suggested,queued]) {
-    await card(row.id).getByRole('button',{name:'撤回',exact:true}).click()
-    await card(row.id).getByText('已撤回',{exact:true}).waitFor()
+    await (await reveal(row.id)).getByRole('button',{name:'撤回',exact:true}).click()
+    await (await reveal(row.id)).getByText('已撤回',{exact:true}).waitFor()
     assert.equal(actions.at(-1).messageId,null)
   }
-  await card(scheduled.id).getByRole('button',{name:'撤回',exact:true}).click()
+  await (await reveal(scheduled.id)).getByRole('button',{name:'撤回',exact:true}).click()
   await dialog.getByRole('heading',{name:'撤回桌面派单'}).waitFor()
   assert.equal(actions.length,2)
   await submit('确认撤回')
   assert.deepEqual([actions.at(-1).type,actions.at(-1).id,actions.at(-1).messageId,actions.at(-1).confirm],
     ['cancel',scheduled.id,scheduled.messageId,true])
 
-  await card(unknown.id).getByText('已过期',{exact:true}).waitFor()
+  await (await reveal(unknown.id)).getByText('已过期',{exact:true}).waitFor()
   assert.equal(await card(unknown.id).locator('[data-action=thread]').count(),0)
   await card(unknown.id).getByRole('button',{name:'核对中断'}).click()
   await dialog.getByText(/只记录已人工核对/u).waitFor()
   await submit('确认核对')
   assert.deepEqual([actions.at(-1).type,actions.at(-1).messageId,actions.at(-1).confirm],['resolve',unknown.messageId,true])
 
-  await card(review.id).getByRole('button',{name:'核验交付'}).click()
-  await dialog.getByText('成员原始回报').click()
-  await dialog.getByText(reply.text,{exact:true}).waitFor()
-  await dialog.getByLabel('结论').selectOption('accept')
-  await dialog.getByLabel('核对依据').fill('合成证据已核对。')
-  await submit('记录结论')
-  assert.deepEqual([actions.at(-1).type,actions.at(-1).messageId,actions.at(-1).verdict],['review',review.messageId,'accept'])
-  await card(review.id).getByRole('button',{name:'修订要求'}).click()
-  await dialog.getByLabel('完整新要求').fill('再核对合成样例的第二行。')
-  await submit('保存版本')
-  assert.deepEqual([actions.at(-1).type,actions.at(-1).taskVersion],['revise',1])
+  const reported=await reveal(review.id)
+  assert.equal(await reported.locator('[data-status=accepted],[data-verdict]').count(),0)
 
-  await card(failed.id).getByRole('button',{name:'重试',exact:true}).click()
+  await (await reveal(failed.id)).getByRole('button',{name:'重试',exact:true}).click()
   await dialog.getByText(/生成一项待确认的桌面派单/u).waitFor()
   await submit('确认重试')
   assert.deepEqual([actions.at(-1).type,actions.at(-1).messageId,actions.at(-1).newMember],['retry',failed.messageId,false])
@@ -219,15 +216,15 @@ test('the card never substitutes another binding or approves an incomplete previ
   const moved=order('moved',codex), incomplete=order('incomplete',gravity,'suggested',{dispatchText:null})
   const replacement={...codex,title:'不同的 Codex 会话',sessionId:'fixture-codex-99887766'}
   const sameSessionOtherMember={...codex,id:'different-member'}
-  const {page,card,actions}=await fixture(t,[moved,incomplete],{threads:[replacement,sameSessionOtherMember,gravity]})
-  const stale=card(moved.id)
+  const {page,card,reveal,actions}=await fixture(t,[moved,incomplete],{threads:[replacement,sameSessionOtherMember,gravity]})
+  const stale=await reveal(moved.id)
   await stale.getByText(/成员绑定已变更/u).waitFor()
   assert.equal(await stale.locator('[data-action=thread],[data-action=lead-approve]').count(),0)
   assert.ok(!(await stale.textContent()).includes(codex.sessionName))
   assert.ok(!(await stale.textContent()).includes(replacement.title))
-  await card(incomplete.id).getByText('派单文字待核对，请刷新。',{exact:true}).waitFor()
+  await (await reveal(incomplete.id)).getByText('派单文字待核对，请刷新。',{exact:true}).waitFor()
   assert.equal(await card(incomplete.id).locator('[data-action=lead-approve]').count(),0)
-  assert.equal(await page.getByRole('button',{name:'全部启动',exact:true}).count(),0)
+  assert.equal(await page.locator('#timeline [data-action=lead-all]').count(),0)
   assert.deepEqual(actions,[])
 })
 
@@ -246,10 +243,11 @@ test('desktop report evidence highlights the original reply even without a mirro
   const reportEvents=rows.map(row=>({kind:'answered',eventId:'event-'+row.id,messageId:row.messageId,orderId:row.id,
     threadId:row.threadId,taskKey:row.key}))
   const {page,actions}=await fixture(t,rows,{threads:[reused,gravity],messages,reportEvents})
-  const report=page.locator('#brief-orders [data-entry="turn-report-turn"]')
+  const report=page.locator('#timeline [data-entry="turn-report-turn"]')
   const log=page.locator('#workers .timeline')
   for(const row of rows) {
-    await openDispatches(page)
+    const recorded=report.locator('button[data-action=result][data-entry="'+row.replyId+'"]')
+    await reveal(recorded)
     const link=report.getByRole('button',{name:row.job.title+' ↗',exact:true})
     await link.locator('..').getByText(new RegExp(row.targetName,'u')).waitFor()
     assert.equal(await link.getAttribute('data-entry'),row.replyId)
@@ -260,31 +258,30 @@ test('desktop report evidence highlights the original reply even without a mirro
   assert.deepEqual(actions,[])
 })
 
-test('review displays second-version requirements for desktop and CLI without showing first-version acceptance',async t=>{
+test('chat details use second-version requirements without borrowing first-version acceptance',async t=>{
   const claude={id:'fixture-cli',title:'CLI 验收成员',provider:'claude-cli',sessionId:'fixture-claude-33445566',
     model:'sonnet',effort:'medium',execution:'review',confirmed:true,lastDelivery:'answered'}
   const desktopText='第 2 版桌面派单要求\n<只核对最终库存。>'
   const cliText='第 2 版 CLI 派单要求\n核对出库记录。'
-  const briefText='项目简报中的第 2 版验收要求。'
+  const recordedText='已保存的第 2 版核对要求。'
   const previous='第 1 版已过期验收要求。'
   const secondVersion={version:2,currentVersion:2}
   const desktop=order('desktop-v2',codex,'review',{...secondVersion,dispatchText:desktopText})
   const cli=order('cli-v2',claude,'review',{...secondVersion,dispatchText:null})
-  const fromBrief=order('cli-brief-v2',claude,'review',{...secondVersion,dispatchText:null,taskId:'fixture-task'})
+  const recorded=order('cli-record-v2',claude,'review',{...secondVersion,dispatchText:null,taskId:'fixture-task'})
   const missing=order('cli-missing-v2',claude,'review',{...secondVersion,dispatchText:null})
-  for(const row of [desktop,cli,fromBrief,missing]) row.job.acceptance=previous
-  for(const row of [cli,fromBrief,missing]) row.job.mode='review'
+  for(const row of [desktop,cli,recorded,missing]) row.job.acceptance=previous
+  for(const row of [cli,recorded,missing]) row.job.mode='review'
   const messages=[{id:cli.messageId,threadId:claude.id,provider:claude.provider,kind:'prompt',text:cliText,createdAt:at}]
-  const tasks=[briefTask(fromBrief,{title:'合成简报任务',requirement:briefText})]
-  const {page,card,dialog,actions}=await fixture(t,[desktop,cli,fromBrief,missing],{threads:[codex,claude],messages,tasks})
-  for(const [row,text] of [[desktop,desktopText],[cli,cliText],[fromBrief,briefText],
-    [missing,'暂无本次派单的要求，请在项目简报核对。']]) {
-    await openDispatches(page)
-    await card(row.id).getByRole('button',{name:'核验交付'}).click()
-    await dialog.getByText('本次派单要求 · 第 2 版',{exact:true}).waitFor()
-    assert.equal(await dialog.locator('details[open] .lead-original').textContent(),text)
-    assert.ok(!(await dialog.textContent()).includes(previous))
-    await dialog.getByRole('button',{name:'关闭',exact:true}).click()
+  const tasks=[briefTask(recorded,{title:'合成历史任务',requirement:recordedText})]
+  const {details,actions}=await fixture(t,[desktop,cli,recorded,missing],{threads:[codex,claude],messages,tasks})
+  for(const [row,text] of [[desktop,desktopText],[cli,cliText],[recorded,recordedText],[missing,null]]) {
+    const card=await details(row.id)
+    const requirement=card.locator('.lead-task-requirements')
+    if(text) assert.equal(await requirement.locator('.lead-original').textContent(),text)
+    else await requirement.getByText('本次派发未记录要求。',{exact:true}).waitFor()
+    assert.ok(!(await card.textContent()).includes(previous))
+    assert.equal(await card.locator('[data-action=lead-review],[data-status=accepted],[data-verdict]').count(),0)
   }
   assert.deepEqual(actions,[])
 })
@@ -302,8 +299,8 @@ test('dispatch details distinguish the current revised requirements and the orig
   for(const row of [awaiting,unmatched,original,rerun]) row.job.acceptance=previousAcceptance
   const tasks=[briefTask(awaiting,{requirement:secondVersion,evidence:'仅第 1 版旧结果的依据。'}),
     briefTask(unmatched,{version:1,requirement:firstVersion}),briefTask(rerun,{requirement:secondVersion})]
-  const {card,actions}=await fixture(t,[awaiting,unmatched,original,rerun],{tasks})
-  for(const row of [awaiting,unmatched,original,rerun]) await card(row.id).getByText('派单详情',{exact:true}).click()
+  const {card,details,actions}=await fixture(t,[awaiting,unmatched,original,rerun],{tasks})
+  for(const row of [awaiting,unmatched,original,rerun]) await details(row.id)
 
   const current=card(awaiting.id)
   await current.getByText('当前任务要求 · 第 2 版',{exact:true}).waitFor()
@@ -316,7 +313,7 @@ test('dispatch details distinguish the current revised requirements and the orig
 
   const missing=card(unmatched.id).locator('.lead-task-requirements')
   await missing.getByText('当前任务要求 · 第 2 版',{exact:true}).waitFor()
-  await missing.getByText('暂无当前版本的任务要求，请在项目简报核对。',{exact:true}).waitFor()
+  await missing.getByText(/暂无当前版本的任务要求/u).waitFor()
   assert.ok(!(await missing.textContent()).includes(firstVersion))
   const old=card(original.id).locator('.lead-task-requirements')
   await old.getByText('完整派单正文 · 第 1 版',{exact:true}).waitFor()
@@ -341,17 +338,16 @@ test('accepted dispatch details show only the review note for the exact task ver
   const evidence='已用 12 月原始账单逐项核对。\n<保留字面文字>。'
   const borrowed='来自其他运行的依据不得显示。'
   const tasks=[briefTask(current,{evidence}),...variants.map(([row,extras])=>briefTask(row,{evidence:borrowed,...extras}))]
-  const {card,actions}=await fixture(t,[current,...variants.map(([row])=>row)],{tasks})
-  const matching=card(current.id)
-  await matching.getByText('派单详情',{exact:true}).click()
+  const {details,actions}=await fixture(t,[current,...variants.map(([row])=>row)],{tasks})
+  const matching=await details(current.id)
   const review=matching.locator('.lead-task-reference').filter({hasText:'验收依据'})
   assert.equal(await review.locator('.lead-original').isVisible(),false)
   await review.getByText('验收依据',{exact:true}).click()
   assert.equal(await review.locator('.lead-original').textContent(),evidence)
   for(const [row] of variants) {
-    await card(row.id).getByText('派单详情',{exact:true}).click()
-    assert.equal(await card(row.id).getByText('验收依据',{exact:true}).count(),0)
-    assert.ok(!(await card(row.id).textContent()).includes(borrowed))
+    const item=await details(row.id)
+    assert.equal(await item.getByText('验收依据',{exact:true}).count(),0)
+    assert.ok(!(await item.textContent()).includes(borrowed))
   }
   assert.deepEqual(actions,[])
 })
@@ -364,11 +360,11 @@ test('detached and same-name rebound residents keep their historical verdicts an
   const initialReplies=old.map(row=>({id:row.replyId,threadId:row.threadId,provider:row.job.agent,kind:'reply',
     text:'保留原始回报：'+row.id+'\n<保持字面原文>',createdAt:at}))
   const tasks=old.map(row=>briefTask(row,{evidence:'核对原回执：'+row.messageId}))
-  const {card,actions,project,refresh}=await fixture(t,rows,{messages:initialReplies,tasks})
+  const {reveal,details,actions,project,refresh}=await fixture(t,rows,{messages:initialReplies,tasks})
   for(const row of old) {
-    await card(row.id).getByText('已验收',{exact:true}).waitFor()
-    assert.equal(await card(row.id).locator('[data-status=accepted]').textContent(),'已验收')
-    assert.equal(await card(row.id).locator('[data-verdict]').count(),0)
+    const current=await reveal(row.id)
+    await current.locator('[data-status=accepted]').waitFor()
+    assert.equal(await current.locator('[data-verdict]').count(),0)
   }
 
   project.threads[0]={id:codex.id,title:codex.title,status:'open',createdAt:at}
@@ -382,12 +378,11 @@ test('detached and same-name rebound residents keep their historical verdicts an
   await refresh()
 
   for(const [i,row] of old.entries()) {
-    const oldCard=card(row.id)
+    const oldCard=await details(row.id)
     await oldCard.getByText('历史验收通过 · 第 1 版',{exact:true}).waitFor()
     assert.equal(await oldCard.locator('[data-status=stale]').textContent(),'已过期')
     assert.equal((await oldCard.locator('[data-verdict=accepted]').textContent()).trim(),'历史验收通过 · 第 1 版')
     assert.equal(await oldCard.locator('[data-status=accepted],[data-action=thread],[data-action=lead-review]').count(),0)
-    await oldCard.getByText('派单详情',{exact:true}).click()
     const report=oldCard.locator('.lead-task-reference').filter({hasText:'原始回报'})
     await report.getByText('原始回报 · 第 1 版',{exact:true}).click()
     assert.equal(await report.locator('.lead-original').textContent(),initialReplies[i].text)
@@ -396,9 +391,8 @@ test('detached and same-name rebound residents keep their historical verdicts an
     assert.equal(await review.locator('.lead-original').textContent(),tasks[i].evidence)
     assert.ok(!(await oldCard.textContent()).includes('新会话的新回报'))
   }
-  const currentCard=card(current.id)
-  await currentCard.getByRole('button',{name:'核验交付'}).waitFor()
-  assert.equal(await currentCard.locator('[data-status=accepted],[data-verdict]').count(),0)
+  const currentCard=await reveal(current.id)
+  assert.equal(await currentCard.locator('[data-action=lead-review],[data-status=accepted],[data-verdict]').count(),0)
   assert.deepEqual(actions,[])
 })
 
@@ -413,12 +407,11 @@ test('revised requirements and inactive coordination distinguish the prior revie
     briefTask(unchanged,{evidence:'退出前的核对依据。'})]
   const messages=[{id:previous.replyId,threadId:previous.threadId,provider:codex.provider,kind:'reply',text:'原版回报。',createdAt:at},
     {id:unchanged.replyId,threadId:unchanged.threadId,provider:gravity.provider,kind:'reply',text:'退出前的原回报。',createdAt:at}]
-  const {card,actions,project,refresh}=await fixture(t,rows,{messages,tasks})
-  const revised=card(previous.id)
+  const {page,reveal,details,actions,project,refresh}=await fixture(t,rows,{messages,tasks})
+  const revised=await details(previous.id)
   await revised.getByText('历史验收通过 · 第 1 版',{exact:true}).waitFor()
   assert.equal(await revised.locator('[data-status=stale]').textContent(),'已过期')
   assert.equal(await revised.locator('[data-status=accepted],[data-action=lead-review]').count(),0)
-  await revised.getByText('派单详情',{exact:true}).click()
   await revised.locator('.lead-task-requirements').getByText('当前第 2 版的任务要求。',{exact:true}).waitFor()
   const review=revised.locator('.lead-task-reference').filter({hasText:'历史验收依据'})
   await review.getByText('历史验收依据 · 第 1 版',{exact:true}).click()
@@ -429,16 +422,19 @@ test('revised requirements and inactive coordination distinguish the prior revie
   rows.push(current)
   tasks[0]=briefTask(current)
   await refresh()
-  await card(current.id).getByRole('button',{name:'核验交付'}).waitFor()
-  assert.equal(await card(current.id).locator('[data-status=accepted],[data-verdict]').count(),0)
+  const currentCard=await reveal(current.id)
+  assert.equal(await currentCard.locator('[data-action=lead-review],[data-status=accepted],[data-verdict]').count(),0)
+  await details(previous.id)
   assert.equal(await revised.getByText('历史验收依据 · 第 1 版',{exact:true}).count(),0)
   await revised.getByText('原始回报 · 第 1 版',{exact:true}).click()
   await revised.getByText('原版回报。',{exact:true}).waitFor()
 
+  const options=await openOptions(page)
+  await options.locator('[data-action=lead-history]').click()
   project.lead.active=false
   project.mode='work'
   await refresh()
-  const exited=card(unchanged.id)
+  const exited=await reveal(unchanged.id)
   await exited.getByText('历史验收通过 · 第 3 版',{exact:true}).waitFor()
   assert.equal(await exited.locator('[data-status=historical]').textContent(),'历史记录')
   assert.equal((await exited.locator('[data-verdict=accepted]').textContent()).trim(),'历史验收通过 · 第 3 版')
@@ -457,14 +453,14 @@ test('a stale CLI order still supports resolving its own missing receipt and sto
     return item
   }
   const unknown=stale(member,'unknown'),inFlight=stale(running,'running')
-  const {card,actions,submit}=await fixture(t,[unknown,inFlight],{threads:[member,running]})
-  const box=card(unknown.id)
+  const {reveal,actions,submit}=await fixture(t,[unknown,inFlight],{threads:[member,running]})
+  const box=await reveal(unknown.id)
   await box.getByText('已过期',{exact:true}).waitFor()
   await box.getByText('回执待核对',{exact:true}).waitFor()
   assert.equal(await box.locator('[data-action=lead-retry],[data-action=lead-state]').count(),0)
   await box.getByRole('button',{name:'核对中断'}).click()
   await submit('确认')
-  await card(inFlight.id).getByRole('button',{name:'停止',exact:true}).click()
+  await (await reveal(inFlight.id)).getByRole('button',{name:'停止',exact:true}).click()
   await submit('确认')
   assert.deepEqual(actions.map(({type,messageId,confirm})=>[type,messageId,confirm]),
     [['resolve',unknown.messageId,true],['cancel',inFlight.messageId,true]])

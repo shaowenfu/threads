@@ -299,7 +299,7 @@ test('36 auto reviews enforce project, agent and model limits and group ordered 
   assert.equal(snapshot.firstCompletedUserRequest.turn,turns[0].id)
   assert.ok(JSON.stringify(snapshot).length<=18000)
   assert.equal(snapshot.lastCompletedUserRequest.excerpt,'after')
-  assert.equal(snapshot.counts.review,36)
+  assert.equal(snapshot.counts.reported,36)
   for(const scope of ['tasks','members']) {
     const seen=new Set()
     let cursor

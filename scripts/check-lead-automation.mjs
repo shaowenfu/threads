@@ -10,7 +10,7 @@ import {join} from 'node:path'
 import {setTimeout as wait} from 'node:timers/promises'
 import {createWorkbenchServer} from '../apps/web/src/index.ts'
 import {createModelAccounts} from '../apps/web/src/model-accounts.ts'
-import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
+import {openOptions,openSettings,reveal,showOrder} from './check-dispatch-panel.mjs'
 
 if(process.argv.length>2) throw Error('This check runs only its offline fixtures.')
 const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE || 'playwright')
@@ -19,7 +19,9 @@ const model='fixture/automatic-review'
 const planned='请安排两项有依赖的文字核对。'
 const ping='成员执行时我能继续和你对话吗？'
 const pingReply='可以，主对话仍然可用。'
-const manualRequest='请执行一项由人验收的文字核对。'
+const manualRequest='请让一名成员核对一段文字。'
+const manualFollowUp='这段文字有几个结果字段？'
+const manualAnswer='有一个结果字段。'
 const legacyRequest='请为原有项目提议一项文字核对。'
 const firstReport='样例 A、B、C 分别有日期、负责人和结果。'
 const secondReport='样例暂未提供结束日期，不能核对。'
@@ -39,7 +41,7 @@ const job=(key,title,goal,extra={})=>({
 })
 const first=job('first','自动核对前置资料','核对样例是否有三个字段。',{agent:'auto',difficulty:'routine'})
 const second=job('second','自动衔接后续资料','核对样例的结束日期。',{after:[first.key]})
-const manual=job('manual','切回人工核验','核对合成文本的结果字段。')
+const manual=job('manual','核对一段文字','核对合成文本的结果字段。')
 const legacy=job('legacy','原项目逐项确认','核对原项目中的示例字段。')
 const tool=(name,args,key)=>({
   type:'function_call',id:'item-'+key,call_id:'call-'+key,status:'completed',name,arguments:JSON.stringify(args),
@@ -122,6 +124,10 @@ async function worker(task,show) {
     await secondWork.promise
     return secondReport
   }
+  if(task.resume) {
+    assert.equal(task.text,manualFollowUp)
+    return manualAnswer
+  }
   assert.match(task.text,/合成文本的结果字段/u)
   return manualReport
 }
@@ -142,7 +148,6 @@ async function until(label,predicate) {
   assert.fail(label+': '+JSON.stringify(orders))
 }
 const settings=()=>page.locator('.lead-setup[open]')
-const card=id=>page.locator('#brief-orders .lead-task[data-order="'+id+'"]')
 const member=id=>page.locator('#workers .thread-row[data-id="'+id+'"]')
 const timeline=()=>page.locator('#timeline')
 async function startSettings() {
@@ -150,13 +155,14 @@ async function startSettings() {
   await settings().waitFor()
 }
 async function saveSettings() {
-  await settings().locator('[name=consent]').check()
+  const consent=settings().locator('[name=consent]:visible')
+  if(await consent.count()) await consent.check()
   await settings().locator('[type=submit]').click()
   await settings().waitFor({state:'hidden'})
 }
 async function selectAccount(firstAccount=false) {
   const form=settings()
-  await form.locator('#lead-provider').selectOption('openrouter')
+  await (await reveal(form.locator('#lead-provider'))).selectOption('openrouter')
   if(firstAccount) {
     await form.locator('[data-account=add]').click()
     await form.locator('input[type=password]').fill('sk-or-automatic-review-fixture')
@@ -181,8 +187,7 @@ async function send(text) {
   await input.press('Enter')
 }
 async function assertCleanChat() {
-  assert.equal(await timeline().locator('.lead-task, .lead-record, .exchange-entry').count(),0)
-  const text=await timeline().textContent()
+  const text=await timeline().innerText()
   for(const hidden of [first.title,first.goal,firstReport,acceptedBecause,second.title,second.goal,secondReport,heldBecause]) {
     assert.ok(!text.includes(hidden), 'Main chat contains dispatch or assessment details')
   }
@@ -229,7 +234,7 @@ try {
   const oldProject=await createProject('模拟旧权限项目')
   await startSettings()
   await selectAccount(true)
-  await settings().locator('#lead-policy').selectOption('confirm')
+  await (await reveal(settings().locator('#lead-policy'))).selectOption('confirm')
   await settings().locator('[value=claude-cli]').check()
   await saveSettings()
   const previous=(await project(oldProject)).lead
@@ -239,9 +244,9 @@ try {
   projectId=await createProject('模拟项目自动推进')
   await startSettings()
   await selectAccount()
-  await settings().locator('#lead-policy').selectOption('cli')
+  await (await reveal(settings().locator('#lead-policy'))).selectOption('cli')
   await settings().locator('[value=claude-cli]').check()
-  await settings().locator('[name=maxParallel]').fill('1')
+  await (await reveal(settings().locator('[name=maxParallel]'))).fill('1')
   const resources=settings().locator('[name=shareResources]')
   const codexProbe=settings().locator('[name=probeCodex]')
   assert.equal(await resources.isChecked(),false)
@@ -313,30 +318,30 @@ try {
   ])
   assert.equal(held.threads.find(t=>t.id===firstOrder.threadId).sessionId,launches[0].sessionId)
   assert.equal(held.threads.find(t=>t.id===secondStarted.threadId).sessionId,launches[1].sessionId)
-  await openDispatches(page)
-  const resourcePanel=page.locator('details.brief-resources')
-  await resourcePanel.locator(':scope > summary').click()
+  const options=await openOptions(page)
+  await options.locator('[data-action=resources]').click()
+  const resourcePanel=page.getByRole('dialog',{name:'成员模型与额度',exact:true})
   await resourcePanel.getByRole('button',{name:'刷新 Codex'}).click()
   await resourcePanel.getByText('额度受限',{exact:true}).waitFor()
   assert.match(await resourcePanel.textContent(),/test-sol/)
   assert.match(await resourcePanel.textContent(),/MiniMax-M4/)
   assert.doesNotMatch(await resourcePanel.textContent(),/PRIVATE-ACCOUNT/)
-  assert.match(await card(firstOrder.id).textContent(),/自动选择/)
-  await resourcePanel.locator(':scope > summary').click()
-  for(const [assigned,label,evidence] of [
-    [firstOrder,'Coordinator 自动核验 · 已通过',acceptedBecause],
-    [secondStarted,'Coordinator 自动核验 · 留待人工核对',heldBecause],
+  await resourcePanel.getByRole('button',{name:'关闭',exact:true}).click()
+  const firstCard=await showOrder(page,firstOrder.id)
+  await reveal(firstCard.getByText(/自动选择/u))
+  for(const [assigned,status,evidence] of [
+    [firstOrder,'accepted',acceptedBecause],
+    [secondStarted,'review',heldBecause],
   ]) {
-    await card(assigned.id).getByText(label,{exact:true}).click()
-    await card(assigned.id).getByText(evidence,{exact:true}).waitFor()
+    const card=await showOrder(page,assigned.id)
+    await card.locator('[data-status="'+status+'"]').waitFor()
+    await reveal(card.getByText(evidence,{exact:true}))
+    await card.getByText(evidence,{exact:true}).waitFor()
+    assert.equal(await card.locator('[data-action=lead-review]').count(),0)
   }
-  await card(secondStarted.id).getByRole('button',{name:'核验交付',exact:true}).waitFor()
-  await closeDispatches(page)
-  await assertCleanChat()
 
-  await page.locator('[data-action=lead-setup]:visible').first().click()
-  await settings().waitFor()
-  await settings().locator('[name=shareResources]').uncheck()
+  await openSettings(page)
+  await (await reveal(settings().locator('[name=shareResources]'))).uncheck()
   assert.equal(await settings().locator('[name=probeCodex]').isChecked(),false)
   await settings().locator('[name=shareDetails]').uncheck()
   assert.equal(await settings().locator('[name=autoReview]').isChecked(),false)
@@ -350,18 +355,25 @@ try {
   assert.equal((await project()).coordination.resources,undefined)
   const before=probes
   await send(manualRequest)
-  const review=await until('new delivery stays manual after changing project permissions',p=>{
+  const reported=await until('ordinary reply gets no automatic assessment',p=>{
     const current=order(p,manual.key)
-    return current?.status==='review' && unreviewed.includes(current.messageId)
+    return current?.reported && unreviewed.includes(current.messageId)
   })
-  await openDispatches(page)
   assert.equal(probes,before)
-  assert.equal(await resourcePanel.isVisible(),false)
-  const manualCard=card(order(review,manual.key).id)
-  await manualCard.getByRole('button',{name:'核验交付',exact:true}).waitFor()
-  assert.equal(await manualCard.locator('[data-record^=assessment-]').count(),0)
-  await closeDispatches(page)
-  assert.equal(launches.length,3)
+  assert.equal(await (await openOptions(page)).locator('[data-action=resources]').isVisible(),false)
+  await page.keyboard.press('Escape')
+  const reply=order(reported,manual.key)
+  const manualCard=await showOrder(page,reply.id)
+  assert.equal(await manualCard.locator('[data-action=lead-review], [data-record^=assessment-]').count(),0)
+  await member(reply.threadId).click()
+  const child=page.locator('#workers .child-write textarea')
+  await page.locator('#workers .timeline').getByText(manualReport,{exact:true}).waitFor()
+  await child.fill(manualFollowUp)
+  await child.press('Enter')
+  await page.locator('#workers .timeline').getByText(manualAnswer,{exact:true}).waitFor()
+  assert.equal(launches.length,4)
+  assert.equal(launches.at(-1).sessionId,launches.at(-2).sessionId)
+  assert.equal(launches.at(-1).resume,true)
 
   await page.reload()
   await page.locator('#projects').getByRole('button',{name:'模拟旧权限项目',exact:true}).click()
@@ -372,11 +384,11 @@ try {
   projectId=oldProject
   await send(legacyRequest)
   await until('old project still requires per-task approval',p=>order(p,legacy.key)?.status==='suggested')
-  assert.equal(launches.length,3)
+  assert.equal(launches.length,4)
   assert.deepEqual(outside,[])
   assert.deepEqual(pageErrors,[])
   assert.deepEqual(fixtureErrors,[])
-  console.log('PASS: scoped automatic assessment, dependency unlock, manual hold, clean chat and unchanged older project policy')
+  console.log('PASS: scoped automatic assessment, dependency unlock, report follow-up and unchanged older project policy')
 } finally {
   firstWork.resolve()
   firstConclusion.resolve()

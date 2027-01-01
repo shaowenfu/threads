@@ -225,3 +225,25 @@ test('a fresh research member rejects a quote from the preceding committed snaps
   assert.equal(f.order('dependent').status,'queued')
   assert.deepEqual(f.eligible,[f.order('old').messageId])
 })
+
+test('only intact read-only citations can finish a standalone exchange without a verdict',async t=>{
+  const f=fixture(t)
+  f.configure({autoReview:false})
+  for(const [key,body,reported] of [
+    ['intact',quote(1),true],['absent','No citation.',false],['ambiguous',quote(1)+'\n'+quote(2),false],
+  ]) {
+    f.send(job(key))
+    const worker=await f.worker(key)
+    worker.reply(body)
+    await f.completed(key)
+    const row=f.order(key)
+    assert.equal(row.reported,reported)
+    assert.equal(row.verdict,null)
+    assert.equal(row.status,'review')
+    const archive=()=>f.action('archive',{id:row.id,messageId:row.messageId,confirm:true,allowReported:true})
+    if(reported) archive()
+    else assert.throws(archive,{status:409})
+    assert.equal(Boolean(f.order(key).archived),reported)
+  }
+  assert.deepEqual(f.eligible,[])
+})

@@ -1,6 +1,5 @@
 // Offline Chromium regression. All requests, including approvals, are intercepted.
 import assert from 'node:assert/strict'
-import {openDispatches} from './check-dispatch-panel.mjs'
 import {readFile} from 'node:fs/promises'
 import {after,before,test} from 'node:test'
 
@@ -90,7 +89,6 @@ async function pageWith(t,state) {
 test('a background update keeps the selected approval button, with the same task ID',async t=>{
   const state=sample({suggestions:12})
   const {page,refresh,approvals}=await pageWith(t,state)
-  await openDispatches(page)
   const button=page.locator('[data-action=lead-approve][data-id="'+actionId+'"]')
   await button.focus()
   state.projects[0].coordination.orders[0].reason=change
@@ -105,7 +103,6 @@ test('a background update keeps the selected approval button, with the same task
 test('a removed approval button does not transfer Enter to another task',async t=>{
   const state=sample({suggestions:12})
   const {page,refresh,approvals}=await pageWith(t,state)
-  await openDispatches(page)
   const button=page.locator('[data-action=lead-approve][data-id="'+actionId+'"]')
   await button.focus()
   const changed=state.projects[0].coordination.orders[9]

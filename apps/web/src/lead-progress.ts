@@ -1,10 +1,10 @@
 export type PublicOrder={
   id:string;key:string;turnId:string;revision:number;guideVersion:number;checkedGuide:number
-  status:string;stale:number|boolean|null;basisChanged?:boolean
+  status:string;stale:number|boolean|null;basisChanged?:boolean;reported?:boolean
   job:{title:string;after:readonly string[]};messageId:string|null;delivery:string|null;verdict:string|null
 }
 
-type Stage='accepted'|'active'|'attention'|'waiting'|'closed'
+type Stage='accepted'|'reported'|'active'|'attention'|'waiting'|'closed'
 type Hint={key:string;action:string;priority:number}
 type Assessment={stage:Stage;invalid:boolean;hint?:Hint;blockedBy?:string}
 
@@ -28,6 +28,8 @@ function receipt(row:PublicOrder,guideVersion:number):Assessment {
   if(status==='accepted' && verdict==='accepted' && delivery==='answered' && row.messageId) {
     return {stage:'accepted',invalid:false}
   }
+  if(row.reported && status==='review' && delivery==='answered' && row.messageId && verdict===null)
+    return {stage:'reported',invalid:false}
   if(status==='review' || delivery==='answered') return {stage:'attention',invalid:false,hint:hint(key,'核对并验收交付',2)}
   if(status==='waiting_user') return {stage:'attention',invalid:false,hint:hint(key,'在成员会话回复问题',1)}
   if(status==='suggested') return {stage:'attention',invalid:false,hint:hint(key,'确认是否启动派发',3)}
@@ -120,7 +122,7 @@ export function workProgress(rows:readonly PublicOrder[],guideVersion:number) {
   }
   markCycles(newest,results)
 
-  const counts:Record<Stage,number>={accepted:0,active:0,attention:0,waiting:0,closed:0}
+  const counts:Record<Stage,number>={accepted:0,reported:0,active:0,attention:0,waiting:0,closed:0}
   let next:Hint|undefined
   const steps=[...newest.values()].map(({id,key,turnId,status,job})=>{
     const state=results.get(key)!

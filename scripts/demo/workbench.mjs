@@ -12,71 +12,74 @@ export const memberEffort='default'
 const model='demo-coordinator'
 
 const zh={
-  goal:'创建 Issue 超时后重试，怎样避免重复建单？请两位成员并行评审接口规则和回归用例。',
-  followUp:'再考虑两个请求同时到达。验收时要能查出到底创建了几条。',
-  memberQuestion:'同一个请求键，重试时改了标题，应该覆盖原 Issue 吗？',
-  summaryRequest:'把核对过的规则整理成一份回归清单。',
-  started:'已并行派发两项评审。Claude Code 看 POST /issues 的幂等规则，Antigravity 设计重试和并发用例。',
-  received:'会把并发提交单列一项。除了比对返回的 ID，还要检查数据库只新增一条 Issue。',
-  memberAnswer:'不覆盖。建议返回 409，保留原标题。要创建另一个 Issue，请换一个请求键。',
-  summaryTitle:'POST /issues · 回归清单',
-  summary:'- **超时重试**　同键同内容，返回首次创建的 ID。\n- **并发提交**　同时发两次，核对 ID 相同，数据库只新增一条。\n- **标题冲突**　同键改标题，返回 409，原标题不变。\n\n以上是评审建议，尚未执行测试。',
-  scope:'只评审合成接口场景，不修改代码，不执行测试。',
+  project:'深色模式',
+  goal:'深色模式刷新后重置了。请一位成员想想可能原因，另一位帮我列回归用例。',
+  followUp:'再考虑一下：开着两个标签页时，切换主题也要同步。',
+  memberQuestion:'另一个标签页收到主题变化时，也要再写一遍偏好吗？',
+  summaryRequest:'把修复思路和要检查的情况一起总结一下。',
+  started:'Claude Code 在想刷新后重置的原因，Antigravity 在整理回归用例。',
+  received:'可以。除了检查刷新后是否保留主题，也要检查另一个标签页会不会及时更新。',
+  memberAnswer:'只更新另一个标签页的界面就行。把写入留给用户主动切换的那一刻，避免两个标签页互相重复写入。',
+  summaryTitle:'让主题设置在刷新和跨标签时生效',
+  summary:'- **刷新**　页面首次绘制前读取保存的主题。\n- **同步**　用户切换时保存偏好，其他标签页收到变化后更新界面。\n- **回归用例**　深色模式下刷新。双标签页里切换一次，观察另一个是否跟上。',
+  scope:'只根据对话里的现象提出建议。',
   jobs:[
-    {title:'评审幂等规则',goal:'评审 POST /issues 的请求去重规则。',deliverable:'说明请求键的范围和重试结果。',acceptance:'能区分同一请求和两次独立创建。'},
-    {title:'设计回归用例',goal:'为 Issue 创建接口设计超时重试和并发用例。',deliverable:'列出请求顺序与预期结果。',acceptance:'能用返回的 ID 和新增记录数判断是否重复。'},
+    {title:'主题为什么会重置？',goal:'给出主题刷新后重置的一个可能原因。',deliverable:'一个可尝试的修复思路。'},
+    {title:'主题切换怎么测？',goal:'为刷新后主题重置整理少量回归用例。',deliverable:'两条可在浏览器里尝试的用例。'},
   ],
   results:[
-    '建议按项目、调用人和请求键去重。\n\n同键同内容重试时，返回原 Issue 的 ID。两个独立的创建请求各用一个新键。',
-    '建议覆盖两种情况。\n\n1. 首次响应丢失后重试，核对 ID 相同。\n2. 同键同内容并发两次，等待两次返回后核对 ID 相同，且数据库只新增一条。',
+    '可能只切换了页面里的状态。试试把主题偏好保存到本地存储，刷新时在首次绘制前读取。这样也能避免页面先闪成另一种主题。',
+    '先切到深色再刷新，检查是不是仍为深色。再打开两个标签页，在第一个切回浅色，观察另一个是否同步更新。',
   ],
-  progress:['正在核对请求键和重试规则','正在整理超时和并发用例','正在核对重试时标题变化的处理方式'],
-  done:'两份评审意见已交回，可在项目简报中逐项核验。',
+  progress:['在想主题偏好可能存在哪里','在整理刷新和双标签用例','在想另一个标签页怎样响应'],
+  done:'两位成员都回了。一个建议保存主题偏好，另一个列了刷新和双标签用例。',
   label:'模拟模型',environment:'离线演示',
-  guide:{goal:'防止重试重复创建 Issue。',constraints:'只做文本评审，不改代码，不执行测试。',acceptance:'覆盖超时、并发和冲突，给出预期结果。'},
 }
 
 const en={
-  goal:'Can retries create duplicate issues? Review the API and test plan in parallel.',
-  followUp:'Include simultaneous requests. How do we count new issues?',
-  memberQuestion:'What if I reuse the key but change the title? Should that overwrite the issue?',
-  summaryRequest:'Turn the two reviews into a regression checklist.',
-  started:'Claude Code is reviewing POST /issues. Antigravity is drafting regression tests.',
-  received:'I’ll check for matching IDs and exactly one new row in the database.',
-  memberAnswer:'No. Return 409 and keep the original title. To create a separate issue, use a new key.',
-  summaryTitle:'POST /issues · Regression checklist',
-  summary:'- **Timeout** — Retry with the same key and body. Expect the original ID.\n- **Concurrent requests** — Send both at once. Expect the same ID and one new row.\n- **Changed title** — Reuse the key. Expect 409 and no change to the title.\n\nProposed checks only. No tests have run.',
-  scope:'Review this example only. Do not edit code or run tests.',
+  project:'Dark mode',
+  goal:'Dark mode resets on reload. Can one member suggest a cause and the other propose regression checks?',
+  followUp:'One more thing. Theme changes should sync across two open tabs.',
+  memberQuestion:'When another tab sees the theme change, should it save that preference again?',
+  summaryRequest:'Sum up the possible fix and the checks we should try.',
+  started:'Claude Code is thinking through the reset. Antigravity is drafting regression checks.',
+  received:'I’ll include both reload persistence and whether the other tab updates after a change.',
+  memberAnswer:'Just update the other tab’s UI. Write the preference when a user toggles the theme, so tabs don’t echo updates back and forth.',
+  summaryTitle:'Keep the theme across reloads and tabs',
+  summary:'- **Reload** — Read the saved theme before the first paint.\n- **Sync** — Save on a user toggle. Other tabs update when they see the change.\n- **Checks to try** — Reload in dark mode, then switch themes with two tabs open.',
+  scope:'Make suggestions based on the behavior described in chat.',
   jobs:[
-    {title:'Review retry rules',goal:'Review idempotency for POST /issues.',deliverable:'Define key scope and retry behavior.',acceptance:'Distinguish a retry from a new issue.'},
-    {title:'Draft regression tests',goal:'Cover timeouts and concurrent requests.',deliverable:'List requests and expected results.',acceptance:'Check response IDs and the number of new rows.'},
+    {title:'Why does the theme reset?',goal:'Suggest a possible reason the theme resets on reload.',deliverable:'One potential fix to try.'},
+    {title:'How can we check theme switching?',goal:'Suggest a couple of regression checks for theme settings.',deliverable:'Two cases to try in a browser.'},
   ],
   results:[
-    'Scope the idempotency key to the project and caller.\n\nA retry with the same key and body should return the original issue ID. Use a fresh key for a new issue.',
-    '1. Drop the first response, then retry. Expect the original ID.\n2. Send two concurrent requests with the same key and body. Expect matching IDs and one new row.',
+    'The toggle may only change in-memory state. Try saving the theme in local storage and loading it before the first paint. That can also prevent a flash of the wrong theme.',
+    'Switch to dark mode and reload. It should stay dark. Then open two tabs, switch the first back to light, and check whether the other tab updates.',
   ],
-  progress:['Reviewing key scope and retries','Planning timeout and concurrency checks','Checking what happens when a retry changes the title'],
-  done:'Both reviews are ready in the project brief.',
+  progress:['Thinking through where the theme preference might live','Drafting reload and two-tab checks','Thinking through how the other tab should react'],
+  done:'Both members replied. One suggested saving the theme preference. The other proposed checks for reloads and two tabs.',
   label:'Simulated model',environment:'Offline demo',
-  guide:{goal:'Prevent duplicate issues on retry.',constraints:'Review only. Do not edit code or run tests.',acceptance:'Specify expected results for timeouts, concurrent requests and conflicts.'},
 }
 
 export async function startDemo(english=false) {
   const scene=english?en:zh
   const {goal,followUp,memberQuestion,summaryRequest,started,received,memberAnswer,summaryTitle,results}=scene
   const finalAnswer='**'+summaryTitle+'**\n\n'+scene.summary
-  const jobs=scene.jobs.map((job,index)=>({...job,key:index?'cases':'rules',agent:index?'agy-cli':'claude-cli',
-    mode:'review',model:'default',effort:'default',scope:scene.scope}))
+  // Dispatch requires a response description and criteria even for an ordinary
+  // chat task. Use the same plain expectation for both fields.
+  const jobs=scene.jobs.map((job,index)=>({...job,key:index?'checks':'cause',agent:index?'agy-cli':'claude-cli',
+    mode:'review',model:'default',effort:'default',scope:scene.scope,acceptance:job.deliverable}))
   const home=await mkdtemp(join(tmpdir(),'threads-record-demo-'))
-  const path=join(home,'issue-api')
+  const path=join(home,'theme-preference')
   await mkdir(path)
   const profileId=randomUUID()
   const dispatches=[]
   const gates=jobs.map(()=>Promise.withResolvers())
   function run(index) {
     return async (job,progress,signal,identify)=>{
-      identify?.(job.resume?job.sessionId:randomUUID())
-      dispatches.push({index,resume:job.resume,sessionId:job.sessionId,model:job.model,effort:job.effort})
+      const sessionId=!job.resume && identify?randomUUID():job.sessionId
+      identify?.(sessionId)
+      dispatches.push({index,resume:job.resume,sessionId,model:job.model,effort:job.effort})
       if (job.resume) {
         assert.equal(index,0)
         assert.ok(job.sessionId)
@@ -144,11 +147,10 @@ export async function startDemo(english=false) {
     }
     await fetch(origin+'/api/lead/accounts')
     const {id:projectId}=await project()
-    await post('/api/action',{type:'editProject',projectId,path,name:'Issue API',environment:scene.environment})
-    const configured=await post('/api/lead',{type:'configure',projectId,version:0,expectedOwner:null,consent:true,
+    await post('/api/action',{type:'editProject',projectId,path,name:scene.project,environment:scene.environment})
+    await post('/api/lead',{type:'configure',projectId,version:0,expectedOwner:null,consent:true,
       config:{provider:provider.id,profileId,model,effort:'default',policy:'auto',maxParallel:2,
         agents:jobs.map(job=>job.agent),shareReports:false,shareMembers:false}})
-    await post('/api/lead',{type:'saveGuide',projectId,version:configured.version,guideVersion:0,confirm:true,...scene.guide})
     async function until(condition,label) {
       const end=Date.now()+6000
       let current

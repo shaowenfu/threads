@@ -1,231 +1,174 @@
 import {language,translate} from './localization.js'
 const fields = [
-  ['goal',translate("目标"),600,3],
-  ['constraints',translate("不得违反的约束"),1600,4],
-  ['acceptance',translate("验收条件"),800,3],
+  ['goal',translate("目标")],
+  ['constraints',translate("约束")],
+  ['acceptance',translate("验收条件")],
 ]
 const views = new WeakMap()
-const drafts = new Map()
 const dates = new Intl.DateTimeFormat(language,{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
-let activeEditor
+let activeViewer
 
-const hasRequirements = guide => fields.some(([name])=>guide[name]?.trim())
+const hasInstructions = guide => fields.some(([name])=>guide[name]?.trim())
 
 export function renderGoals(container, project, action) {
-  if (activeEditor && !activeEditor.view.panel.isConnected) activeEditor.dialog.close()
+  if (activeViewer && !activeViewer.view.panel.isConnected) activeViewer.dialog.close()
   const guide = project?.lead?.active && project.coordination?.guide
   const key = guide ? JSON.stringify([project.id,project.lead.conversation]) : null
   let view = views.get(container)
-  if (view && view.key!==key) {
-    if (activeEditor?.view===view) activeEditor.dialog.close()
+  if (view && (view.key!==key || view.panel.parentNode!==container)) {
+    if (activeViewer?.view===view) activeViewer.dialog.close()
     views.delete(container)
     container.replaceChildren()
     view = undefined
   }
   if (!guide) return
   if (!view) {
-    const panel = document.createElement('section')
+    const panel = document.createElement('div')
     panel.className = 'lead-goals'
-    panel.setAttribute('aria-label',translate("项目要求"))
-    panel.innerHTML = `<details><summary>${translate("固定项目要求")} <span></span></summary><dl></dl></details>`+
-      '<button type="button" class="secondary" aria-haspopup="dialog"></button>'
-    const button = panel.querySelector('button')
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.viewLegacyGuide = ''
+    button.setAttribute('aria-haspopup','dialog')
+    button.textContent = translate("查看以往说明")
+    panel.append(button)
     view = {key,panel,button}
-    button.onclick = () => editGoals(view)
+    button.onclick = () => viewInstructions(view)
     views.set(container,view)
+    // The project background editor appends its menu item to this same group.
     container.replaceChildren(panel)
   }
   view.project = project
   view.action = action
-  if (view.version!==guide.version) {
-    view.version = guide.version
-    const configured = hasRequirements(guide)
-    view.panel.querySelector('summary span').textContent = guide.version ? 'v'+guide.version : translate("未设置")
-    view.button.textContent = configured ? translate("编辑要求") : translate("设置要求")
-    if (language==='en') view.button.setAttribute('aria-label', configured ? translate("编辑固定要求") : translate("设置固定要求"))
-    const list = view.panel.querySelector('dl')
-    list.replaceChildren()
-    if (!configured) {
-      const label = document.createElement('dt')
-      label.textContent = translate("暂无固定要求")
-      list.append(label)
-    }
-    for (const [name,label] of fields) {
-      if (!guide[name]?.trim()) continue
-      const term = document.createElement('dt')
-      const description = document.createElement('dd')
-      term.textContent = label
-      description.textContent = guide[name]
-      list.append(term,description)
-    }
-  }
-  if (activeEditor?.view===view) activeEditor.sync()
+  view.button.hidden = !hasInstructions(guide)
+  if (activeViewer?.view===view) activeViewer.sync()
 }
 
-function editGoals(view) {
-  if (document.querySelector('dialog[open]')) return
+function viewInstructions(view) {
+  const guide = {...view.project.coordination.guide}
+  if (!hasInstructions(guide) || document.querySelector('dialog[open]')) return
+  const versions = [guide,...(view.project.coordination.guideHistory ?? [])
+    .filter(item=>item.version!==guide.version && hasInstructions(item)).map(item=>({...item}))]
   const dialog = document.createElement('dialog')
-  dialog.className = 'lead-goals-dialog'
+  dialog.className = 'lead-goals-dialog lead-goals-viewer'
   dialog.setAttribute('aria-labelledby','lead-goals-title')
   dialog.innerHTML = `
     <form>
       <header>
-        <h2 id="lead-goals-title">${translate("固定项目要求")}</h2>
+        <h2 id="lead-goals-title">${translate("以往说明")}</h2>
         <button type="button" class="lead-goals-close" aria-label="${translate("关闭")}">×</button>
       </header>
       <div class="lead-goals-body">
         <p class="lead-goals-project"></p>
-        <p>${translate("从下一轮起，当前项目的当前主模型对话会收到这些要求。成员只会看到派给自己的内容。")}</p>
-        <p>${translate("保存后请重新核对待发任务。在途成员会继续执行。")}</p>
-        <div class="lead-goals-history" hidden>
-          <label for="lead-goals-history">${translate("载入版本")}</label>
-          <div><select id="lead-goals-history"></select><button type="button" class="secondary" data-load>${translate("载入草稿")}</button></div>
+        <div class="lead-goals-history" ${versions.length===1?'hidden':''}>
+          <label for="lead-goals-history">${translate("版本")}</label>
+          <select id="lead-goals-history"></select>
         </div>
-        ${fields.map(([name,label,limit,rows])=>`
-          <label for="lead-goals-${name}">${label}</label>
-          <textarea id="lead-goals-${name}" name="${name}" rows="${rows}" maxlength="${limit}" ${name==='goal'?'autofocus':''}></textarea>
-        `).join('')}
-        <p class="lead-goals-note" role="status" hidden></p>
+        <dl class="lead-goals-content"></dl>
+        <p class="lead-goals-note" role="status" hidden>${translate("说明已更新。请关闭并重新打开，查看当前内容。")}</p>
         <p class="lead-goals-error" role="alert" hidden></p>
-        <div class="lead-goals-clear" hidden>
-          <p>${translate("清空全部固定要求？从下一轮起，主模型将不再收到这些要求。")}</p>
-          <button type="button" class="secondary" data-keep>${translate("继续编辑")}</button>
-          <button type="button" class="primary" data-clear>${translate("确认清空")}</button>
-        </div>
+        <p class="lead-goals-clear" hidden>${translate("清除后，主对话将不再收到这些说明。以前的版本和已经发出的内容会保留，待发任务需要重新确认。")}</p>
       </div>
       <footer>
-        <button type="button" class="secondary" data-close>${translate("关闭")}</button>
-        <button type="submit" class="primary">${translate("保存要求")}</button>
+        <button type="button" class="secondary" data-close autofocus>${translate("关闭")}</button>
+        <button type="button" class="secondary" data-request-clear>${translate("清除说明")}</button>
+        <button type="submit" class="primary" hidden>${translate("确认清除")}</button>
       </footer>
     </form>`
   const form = dialog.querySelector('form')
-  const inputs = fields.map(([name])=>form.elements[name])
-  const history = dialog.querySelector('.lead-goals-history')
-  const versions = history.querySelector('select')
-  const load = history.querySelector('[data-load]')
-  const note = dialog.querySelector('.lead-goals-note')
-  const error = dialog.querySelector('.lead-goals-error')
-  const clear = dialog.querySelector('.lead-goals-clear')
-  const keep = clear.querySelector('[data-keep]')
-  const confirmClear = clear.querySelector('[data-clear]')
-  const save = form.querySelector('[type=submit]')
-  const closeButtons = form.querySelectorAll('.lead-goals-close,[data-close]')
-  const current = () => view.project.coordination.guide
-  const values = () => Object.fromEntries(inputs.map(input=>[input.name,input.value]))
-  const historyValues = () => [current(),...(view.project.coordination.guideHistory ?? [])
-    .filter(item=>item.version>0 && item.version!==current().version).sort((a,b)=>b.version-a.version).slice(0,10)]
-  const prior = drafts.get(view.key) ?? current()
-  let guideVersion = prior.version
-  let loadedVersion = null
+  const history = form.querySelector('select')
+  const content = form.querySelector('.lead-goals-content')
+  const staleNote = form.querySelector('.lead-goals-note')
+  const error = form.querySelector('.lead-goals-error')
+  const warning = form.querySelector('.lead-goals-clear')
+  const dismiss = form.querySelector('.lead-goals-close')
+  const close = form.querySelector('[data-close]')
+  const clear = form.querySelector('[data-request-clear]')
+  const confirm = form.querySelector('[type=submit]')
+  let confirming = false
   let busy = false
-  let versionList = ''
-  const editor = {view,dialog,sync}
-  activeEditor = editor
+  const viewer = {view,dialog,sync}
+  activeViewer = viewer
   dialog.querySelector('.lead-goals-project').textContent = view.project.name || ''
-  inputs.forEach(input=>{input.value=prior[input.name] ?? ''})
+  history.replaceChildren(...versions.map((item,index)=>new Option(
+    (index===0?translate("当前版本"):'v'+item.version)+(item.updated?' · '+dates.format(item.updated):''),String(item.version))))
 
-  function showError(message='') {
-    error.textContent = message
-    error.hidden = !message
+  function showContents(selected) {
+    content.replaceChildren()
+    for (const [name,label] of fields) {
+      if (!selected[name]?.trim()) continue
+      const term = document.createElement('dt')
+      const description = document.createElement('dd')
+      term.textContent = label
+      description.textContent = selected[name]
+      content.append(term,description)
+    }
   }
 
   function sync() {
-    const guide = current()
-    const stale = guideVersion!==guide.version
-    const rows = historyValues()
-    const listSignature = JSON.stringify(rows.map(({version,updated})=>[version,updated]))
-    if (listSignature!==versionList) {
-      const selected = versions.value
-      versionList = listSignature
-      versions.replaceChildren(...rows.map((item,index)=>new Option(
-        (index===0?translate("当前版本"):'v'+item.version)+(item.updated?' · '+dates.format(item.updated):''),String(item.version))))
-      if (rows.some(item=>String(item.version)===selected)) versions.value = selected
-    }
-    history.hidden = !stale && rows.length===1
-    note.textContent = stale ? translate("当前要求已更新。载入当前版本可继续保存，现有草稿仍在。") :
-      loadedVersion!==null ? translate("已载入 v")+loadedVersion+translate("，保存后才会生效。") : ''
-    note.hidden = !note.textContent
-    const changed = inputs.some(input=>input.value.trim()!==(guide[input.name] ?? '').trim())
-    const tooLong = inputs.some(input=>input.value.length>input.maxLength)
-    if (stale) clear.hidden = true
-    inputs.forEach(input=>{input.readOnly=busy})
-    closeButtons.forEach(button=>{button.disabled=busy})
-    versions.disabled = load.disabled = busy
-    confirmClear.disabled = keep.disabled = busy
-    save.disabled = busy || stale || !changed || tooLong || !clear.hidden
-    save.textContent = busy ? translate("正在保存…") : translate("保存要求")
+    const stale = view.project.coordination.guide.version!==guide.version
+    const lostConfirm = stale && document.activeElement===confirm
+    if (stale) confirming = false
+    staleNote.hidden = !stale
+    warning.hidden = !confirming
+    history.disabled = busy || confirming
+    close.textContent = confirming ? translate("取消") : translate("关闭")
+    dismiss.disabled = close.disabled = busy
+    clear.disabled = busy || stale
+    clear.hidden = confirming
+    confirm.disabled = busy || stale
+    confirm.hidden = !confirming
+    if (lostConfirm && !close.disabled) close.focus({preventScroll:true})
   }
 
-  function keepDraft() {
-    drafts.set(view.key,{version:guideVersion,...values()})
-  }
-
-  form.oninput = event => {
-    if (!inputs.includes(event.target)) return
-    keepDraft()
-    clear.hidden = true
-    showError()
+  history.onchange = () => showContents(versions.find(item=>String(item.version)===history.value) ?? guide)
+  dismiss.onclick = () => dialog.close()
+  close.onclick = () => {
+    if (!confirming) return dialog.close()
+    confirming = false
+    error.hidden = true
     sync()
+    if (!clear.disabled) clear.focus()
   }
-  load.onclick = () => {
-    const selected = historyValues().find(item=>String(item.version)===versions.value)
-    if (!selected) return
-    inputs.forEach(input=>{input.value=selected[input.name] ?? ''})
-    guideVersion = current().version
-    loadedVersion = selected.version===guideVersion ? null : selected.version
-    keepDraft()
-    clear.hidden = true
-    showError()
+  clear.onclick = () => {
+    if (clear.disabled) return
+    history.value = String(guide.version)
+    showContents(guide)
+    confirming = true
+    error.hidden = true
     sync()
-    inputs[0].focus()
+    // Keep focus on Cancel for a destructive confirmation.
+    close.focus()
   }
-
-  async function persist() {
-    if (busy || !view.panel.isConnected || guideVersion!==current().version) return
-    const project = view.project
-    const savedDraft = drafts.get(view.key)
-    const content = Object.fromEntries(inputs.map(input=>[input.name,input.value.trim()]))
+  form.onsubmit = async event => {
+    event.preventDefault()
+    if (!confirming || confirm.disabled || !view.panel.isConnected ||
+        view.project.coordination.guide.version!==guide.version) return
     busy = true
-    showError()
+    error.hidden = true
     sync()
     try {
-      await view.action(project,'saveGuide',{...content,guideVersion,confirm:true})
-      if (drafts.get(view.key)===savedDraft) drafts.delete(view.key)
+      await view.action(view.project,'saveGuide',{
+        goal:'',constraints:'',acceptance:'',guideVersion:guide.version,confirm:true,
+      })
       dialog.close()
     } catch (issue) {
-      showError(issue?.message || translate("保存失败，请重试。"))
+      error.textContent = issue?.message || translate("暂时无法清除说明。")
+      error.hidden = false
+      error.scrollIntoView({block:'nearest'})
     } finally {
       busy = false
       if (dialog.open) sync()
     }
   }
-
-  form.onsubmit = event => {
-    event.preventDefault()
-    if (save.disabled) return
-    if (inputs.every(input=>!input.value.trim())) {
-      clear.hidden = false
-      sync()
-      keep.focus()
-    } else void persist()
-  }
-  keep.onclick = () => {
-    clear.hidden = true
-    sync()
-    inputs[0].focus()
-  }
-  confirmClear.onclick = () => {
-    if (!clear.hidden && inputs.every(input=>!input.value.trim())) void persist()
-  }
-  closeButtons.forEach(button=>{button.onclick=()=>dialog.close()})
-  dialog.addEventListener('keydown',event=>{event.stopPropagation()})
+  dialog.addEventListener('keydown',event=>event.stopPropagation())
   dialog.addEventListener('cancel',event=>{if (busy) event.preventDefault()})
   dialog.addEventListener('close',()=>{
     dialog.remove()
-    if (activeEditor===editor) activeEditor = undefined
-    if (view.button.isConnected && document.activeElement===document.body) view.button.focus()
+    if (activeViewer===viewer) activeViewer = undefined
+    if (document.activeElement===document.body && view.button.getClientRects().length) view.button.focus()
   },{once:true})
   document.body.append(dialog)
+  showContents(guide)
   sync()
   dialog.showModal()
 }

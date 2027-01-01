@@ -1,7 +1,7 @@
 // Record the actual workbench with isolated synthetic sessions. No real
 // model, account, API service, repository or Desktop session is used.
 // Node 24, Playwright/Chromium, ffmpeg and ffprobe are required.
-// Usage: node scripts/record-demo.mjs [--en] [output directory]
+// Usage: node scripts/record-demo.mjs [--en] [--check | output directory]
 import assert from 'node:assert/strict'
 import {execFile} from 'node:child_process'
 import {copyFile,mkdir,mkdtemp,rm,stat} from 'node:fs/promises'
@@ -17,13 +17,16 @@ const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE||'playwri
 const viewport={width:1440,height:900}
 const args=process.argv.slice(2)
 const english=args.includes('--en')
-const paths=args.filter(arg=>arg!=='--en')
-assert.ok(paths.length<=1 && !paths[0]?.startsWith('--'),'Usage: node scripts/record-demo.mjs [--en] [output directory]')
+const checkOnly=args.includes('--check')
+const paths=args.filter(arg=>arg!=='--en' && arg!=='--check')
+assert.ok(paths.length<=(checkOnly?0:1) && !paths[0]?.startsWith('--'),
+  'Usage: node scripts/record-demo.mjs [--en] [--check | output directory]')
 const text=(zh,en)=>english?en:zh
 const stem=text('threads-demo','threads-demo-en')
 const label=text('离线演示 · 模拟成员和模型','Offline demo · Simulated members and models')
 const output=paths.length?resolve(paths[0]):fileURLToPath(new URL('../docs/media/',import.meta.url))
-const temporary=await mkdtemp(join(tmpdir(),'threads-demo-video-'))
+const temporary=checkOnly?undefined:await mkdtemp(join(tmpdir(),'threads-demo-video-'))
+const hold=ms=>delay(checkOnly?0:ms)
 let browser,context,demo
 
 const presentation=`
@@ -86,53 +89,29 @@ async function pointAndClick(page,locator) {
   const box=await locator.boundingBox()
   assert.ok(box,'Expected a visible workbench control')
   await page.mouse.move(box.x+box.width/2,box.y+box.height/2,{steps:8})
-  await delay(130)
+  await hold(130)
   await locator.click()
 }
 
 async function typeTurn(page,locator,text) {
   await pointAndClick(page,locator)
-  for(const char of text) {
+  if(checkOnly) await locator.fill(text)
+  else for(const char of text) {
     await page.keyboard.insertText(char)
     await delay(english?8:13)
   }
-  await delay(420)
+  await hold(420)
   assert.equal(await locator.inputValue(),text)
   await locator.press('Enter')
 }
 
-async function openBrief(page) {
-  await pointAndClick(page,page.locator('#brief-button'))
-  const brief=page.getByRole('dialog',{name:text('项目简报','Project brief')})
-  await brief.waitFor()
-  assert.ok((await brief.evaluate(dialog=>getComputedStyle(dialog,'::after').content)).includes(label))
-  return brief
-}
-
-async function acceptOrder(page,order,proof) {
-  const brief=await openBrief(page)
-  const card=brief.locator('.lead-task[data-order="'+order.id+'"]')
-  await pointAndClick(page,card.getByRole('button',{name:text('核验交付','Verify delivery'),exact:true}))
-  const review=page.getByRole('dialog',{name:text('核验交付','Verify delivery')})
-  await pointAndClick(page,review.locator('summary').filter({hasText:text('成员回报摘要','Member report summary')}))
-  const evidence=review.locator('details[open] .lead-original').last()
-  await evidence.waitFor()
-  assert.ok((await evidence.innerText()).includes(order.key==='rules'?text('请求键','idempotency key'):text('并发','concurrent requests')))
-  await delay(900)
-  await review.locator('[name=verdict]').selectOption('accept')
-  await review.locator('[name=text]').fill(proof)
-  await delay(850)
-  await pointAndClick(page,review.getByRole('button',{name:text('记录结论','Record decision'),exact:true}))
-  await review.waitFor({state:'hidden'})
-}
-
 try {
   demo=await startDemo(english)
-  const {goal,followUp,started,received,memberQuestion,memberAnswer,summaryRequest,summaryTitle,jobs}=demo.scene
+  const {goal,followUp,started,received,memberQuestion,memberAnswer,summaryRequest,summaryTitle,jobs,results,done}=demo.scene
   browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
   context=await browser.newContext({
     viewport,deviceScaleFactor:1,locale:text('zh-CN','en-US'),serviceWorkers:'block',timezoneId:'UTC',colorScheme:'light',
-    recordVideo:{dir:temporary,size:viewport},
+    ...(temporary?{recordVideo:{dir:temporary,size:viewport}}:{}),
   })
   const errors=[]
   await context.route('**/*',route=>{
@@ -165,12 +144,10 @@ try {
   await page.goto(demo.origin)
   assert.equal(await page.locator('html').getAttribute('lang'),text('zh-CN','en'))
   await addPresentation(page)
-  const main=page.getByRole('textbox',{name:text('Coordinator 消息','Coordinator messages')})
-  const member=page.getByRole('textbox',{name:text('子会话消息','Member messages')})
+  const main=page.locator('#write textarea')
+  const member=page.locator('#workers .child-write textarea')
   await main.waitFor()
-  if(english) assert.equal(await page.locator('.welcome-language').innerText(),'English / Chinese')
-  // Check the recorded workbench throughout the English story, including
-  // the two transient approval dialogs and model activity labels.
+  // Include the member's model dialog and activity while checking the English scene.
   const untranslated=english?await page.evaluateHandle(()=>{
     const unexpected=new Set()
     setInterval(()=>{
@@ -180,125 +157,126 @@ try {
     },120)
     return unexpected
   }):null
-  await chapter(page,text('创建 Issue 超时了，重试会重复建单吗？','A request timed out. Will retrying create two issues?'))
-  // Use the same keyboard resizing controls as a reader. Leave enough room
-  // for the member's model selection and answer alongside the main chat.
+  await chapter(page,text('为什么深色模式一刷新就重置？','Why does dark mode reset on reload?'))
+  // Widen the member pane enough for its reply and model choice.
   for(const side of ['left','right']) {
     await page.locator('.splitter[data-side="'+side+'"]').press('Shift+ArrowLeft')
   }
   const trim=english?(performance.now()-videoStart)/1000+0.15:0.55
-  await delay(950)
+  await hold(1750)
   await typeTurn(page,main,goal)
 
   const parallel=await demo.until(project=>project.coordination.orders.filter(order=>order.status==='running').length===2,'both members running')
-  const left=parallel.coordination.orders.find(order=>order.key==='rules')
-  await page.getByText(started,{exact:true}).waitFor()
-  await chapter(page,text('一位评审 API 规则，一位设计回归用例','Two reviewers tackle the API and the test plan in parallel'))
-  await page.locator('#workers .thread-row').filter({hasText:jobs[0].title}).waitFor()
-  await page.locator('#workers .thread-row').filter({hasText:jobs[1].title}).waitFor()
-  await delay(950)
-  await chapter(page,text('项目简报里，两项评审同时进行','Track both reviews in the project brief'))
-  const brief=await openBrief(page)
-  const orders=brief.locator('#brief-orders .lead-task')
-  await orders.filter({hasText:jobs[0].title}).waitFor()
-  await orders.filter({hasText:jobs[1].title}).waitFor()
-  await delay(1450)
-  await page.keyboard.press('Escape')
-  await brief.waitFor({state:'hidden'})
-  await chapter(page,text('成员忙着评审，主对话继续补充要求','Add a concurrency check while both reviews run'))
-  await typeTurn(page,main,followUp)
-  await page.getByText(received,{exact:true}).waitFor()
-  assert.equal(demo.dispatches.length,2)
-  await delay(950)
+  const cause=parallel.coordination.orders.find(order=>order.key==='cause')
+  const mainTimeline=page.locator('#timeline')
+  const memberTimeline=page.locator('#workers .timeline')
+  const memberRow=page.locator('#workers .thread-row[data-id="'+cause.threadId+'"]')
+  await mainTimeline.getByText(started,{exact:true}).waitFor()
+  await chapter(page,text('一位想原因，一位列用例','One member considers the cause. The other plans checks.'))
+  for(const job of jobs) await page.locator('#workers .thread-row').filter({hasText:job.title}).waitFor()
+  await hold(2600)
 
-  await chapter(page,text('只为这位成员切换下一轮模型','Switch one member to MiniMax-M4 for the next turn'))
-  await pointAndClick(page,page.locator('#workers .thread-row[data-id="'+left.threadId+'"]'))
+  await chapter(page,text('两位成员在忙，主对话还能继续问','Keep chatting while both members are working'))
+  await typeTurn(page,main,followUp)
+  await mainTimeline.getByText(received,{exact:true}).waitFor()
+  await demo.until(project=>project.coordination.orders.filter(order=>order.status==='running').length===2,
+    'main chat replied while both members ran')
+  assert.equal(demo.dispatches.length,2)
+  await hold(2350)
+  demo.release()
+  await demo.until(project=>results.every(result=>project.messages.some(message=>message.kind==='reply' && message.text===result)),
+    'both members replied')
+  await mainTimeline.getByText(done,{exact:true}).first().waitFor()
+
+  await chapter(page,text('打开子会话，看完整答复','Open a member conversation to read the full reply'))
+  await pointAndClick(page,memberRow)
   await member.waitFor()
-  await pointAndClick(page,page.locator('#workers .cli-choice'))
+  await memberTimeline.getByText(results[0],{exact:true}).scrollIntoViewIfNeeded()
+  await hold(2750)
+
+  await chapter(page,text('把这个子会话切到 MiniMax-M4','Switch this member to MiniMax-M4'))
+  const modelChoice=page.locator('#workers .cli-choice')
+  await pointAndClick(page,modelChoice)
   const modelSettings=page.getByRole('dialog',{name:'Claude Code CLI'})
   const model=modelSettings.locator('select[name=model]')
   await model.hover()
-  await delay(450)
+  await hold(550)
   await model.selectOption(memberModel)
   assert.equal(await model.inputValue(),memberModel)
   await modelSettings.locator('select[name=effort]').selectOption(memberEffort)
-  await delay(1350)
+  await hold(1800)
   await pointAndClick(page,modelSettings.getByRole('button',{name:text('保存','Save'),exact:true}))
   await modelSettings.waitFor({state:'hidden'})
-  await page.locator('#workers .cli-choice').getByText(english?/Next turn.*MiniMax-M4/u:/下轮.*MiniMax-M4/u).waitFor()
+  await modelChoice.filter({hasText:'MiniMax-M4'}).waitFor()
 
-  await chapter(page,text('直接追问成员，保留原会话','Ask the same reviewer about a changed title'))
+  await chapter(page,text('在同一个子会话里追问同步细节','Ask a follow-up in the same member conversation'))
   await typeTurn(page,member,memberQuestion)
-  await demo.until(project=>project.messages.some(message=>message.threadId===left.threadId && message.source==='member-chat' &&
-    message.text===memberQuestion && message.delivery==='scheduled'),'member chat queued')
-  await delay(950)
-  demo.release()
-  const delivered=await demo.until(project=>project.coordination.orders.every(order=>order.status==='review') &&
-    project.messages.some(message=>message.source==='member-chat' && message.kind==='reply'),'parallel deliveries and member reply')
-  await page.getByText(memberAnswer,{exact:true}).waitFor()
-  assert.ok(delivered.messages.some(message=>message.threadId===left.threadId && message.text===memberAnswer))
-  await delay(1500)
-  await chapter(page,text('逐项核对建议，记录验收结论','Check each report and record a decision'))
-  await acceptOrder(page,delivered.coordination.orders.find(order=>order.key==='rules'),text('已核对去重范围、重试返回值和标题冲突建议。','Checked key scope, retry behavior and the 409 response for a different title.'))
-  await acceptOrder(page,delivered.coordination.orders.find(order=>order.key==='cases'),text('用例覆盖超时和并发，明确了 ID 与新增记录数两项断言。','Both cases cover response IDs. The concurrency check also counts new rows.'))
-  await demo.until(project=>project.coordination.orders.every(order=>order.status==='accepted'),'both deliveries accepted')
+  await demo.until(project=>project.messages.some(message=>message.threadId===cause.threadId && message.text===memberAnswer),
+    'follow-up reply in the original member conversation')
+  await memberTimeline.getByText(memberAnswer,{exact:true}).waitFor()
+  await hold(2700)
+  await pointAndClick(page,page.locator('#workers [data-action=list]'))
+  await memberRow.waitFor()
 
-  await chapter(page,text('如何避免重复建单？两份评审，一张回归清单','Prevent duplicate issues with one regression checklist'))
+  await chapter(page,text('回到主对话，汇总思路和用例','Return to the main chat for the fix and the checks'))
   await typeTurn(page,main,summaryRequest)
-  await page.getByText(summaryTitle,{exact:true}).waitFor()
-  await demo.until(project=>project.coordination.turns.some(turn=>turn.output===demo.finalAnswer),'Coordinator summary')
+  await mainTimeline.getByText(summaryTitle,{exact:true}).waitFor()
+  await demo.until(project=>project.coordination.turns.some(turn=>turn.output===demo.finalAnswer),'main chat summary')
   assert.equal(demo.dispatches.length,3)
   await page.locator('#demo-cursor').evaluate(element=>{element.hidden=true})
-  await delay(650)
-  await page.screenshot({path:join(temporary,stem+'-cover.png')})
-  await delay(4600)
+  await hold(650)
+  if(temporary) await page.screenshot({path:join(temporary,stem+'-cover.png')})
+  await hold(5400)
   if(untranslated) assert.deepEqual(await untranslated.evaluate(lines=>[...lines]),[])
   assert.deepEqual(errors,[])
   await context.close()
   context=undefined
-  const input=await video.path()
-  const mp4=join(temporary,stem+'.mp4')
-  const gif=join(temporary,stem+'.gif')
-  // Trim the initial page paint before the scene label appears. Preserve
-  // the UI's native aspect ratio and frame the video without an audio track.
-  const {stdout:rawDuration}=await run('ffprobe',['-v','error','-show_entries','format=duration','-of','csv=p=0',input])
-  // Slow recording hosts can add extra waiting time between interactions.
-  const pace=Math.min(1,42/(Number(rawDuration)-trim))
-  assert.ok(pace>=0.7,'The recording host was too slow to keep the UI readable.')
-  await run('ffmpeg',['-hide_banner','-loglevel','error','-ss',String(trim),'-i',input,'-vf','setpts='+pace+'*PTS',
-    '-an','-c:v','libx264','-preset','fast','-crf','19','-pix_fmt','yuv420p','-movflags','+faststart',mp4])
-  let gifBytes=0
-  const gifBudget=4*1024*1024
-  for(const [width,fps,colors] of [[1200,7,128],[1200,6,112],[1088,6,112],[1088,5,112]]) {
-    // Use the unmodified final screenshot as the poster frame for clients
-    // that only render the first frame of a GIF.
-    const frames=`[0:v]fps=${fps},scale=${width}:-2:flags=lanczos[cover];`+
-      `[1:v]fps=${fps},scale=${width}:-2:flags=lanczos[demo];`+
-      `[cover][demo]concat=n=2:v=1:a=0,mpdecimate=max=${fps-1}`
-    const palette=`[s0]palettegen=max_colors=${colors}:stats_mode=diff[p]`
-    const mix='[s1][p]paletteuse=dither=none:diff_mode=rectangle'
-    await run('ffmpeg',['-hide_banner','-loglevel','error','-y','-loop','1','-t','1.6','-i',join(temporary,stem+'-cover.png'),
-      '-i',mp4,'-filter_complex_threads','1',
-      '-filter_complex',frames+',split[s0][s1];'+palette+';'+mix,
-      '-fps_mode','vfr','-an','-loop','0','-final_delay','90',gif])
-    gifBytes=(await stat(gif)).size
-    if(gifBytes<=gifBudget) break
+  if(checkOnly) console.log('Offline demo interaction check passed ('+text('zh-CN','en')+').')
+  else {
+    const input=await video.path()
+    const mp4=join(temporary,stem+'.mp4')
+    const gif=join(temporary,stem+'.gif')
+    // Trim the initial page paint before the scene label appears. Preserve
+    // the UI's native aspect ratio and frame the video without an audio track.
+    const {stdout:rawDuration}=await run('ffprobe',['-v','error','-show_entries','format=duration','-of','csv=p=0',input])
+    // Slow recording hosts can add extra waiting time between interactions.
+    const pace=Math.min(1,42/(Number(rawDuration)-trim))
+    assert.ok(pace>=0.7,'The recording host was too slow to keep the UI readable.')
+    await run('ffmpeg',['-hide_banner','-loglevel','error','-ss',String(trim),'-i',input,'-vf','setpts='+pace+'*PTS',
+      '-an','-c:v','libx264','-preset','fast','-crf','19','-pix_fmt','yuv420p','-movflags','+faststart',mp4])
+    let gifBytes=0
+    const gifBudget=4*1024*1024
+    for(const [width,fps,colors] of [[1200,7,128],[1200,6,112],[1088,6,112],[1088,5,112]]) {
+      // Use the unmodified final screenshot as the poster frame for clients
+      // that only render the first frame of a GIF.
+      const frames=`[0:v]fps=${fps},scale=${width}:-2:flags=lanczos[cover];`+
+        `[1:v]fps=${fps},scale=${width}:-2:flags=lanczos[demo];`+
+        `[cover][demo]concat=n=2:v=1:a=0,mpdecimate=max=${fps-1}`
+      const palette=`[s0]palettegen=max_colors=${colors}:stats_mode=diff[p]`
+      const mix='[s1][p]paletteuse=dither=none:diff_mode=rectangle'
+      await run('ffmpeg',['-hide_banner','-loglevel','error','-y','-loop','1','-t','1.6','-i',join(temporary,stem+'-cover.png'),
+        '-i',mp4,'-filter_complex_threads','1',
+        '-filter_complex',frames+',split[s0][s1];'+palette+';'+mix,
+        '-fps_mode','vfr','-an','-loop','0','-final_delay','90',gif])
+      gifBytes=(await stat(gif)).size
+      if(gifBytes<=gifBudget) break
+    }
+    assert.ok(gifBytes<=gifBudget,'GIF exceeded its size budget: '+gifBytes+' bytes')
+    const {stdout}=await run('ffprobe',['-v','error','-show_entries','format=duration:stream=codec_type,width,height',
+      '-of','json',mp4])
+    const videoInfo=JSON.parse(stdout)
+    const duration=Number(videoInfo.format.duration)
+    assert.ok(duration>=25 && duration<=45,'Demo duration was '+duration+' seconds')
+    assert.deepEqual(videoInfo.streams.map(stream=>stream.codec_type),['video'])
+    await mkdir(output,{recursive:true})
+    for(const name of [stem+'-cover.png',stem+'.gif',stem+'.mp4']) {
+      await copyFile(join(temporary,name),join(output,name))
+    }
+    console.log('Silent '+duration.toFixed(1)+'s demo, GIF '+(gifBytes/1024/1024).toFixed(2)+' MiB. Files saved to '+output)
   }
-  assert.ok(gifBytes<=gifBudget,'GIF exceeded its size budget: '+gifBytes+' bytes')
-  const {stdout}=await run('ffprobe',['-v','error','-show_entries','format=duration:stream=codec_type,width,height',
-    '-of','json',mp4])
-  const videoInfo=JSON.parse(stdout)
-  const duration=Number(videoInfo.format.duration)
-  assert.ok(duration>=25 && duration<=45,'Demo duration was '+duration+' seconds')
-  assert.deepEqual(videoInfo.streams.map(stream=>stream.codec_type),['video'])
-  await mkdir(output,{recursive:true})
-  for(const name of [stem+'-cover.png',stem+'.gif',stem+'.mp4']) {
-    await copyFile(join(temporary,name),join(output,name))
-  }
-  console.log('Silent '+duration.toFixed(1)+'s demo, GIF '+(gifBytes/1024/1024).toFixed(2)+' MiB. Files saved to '+output)
 } finally {
   await context?.close()
   await browser?.close()
   await demo?.close()
-  await rm(temporary,{recursive:true,force:true})
+  if(temporary) await rm(temporary,{recursive:true,force:true})
 }

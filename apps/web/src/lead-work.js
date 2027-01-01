@@ -1,13 +1,4 @@
 import {translate} from './localization.js'
-const stages = {
-  accepted:translate("已验收"),active:translate("已安排"),attention:translate("需处理"),waiting:translate("等待依赖"),closed:translate("已关闭"),
-}
-const statuses = {
-  active:{queued:translate("排队中"),scheduled:translate("等待投递"),'native-queued':translate("原会话已排队"),starting:translate("正在派发"),
-    sending:translate("正在投递"),sent:translate("已派发"),held:translate("等待接收"),running:translate("执行中"),cancelling:translate("停止中")},
-  attention:{suggested:translate("待确认"),review:translate("待验收"),unknown:translate("结果待核对"),failed:translate("执行失败"),returned:translate("已退回"),stale:translate("已过期")},
-  closed:{cancelled:translate("已取消"),withdrawn:translate("已撤回")},
-}
 const counts = [['users',translate("待处理用户消息")],['reports',translate("待汇总事件")],['approved',translate("已确认待派单")],
   ['scheduled',translate("待投递派单")],['suggestions',translate("待确认建议")]]
 const views = new WeakMap()
@@ -18,11 +9,10 @@ const readyToContinue = pause => Boolean(pause?.stamp && !pause.settling)
 
 export function renderWork(container, project, action) {
   if (activeReview && !activeReview.view.panel.isConnected) activeReview.dialog.close()
-  const work = project?.lead?.active && project.coordination?.work
-  const visible = Boolean(work && (project.mode==='work' || work.total || project.coordination.projectPause))
+  const visible = Boolean(project?.lead?.active && project.coordination)
   const key = visible ? JSON.stringify([project.id,project.lead.conversation]) : null
   let view = views.get(container)
-  if (view && view.key!==key) {
+  if (view && (view.key!==key || view.panel.parentNode!==container)) {
     view.review?.dialog.close()
     container.replaceChildren()
     views.delete(container)
@@ -40,54 +30,25 @@ export function renderWork(container, project, action) {
 }
 
 function createWork(container,key) {
-  const panel = document.createElement('section')
+  const panel = document.createElement('div')
   panel.className = 'lead-work'
-  panel.setAttribute('aria-label',translate("工作进度"))
-  panel.innerHTML = `
-    <details>
-      <summary>
-        <strong>${translate("工作进度")}</strong><span class="lead-work-tally"></span>
-        <progress aria-label="${translate("任务验收进度")}" max="1" value="0" hidden></progress>
-      </summary>
-      <div class="lead-work-detail">
-        <p class="lead-work-counts"></p>
-        <button type="button" class="secondary" data-action="dispatches">${translate("查看派单详情")}</button>
-      </div>
-    </details>
-    <button type="button" class="secondary lead-work-control">${translate("暂停项目")}</button>
-    <p class="lead-work-paused" role="status" hidden></p>
-    <p class="lead-work-error" role="alert" hidden></p>`
+  panel.innerHTML = '<button type="button" class="lead-work-control"></button>'+
+    '<p class="lead-work-paused" role="status" hidden></p>'+
+    '<p class="lead-work-error" role="alert" hidden></p>'
   container.replaceChildren(panel)
-  const tally = panel.querySelector('.lead-work-tally')
-  const progress = panel.querySelector('progress')
-  const totals = panel.querySelector('.lead-work-counts')
   const control = panel.querySelector('.lead-work-control')
   const paused = panel.querySelector('.lead-work-paused')
   const error = panel.querySelector('.lead-work-error')
   const view = {key,panel,control,sync,send}
 
   function sync() {
-    const {work,projectPause} = view.project.coordination
-    setText(tally,work.total ? translate("已验收 {0} / {1}", work.accepted, work.total) : translate("暂无任务"))
-    progress.max = work.total || 1
-    progress.value = work.accepted
-    progress.hidden = !work.total
-    setText(totals,work.total
-      ? ['active','attention','waiting','closed'].map(stage=>`${stages[stage]} ${work[stage]}`).join(' · ')
-      : translate("派单后会在这里显示进度。"))
-    const ready = readyToContinue(projectPause)
-    const hadControlFocus = document.activeElement===control
-    control.disabled = Boolean(view.pending || projectPause && !ready)
-    if (hadControlFocus && control.disabled) panel.querySelector('summary').focus({preventScroll:true})
-    setText(control,projectPause ? translate("核对并继续") : translate("暂停项目"))
+    const {projectPause} = view.project.coordination
+    const settling = Boolean(projectPause && !readyToContinue(projectPause))
+    control.disabled = Boolean(view.pending || settling)
+    setText(control,projectPause ? translate("恢复项目") : translate("暂停项目"))
     control.setAttribute('aria-haspopup',projectPause ? 'dialog' : 'false')
-    control.title = projectPause
-      ? (ready ? translate("核对待处理内容后继续") : translate("等待当前主请求落定"))
-      : translate("暂停新主模型轮次和新派单")
-    const note = !projectPause ? '' : ready ? translate("项目已暂停，已启动的成员继续执行") : translate("项目已暂停，等待当前主请求落定")
-    setText(paused,note)
-    paused.hidden = !projectPause
-    paused.title = translate("暂停期间，当前主请求可完成文字回复。新的派单先暂停，已启动成员和右栏私聊可继续。")
+    setText(paused,settling ? translate("等待当前主请求落定") : '')
+    paused.hidden = !settling
     view.review?.sync()
   }
 
@@ -117,72 +78,6 @@ function createWork(container,key) {
     })
   }
   return view
-}
-
-export function renderBriefSteps(panel,project) {
-  const work=project.coordination?.work
-  panel.hidden=!work?.steps.length
-  if(panel.hidden) return
-  const next=panel.querySelector('.lead-work-next')
-  const list=panel.querySelector('.lead-work-steps')
-  const orders = new Map((project.coordination.orders ?? []).map(order=>[order.id,order]))
-  const names = new Map(work.steps.map(step=>[step.key,orders.get(step.id)?.job?.title || step.key]))
-  setText(next,work.next ? translate("下一步 · {0} · {1}", names.get(work.next.key) ?? work.next.key, work.next.action) : '')
-  next.hidden = !work.next
-  next.title = next.textContent
-  syncSteps(list,project.id,work.steps,orders,names)
-}
-
-function syncSteps(list,projectId,steps,orders,names) {
-  const existing = new Map([...list.children].map(row=>[row.dataset.step,row]))
-  const focused = list.contains(document.activeElement) ? document.activeElement : null
-  const top = list.getBoundingClientRect().top
-  const anchor = list.scrollTop ? [...existing.values()].find(row=>row.getBoundingClientRect().bottom>top) : null
-  const offset = anchor?.getBoundingClientRect().top
-  let cursor = list.firstElementChild
-  for (const step of steps) {
-    const order = orders.get(step.id)
-    const row = existing.get(step.id) ?? document.createElement('li')
-    if (!row.dataset.step) {
-      row.dataset.step = step.id
-      row.innerHTML = `<div class="lead-work-step">
-        <strong></strong><span></span><button type="button" data-action="result">${translate("原派单")}</button>
-      </div><p></p>`
-    }
-    const title = names.get(step.key)
-    const stage = step.stage
-    const label = statuses[stage]?.[step.status] ?? stages[stage] ?? translate("待核对")
-    const detail = [
-      step.blockedBy ? translate("受阻于 ")+(names.get(step.blockedBy) ?? step.blockedBy) : '',
-      step.after?.length ? translate("依赖 ")+step.after.map(key=>names.get(key) ?? key).join('、') : '',
-      order?.basisChanged ? translate("前置交付已变化，需重新核对。") : '',
-      order?.reason || '',
-    ].filter(Boolean).join(' · ')
-    row.dataset.stage = stage
-    setText(row.querySelector('strong'),title)
-    setText(row.querySelector('span'),label)
-    const detailNode = row.querySelector('p')
-    setText(detailNode,detail)
-    detailNode.hidden = !detail
-    const jump = row.querySelector('button')
-    jump.hidden = !step.turnId
-    jump.dataset.id = projectId
-    jump.dataset.entry = 'turn-'+step.turnId
-    jump.setAttribute('aria-label',translate("查看原派单 · ")+title)
-    if (row!==cursor) {
-      if (row.parentNode===list && list.moveBefore) list.moveBefore(row,cursor)
-      else list.insertBefore(row,cursor)
-    }
-    cursor = row.nextElementSibling
-    existing.delete(step.id)
-  }
-  for (const row of existing.values()) row.remove()
-  if (anchor?.isConnected && list.clientHeight) list.scrollTop += anchor.getBoundingClientRect().top - offset
-  if (focused && (focused!==document.activeElement || focused.hidden)) {
-    const target = focused.isConnected && !focused.hidden ? focused : list.closest('details').querySelector('summary')
-    target.focus({preventScroll:true})
-  }
-  list.hidden = !steps.length
 }
 
 function reviewContinuation(view) {
@@ -253,9 +148,8 @@ function reviewContinuation(view) {
     dialog.remove()
     if (view.review===review) view.review = undefined
     if (activeReview===review) activeReview = undefined
-    if (view.control.isConnected && (document.activeElement===document.body || view.control.disabled)) {
-      const target = view.control.disabled ? view.panel.querySelector('summary') : view.control
-      target.focus({preventScroll:true})
+    if (document.activeElement===document.body && !view.control.disabled && view.control.getClientRects().length) {
+      view.control.focus({preventScroll:true})
     }
   },{once:true})
   document.body.append(dialog)

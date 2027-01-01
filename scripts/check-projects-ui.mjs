@@ -123,6 +123,7 @@ try {
   assert.equal(requests.at(-1).repository,manual)
 
   const blank = state.projects[0]
+  const createdAt = Date.now()-6000
   blank.threads = [
     {id:'working',title:'运行示例',lifecycle:'working',provider:'codex-cli'},
     {id:'waiting',title:'需要答复',lifecycle:'waiting_user',lifecycleReason:'需要确认样例',provider:'claude-cli'},
@@ -130,20 +131,29 @@ try {
     {id:'notes',title:'本地成员',lifecycle:'idle'},
     {id:'archived',title:'历史成员',lifecycle:'archived',provider:'codex-cli',status:'done'},
     {id:'closed',title:'已结束本地成员',lifecycle:'idle',status:'done'},
-  ].map(thread=>({status:'open',createdAt:Date.now(),...thread}))
+  ].map((thread,index)=>({status:'open',createdAt:createdAt+index*1000,...thread}))
   state.version++
   await page.reload()
   await projectRow('空白示例').getByRole('button',{name:'空白示例',exact:true}).click()
-  for (const heading of ['正在工作','需要关注','空闲']) {
-    await workers.getByRole('heading',{name:new RegExp(heading)}).waitFor()
+  const row = id=>workers.locator('.thread-row[data-id="'+id+'"]')
+  const rowIds = ()=>workers.locator('.thread-list .thread-row').evaluateAll(rows=>rows.map(row=>row.dataset.id))
+  await row('working').waitFor()
+  assert.deepEqual(await rowIds(),['notes','blocked','waiting','working'])
+  for (const [id,label] of [['working','正在工作'],['waiting','等你回复'],['blocked','需要关注']]) {
+    await row(id).locator('.thread-row-meta').getByText(label,{exact:true}).waitFor()
   }
-  await workers.getByText('需要确认样例').waitFor()
-  await workers.getByRole('button',{name:/^已归档 1$/}).click()
-  await workers.getByRole('button',{name:/^历史成员/}).waitFor()
+  await row('waiting').locator('.preview').getByText('需要确认样例',{exact:true}).waitFor()
+  assert.equal(await row('notes').locator('.thread-row-meta').count(),0)
+  assert.doesNotMatch(await row('notes').innerText(),/空闲|在线/u)
+  assert.equal(await workers.getByRole('heading',{name:/正在工作|需要关注|空闲/u}).count(),0)
+
+  await workers.getByRole('button',{name:'已归档 2',exact:true}).click()
+  await row('archived').waitFor()
+  assert.deepEqual(await rowIds(),['closed','archived'])
   assert.equal(await workers.getByRole('button',{name:'恢复「历史成员」',exact:true}).isDisabled(),true)
-  assert.equal(await workers.getByRole('button',{name:/运行示例/}).count(),0)
-  await workers.getByRole('button',{name:/^当前 5$/}).click()
-  assert.equal(await workers.getByRole('button',{name:/历史成员/}).count(),0)
+  assert.equal(await row('working').count(),0)
+  await workers.getByRole('button',{name:'当前 4',exact:true}).click()
+  assert.deepEqual(await rowIds(),['notes','blocked','waiting','working'])
 
   await page.getByRole('button',{name:'仅记笔记'}).click()
   const composer = page.locator('#write textarea')
@@ -159,7 +169,7 @@ try {
   await workers.locator('.thread-row[data-id="notes"] .preview')
     .getByText('给明确选择的成员留一条 **笔记**。',{exact:true}).waitFor()
 
-  const member = workers.locator('.thread-row[data-id="working"]')
+  const member = row('working')
   const replyPrefix = '同步完成，详见工作说明 项目 结果 库存 通过 模拟截图 状态：已通过'
   const attachment = '/api/media/'+'a'.repeat(64)
   const reply = {id:'private-reply',threadId:'working',kind:'reply',source:'member-chat',provider:'codex-cli',
@@ -207,13 +217,13 @@ try {
   ]}
   state.leadRevision = 1
   blank.messages.push(assignment('prior','早期任务正文',1),dispatch,impersonating,otherWorker,
-    {...reply,id:'internal-reply',attachments:undefined,text:'**内部回报正文**',createdAt:reply.createdAt+5,
+    {...reply,id:'internal-reply',source:undefined,attachments:undefined,text:'**内部回报正文**',createdAt:reply.createdAt+5,
       exchange:{...dispatch.exchange,kind:'report',messageId:'internal-reply'}})
   await refresh()
-  await member.getByText('最近任务 · 核对新库存',{exact:true}).waitFor()
-  await member.getByText('成员已回报，进入查看原文',{exact:true}).waitFor()
+  await preview.getByText('成员已回复',{exact:true}).waitFor()
+  assert.equal(await member.locator('.thread-dispatch').count(),0)
   assert.doesNotMatch(await workers.locator('.thread-list').innerText(),
-    /早期任务|隐私|必须保密|未派发的建议|内部回报正文|仅私聊不算任务|其他成员的任务/u)
+    /早期任务|核对新库存|必须保密|未派发的建议|内部回报正文|仅私聊不算任务|其他成员的任务|错误归属/u)
   await member.click()
   const report = workers.locator('[data-entry="internal-reply"]')
   // The member's own answer is readable inside the thread. Private dispatch
@@ -230,7 +240,7 @@ try {
   blank.messages.push(assignment('native-follow','只存在派单正文的续单',6))
   blank.brief = {seq:1,tasks:[{threadId:'working',messageId:'native-follow',title:'只存在派单正文的续单',status:'running'}]}
   await refresh()
-  await member.getByText('成员往来 · 展开查看',{exact:true}).waitFor()
+  await preview.getByText('成员往来',{exact:true}).waitFor()
   assert.equal(await member.locator('.thread-dispatch').count(),0)
   assert.doesNotMatch(await member.innerText(),/只存在派单正文|核对新库存/u)
 

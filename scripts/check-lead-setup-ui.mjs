@@ -23,8 +23,9 @@ const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
   <button id="open">打开</button><div id="saved"></div>
   <script type="module">
     import {openLeadSetup} from '/lead-setup.js'
+    import * as backgroundUI from '/project-background.js'
     window.project = {id:'example', name:'合成项目',residentDispatch:true}
-    document.querySelector('#open').onclick = () => openLeadSetup({project:window.project,onSaved:result=>{
+    document.querySelector('#open').onclick = () => openLeadSetup({project:window.project,backgroundUI,onSaved:result=>{
       document.querySelector('#saved').textContent = JSON.stringify(result)
     }})
   </script></html>`
@@ -52,7 +53,7 @@ try {
     const {pathname} = url
     const json = (obj,status=200)=>route.fulfill({status,json:obj})
     if (pathname==='/' && !url.search) return route.fulfill({contentType:'text/html',body:html})
-    if (['/lead-setup.js','/lead-setup.css','/style.css','/localization.js','/locale-en.js'].includes(pathname) && !url.search) {
+    if (['/lead-setup.js','/lead-setup.css','/style.css','/localization.js','/locale-en.js','/project-background.js'].includes(pathname) && !url.search) {
       return route.fulfill({contentType:pathname.endsWith('.js')?'text/javascript':'text/css',
         body:await readFile(new URL('../apps/web/src'+pathname,import.meta.url))})
     }
@@ -115,12 +116,17 @@ try {
   })
   await page.goto(origin)
   const open = page.getByRole('button',{name:'打开',exact:true})
-  const dialog = page.getByRole('dialog',{name:'自建 Coordinator'})
+  const dialog = page.getByRole('dialog',{name:/^(连接模型|模型设置)$/u})
   const label = name => dialog.getByLabel(name,{exact:true})
   const button = name => dialog.getByRole('button',{name,exact:true})
   const save = button('保存设置')
   const search = label('搜索模型')
   const consent = dialog.locator('[name=consent]')
+  const disclosure = name => dialog.locator('[data-lead-'+name+']')
+  const expand = async name => {
+    const details = disclosure(name)
+    if (!await details.evaluate(element=>element.open)) await details.locator('summary').click()
+  }
   const waitOption = (field,value) => label(field).locator('option').filter({hasText:value}).first().waitFor({state:'attached'})
   const connectPopup = async name => {
     const window = page.waitForEvent('popup')
@@ -142,6 +148,10 @@ try {
   assert.equal(await search.isVisible(),false)
   assert.equal(await save.isDisabled(),true)
   assert.equal(await label('执行策略').inputValue(),'cli')
+  assert.equal(await label('执行策略').isVisible(),false)
+  assert.equal(await label('并行任务上限').isVisible(),false)
+  assert.equal(await disclosure('accounts').evaluate(details=>details.open),true)
+  await dialog.getByText('只对话，未授权协作成员。').waitFor()
   assert.equal(await label('并行任务上限').inputValue(),'2')
   assert.equal(await dialog.getByRole('checkbox',{checked:true}).count(),0)
   assert.equal(await dialog.locator('.lead-residents').count(),0)
@@ -154,6 +164,7 @@ try {
   assert.equal(await save.isDisabled(),true)
   await label('模型').selectOption('codex-fixture')
   assert.deepEqual(await label('推理等级').locator('option').allTextContents(),['默认','低','高'])
+  await expand('effort')
   await label('推理等级').selectOption('high')
   assert.equal(await save.isDisabled(),true)
   await consent.check()
@@ -167,7 +178,7 @@ try {
   const first = mutations[1].action
   assert.match(first.requestId,/^[a-f\d-]{36}$/u)
   assert.deepEqual(first,{type:'configure',requestId:first.requestId,projectId:'example',
-    expectedOwner:null,version:0,config:defaults,consent:true})
+    expectedOwner:null,version:0,config:defaults,consent:true,allowReported:true})
 
   await page.setViewportSize({width:320,height:570})
   const existing={...defaults,policy:'confirm'}
@@ -178,17 +189,19 @@ try {
   await waitOption('模型','Codex synthetic')
   assert.equal(await label('模型').inputValue(),'codex-fixture')
   assert.equal(await label('推理等级').inputValue(),'high')
-  assert.equal(await consent.isChecked(),false)
+  assert.equal(await consent.isVisible(),false)
+  assert.equal(await disclosure('accounts').evaluate(details=>details.open),false)
   assert.equal(await label('执行策略').inputValue(),'confirm')
   const sizing = await dialog.evaluate(element=>{
     const bounds = element.getBoundingClientRect()
     const content = element.querySelector('.lead-setup-body')
     const footer = element.querySelector('footer').getBoundingClientRect()
     return {fits:bounds.left>=0 && bounds.right<=innerWidth && bounds.bottom<=innerHeight,
-      scrolls:content.scrollHeight>content.clientHeight,footerVisible:footer.bottom<=innerHeight,
+      footerVisible:footer.bottom<=innerHeight,
       overflow:content.scrollWidth>content.clientWidth}
   })
-  assert.deepEqual(sizing,{fits:true,scrolls:true,footerVisible:true,overflow:false})
+  assert.deepEqual(sizing,{fits:true,footerVisible:true,overflow:false})
+  await expand('accounts')
   await button('刷新模型').click()
   await button('退出账号').click()
   await dialog.getByText('选择账号后可查看模型。').waitFor()
@@ -262,6 +275,7 @@ try {
   assert.equal(await aliasNote.locator('code').textContent(),routingAlias)
   await aliasNote.getByText(/实际模型以回执为准/u).waitFor()
   assert.deepEqual(await label('推理等级').locator('option').allTextContents(),['默认','超高','最高','持续'])
+  await expand('effort')
   await label('推理等级').selectOption('max')
   await search.fill('库存模型 318')
   assert.equal(await label('模型').inputValue(),'')
@@ -269,6 +283,8 @@ try {
   await search.fill('')
   assert.equal(await label('模型').inputValue(),routingAlias)
   assert.equal(await label('推理等级').inputValue(),'max')
+  await expand('members')
+  await expand('advanced')
   await label('执行策略').selectOption('auto')
   await label('并行任务上限').fill('1')
   await label('Claude Code').check()
@@ -287,13 +303,14 @@ try {
   assert.deepEqual(mutations[5],{pathname:'/api/lead/accounts',action:{type:'connectOpenRouter',key:fixtureKey}})
   const changed = mutations.at(-1).action
   assert.deepEqual(changed,{type:'configure',requestId:changed.requestId,projectId:'example',
-    expectedOwner:'original-owner',version:7,consent:true,config:{provider:'openrouter',profileId:routerId,
+    expectedOwner:'original-owner',version:7,consent:true,allowReported:true,config:{provider:'openrouter',profileId:routerId,
       model:routingAlias,effort:'max',policy:'auto',maxParallel:1,agents:['claude-cli','agy-cli'],
       shareReports:true,shareMembers:true,shareDetails:true}})
   assert.deepEqual(mutations.at(-2),mutations.at(-1))
   assert.ok(!JSON.stringify(mutations.filter(item=>item.action.type!=='connectOpenRouter')).includes(fixtureKey))
 
   await open.click()
+  await expand('accounts')
   await label('服务').selectOption('openrouter')
   await button('添加 OpenRouter 账号').click()
   await password.fill(fixtureKey)
@@ -319,10 +336,12 @@ try {
   await queuePanel.getByText(/已发送的请求不会重试。保存后仍须点击「继续队列」/u).waitFor()
   assert.equal(await label('推理等级').inputValue(),'high')
   assert.equal(await carryQueue.isChecked(),false)
-  await carryQueue.check()
+  assert.equal(await consent.isVisible(),false)
   assert.equal(await save.isDisabled(),true)
-  await consent.check()
+  await carryQueue.check()
   assert.ok(await save.isEnabled())
+  await expand('members')
+  await expand('advanced')
   const unchanged = queuePanel.getByText(/请保持成员、共享权限、执行策略和并行任务上限不变/u)
   const forbiddenChanges = [
     [()=>label('Codex CLI').check(),()=>label('Codex CLI').uncheck()],
@@ -341,7 +360,7 @@ try {
     await unchanged.waitFor({state:'hidden'})
     assert.equal(await carryQueue.isChecked(),false)
     await carryQueue.check()
-    await consent.check()
+    assert.equal(await consent.isVisible(),false)
   }
   await label('模型').selectOption('codex-spare')
   assert.equal(await carryQueue.isChecked(),false)
@@ -366,7 +385,7 @@ try {
   const switchedQueue = mutations.at(-1).action
   assert.deepEqual(mutations.at(-2),mutations.at(-1))
   assert.deepEqual(switchedQueue,{type:'configure',requestId:switchedQueue.requestId,
-    projectId:'example',expectedOwner:'original-owner',version:queued.version,consent:true,queueStamp:queued.queueChange.stamp,
+    projectId:'example',expectedOwner:'original-owner',version:queued.version,consent:true,allowReported:true,queueStamp:queued.queueChange.stamp,
     config:{...existing,model:'codex-replacement',effort:'low',agents:queued.agents,shareDetails:true,shareMembers:true}})
 
   nativeCatalog = [{id:'codex-fixture',label:'Codex synthetic'}]
@@ -377,7 +396,7 @@ try {
   assert.equal(await label('模型').inputValue(),'codex-fixture')
   assert.equal(await label('推理等级').inputValue(),'')
   assert.equal(await queuePanel.isVisible(),false)
-  await consent.check()
+  assert.equal(await consent.isVisible(),false)
   assert.ok(await save.isDisabled())
   await label('推理等级').selectOption('default')
   await queuePanel.getByText(/未发送的用户消息 1 条，未汇总事件 0 条/u).waitFor()
@@ -388,10 +407,11 @@ try {
   await dialog.waitFor({state:'hidden'})
   const switchedEffort = mutations.at(-1).action
   assert.deepEqual(switchedEffort,{type:'configure',requestId:switchedEffort.requestId,
-    projectId:'example',expectedOwner:'original-owner',version:effortQueue.version,consent:true,queueStamp:effortQueue.queueChange.stamp,
+    projectId:'example',expectedOwner:'original-owner',version:effortQueue.version,consent:true,allowReported:true,queueStamp:effortQueue.queueChange.stamp,
     config:{...existing,effort:'default',agents:queued.agents,shareDetails:true,shareMembers:true}})
 
   await open.click()
+  await expand('accounts')
   await label('账号').selectOption('')
   assert.equal(await queuePanel.isVisible(),false)
   await label('服务').selectOption('openrouter')
@@ -426,6 +446,7 @@ try {
   await setLead(undefined)
   await setThreads(threads)
   await open.click()
+  await expand('members')
   assert.equal(await residentPanel.getByRole('checkbox').count(),3)
   assert.equal(await residentPanel.getByRole('checkbox',{checked:true}).count(),0)
   await residentPanel.getByText(/每次派发都需确认/u).waitFor()
@@ -451,6 +472,8 @@ try {
   await setLead({...withResidents,version:15})
   await open.click()
   await waitOption('模型','Codex synthetic')
+  await expand('members')
+  await expand('accounts')
   assert.equal(await resident('aaaabbbb').isChecked(),true)
   assert.equal(await resident('eeeeffff').isChecked(),true)
   await label('服务').selectOption('openrouter')
@@ -469,6 +492,8 @@ try {
   await setThreads([reboundCodex,...threads.slice(1)])
   await open.click()
   await waitOption('模型','Codex synthetic')
+  await dialog.getByText(/部分桌面会话已解绑或换绑/u).waitFor()
+  await expand('members')
   assert.equal(await resident('aaaabbbb').count(),0)
   assert.equal(await resident('55556666').isChecked(),false)
   assert.equal(await resident('ccccdddd').isChecked(),false)
@@ -485,7 +510,8 @@ try {
   await open.click()
   await waitOption('模型','Alternative')
   await label('模型').selectOption('codex-alternative')
-  await consent.check()
+  await expand('members')
+  assert.equal(await consent.isVisible(),false)
   await carryQueue.check()
   for (const [update,restore] of [
     [()=>resident('ccccdddd').check(),()=>resident('ccccdddd').uncheck()],
@@ -500,13 +526,60 @@ try {
     await unchanged.waitFor({state:'hidden'})
     assert.equal(await carryQueue.isChecked(),false)
     await carryQueue.check()
-    await consent.check()
+    assert.equal(await consent.isVisible(),false)
   }
   await save.click()
   await dialog.waitFor({state:'hidden'})
   const residentCarry = mutations.at(-1).action
   assert.equal(residentCarry.queueStamp,residentQueue.queueChange.stamp)
   assert.deepEqual(residentCarry.config,{...withResidents,model:'codex-alternative'})
+
+  const backgroundScope = dialog.locator('[data-background-caption]')
+  const backgroundName = dialog.locator('[name=backgroundName]')
+  await page.evaluate(()=>{
+    window.project = {id:'background-example',name:'示例背景',projectBackground:true,coordinationVersion:5}
+  })
+  await open.click()
+  await waitOption('账号','222222')
+  await label('账号').selectOption(nativeId)
+  await label('模型').selectOption('codex-fixture')
+  assert.equal(await backgroundScope.textContent(),'未选择发送项目背景。')
+  assert.equal(await backgroundName.isChecked(),false)
+  assert.equal(await backgroundName.isVisible(),false)
+  await expand('background')
+  await consent.check()
+  await backgroundName.check()
+  assert.match(await backgroundScope.textContent(),/项目名称「示例背景」/u)
+  assert.equal(await save.isDisabled(),true)
+  await backgroundName.uncheck()
+  await consent.check()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  assert.deepEqual(mutations.at(-1).action.background,{name:'',note:'',reference:'',sources:[]})
+
+  await page.evaluate(()=>{
+    window.project = {
+      id:'handoff-example',name:'交接示例',coordinationVersion:5,
+      coordinator:{id:'existing-codex',name:'原始会话'},
+      handoffCheck:{stamp:'original-handoff-check',items:[{id:'unknown',threadId:null,createdAt:'2026-01-01T00:00:00Z'}]},
+      messages:[{id:'unknown',text:'已送出，结果待核对的示例。'}],
+    }
+  })
+  await open.click()
+  await waitOption('账号','222222')
+  await label('账号').selectOption(nativeId)
+  await label('模型').selectOption('codex-fixture')
+  const adopt = dialog.locator('[name=adopt]')
+  const unresolved = dialog.getByRole('group',{name:'结果待核对 · 1 条'})
+  await unresolved.getByText('已送出，结果待核对的示例。',{exact:true}).waitFor()
+  await consent.check()
+  await adopt.check()
+  assert.equal(await save.isDisabled(),true)
+  await unresolved.locator('[name=handoffReviewed]').check()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(mutations.at(-1).action.adopt,true)
+  assert.equal(mutations.at(-1).action.handoffStamp,'original-handoff-check')
 
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
   assert.deepEqual(unexpected,[])

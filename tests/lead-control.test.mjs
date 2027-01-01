@@ -286,3 +286,33 @@ test('absent confirmed main turns need a positive idle observation before handof
   assert.equal(conflicting.length,1)
   assert.equal(conflicting[0].status,'unknown')
 })
+
+test('a completed plain report permits explicit handoff without changing its verdict',t=>{
+  const f=fixture(t)
+  f.configure({config:{...f.settings.config,agents:['codex-cli']}})
+  const lead=f.store.lead, orders=lead.orders
+  const {id:turnId}=f.call({type:'send',text:'Review this sample.'})
+  lead.claim(f.lead())
+  const job={key:'sample',title:'Synthetic review',agent:'codex-cli',mode:'review',priority:1,after:[],
+    goal:'Check the example.',scope:'Sample only.',deliverable:'A finding.',acceptance:'Provide a result.'}
+  const [{id}]=orders.execute(f.lead(),turnId,[{id:randomUUID(),command:{type:'dispatch',job}}])
+  lead.finish(turnId,{text:'Scheduled.',model:'fixture'})
+  f.call({type:'approve',ids:[id]})
+  const {job:launch}=orders.take([f.lead()])
+  const {task}=f.store.cli.request(launch.method,launch.params)
+  f.store.cli.identify(task,randomUUID())
+  orders.settled(launch.id)
+  f.store.cli.finish(task.messageId,'answered','Delivered a finding.')
+  const handoff=allowReported=>f.call({...f.confirm('coordinator'),allowReported},f.boundary())
+  conflict(()=>handoff(true))
+  lead.collect(f.lead())
+  const summary=lead.claim(f.lead())
+  lead.finish(summary.id,{text:'The member reported a finding.',model:'fixture'})
+  conflict(()=>handoff(false))
+  handoff(true)
+  assert.equal(f.lead().handoff.role,'coordinator')
+  const [row]=orders.view(f.projectId,f.lead())
+  assert.equal(row.messageId,task.messageId)
+  assert.equal(row.verdict,null)
+  assert.equal(row.archived,0)
+})

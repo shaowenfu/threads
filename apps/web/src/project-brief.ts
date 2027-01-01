@@ -183,7 +183,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
       if (prior.fingerprint!==fingerprint) throw new WorkbenchError(409,'请求编号已使用。')
       return receipt
     }
-    if (row.version!==version) throw new WorkbenchError(409,'要求版本已更新，请重新读取简报。')
+    if (row.version!==version) throw new WorkbenchError(409,'要求版本已更新，请刷新后重试。')
     if (revision) {
       db.prepare('INSERT INTO task_requirements VALUES (?,?,?)').run(id,version+1,text)
       db.prepare('UPDATE project_tasks SET version=version+1 WHERE id=?').run(id)

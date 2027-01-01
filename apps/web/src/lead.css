@@ -1,9 +1,7 @@
 /* Use the same reading column and keyboard focus order as normal chat. */
-.lead-bar, .lead-info, .lead-start, .lead-task-meta, .lead-task-head, .lead-task-actions {
+.lead-info, .lead-start, .lead-task-meta, .lead-task-head, .lead-task-actions {
   display:flex; align-items:center; flex-wrap:wrap; gap:6px;
 }
-.lead-bar { margin-inline-start:auto; font-size:12px; gap:5px; min-width:0; max-width:100%; justify-content:flex-end }
-.lead-bar .lead-command { flex:none; max-width:100%; white-space:normal; overflow-wrap:anywhere }
 .lead-indicator { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--brief-alert) }
 .lead-command {
   padding:4px 9px; font-size:12px; font-weight:520; border-radius:7px; border:1px solid var(--edge);
@@ -34,7 +32,7 @@
 .lead-task-head span { font-size:12px; font-weight:500; color:var(--low) }
 .lead-task-status { display:inline-flex; align-items:baseline; flex-wrap:wrap; justify-content:flex-end; gap:4px 6px }
 .lead-task-head :is([data-status=suggested],[data-status=running]) { color:var(--accent) }
-.lead-task-head :is([data-status=unknown],[data-status=failed],[data-status=review],[data-status=blocked],[data-status=stale]) { color:var(--brief-alert) }
+.lead-task-head :is([data-status=unknown],[data-status=failed],[data-status=blocked],[data-status=stale]) { color:var(--brief-alert) }
 .lead-task-head [data-status=accepted] { color:var(--brief-complete) }
 .lead-task-head .lead-task-verdict { padding:1px 5px; border-radius:4px; background:var(--soft); color:var(--low) }
 .lead-task-meta,.lead-reason,.lead-suggestion { color:var(--low); font-size:12px; margin-block-start:4px }
@@ -51,19 +49,12 @@
 .lead-dispatch-preview details { margin-block:8px }
 .lead-dispatch-preview summary { cursor:pointer; font-size:12px; color:var(--low) }
 .lead-dispatch-note { margin-block-start:5px; font-size:12px; color:var(--muted) }
-/* Keep whole buttons together when a translated label or a handoff adds width. */
-.project-mode-inner { container-type:inline-size; flex-wrap:wrap; row-gap:5px }
-.project-mode-inner #project-mode-hint { flex:1 1 156px; overflow-wrap:anywhere }
-.project-mode-inner .lead-handoff { overflow-wrap:anywhere }
-@container (max-width: 505px) {
-  .project-mode-inner:has(.lead-bar) #project-mode-hint {display:none}
-  .lead-bar .lead-command {padding-inline:6px}
-}
-@container (max-width: 360px) {
-  .lead-bar .lead-command {font-size:11px}
-  .project-mode-inner .lead-indicator {max-width:85px}
-}
-
-.brief-orders-list { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; margin-block:10px 18px }
-.brief-orders-list .lead-original { overflow-wrap:anywhere; max-width:100% }
-.brief-orders-list .lead-task-actions { flex-wrap:wrap }
+.lead-turn-details > summary, .lead-record > .lead-runs > summary { color:var(--muted); width:fit-content; padding:3px 2px; line-height:1.6 }
+.lead-turn-details[open] { border-inline-start:2px solid var(--line); padding-inline-start:12px }
+.lead-turn-details > .lead-task { border:none; padding:5px 0 }
+.lead-turn-details > .lead-task + .lead-task { border-top:1px solid var(--line); border-radius:0; padding-top:10px }
+#timeline .lead-record { margin-block:0 13px; overflow-wrap:anywhere }
+#timeline .lead-record:has(> .lead-info:empty):not(:first-child) { margin-block-start:-9px }
+#timeline .lead-record:has(> .lead-info:empty:only-child) { display:none }
+.lead-turn-details .lead-info { padding-block:4px }
+.lead-suggestion { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:13px }

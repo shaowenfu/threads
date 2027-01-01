@@ -14,10 +14,10 @@ function media(lang) {
 const pages = [
   {lang:'en', file:'README.md', page:'index.html', section:'Field notes',
     back:'Try Threads', play:'Watch the walkthrough', contribute:'Contribute',
-    description:'One member reviews a retry rule. Another designs a test. A follow-up changes what both should check.'},
+    description:'Two Threads members look at why dark mode resets on reload and how to check theme changes across tabs.'},
   {lang:'zh-CN', file:'zh-CN.md', page:'zh-CN.html', section:'协作手记',
     back:'试用 Threads', play:'查看操作实录', contribute:'参与贡献',
-    description:'创建 Issue 超时了。两位成员分别评审接口和设计测试，用户的一句补充改变了验收标准。'},
+    description:'深色模式刷新后重置了。两位 Threads 成员分别找原因、列用例，再考虑双标签页的主题同步。'},
 ]
 
 async function render(current, other) {

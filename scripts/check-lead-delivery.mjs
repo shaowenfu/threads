@@ -1,7 +1,7 @@
 // Run with Node 24 and an installed Chromium/Playwright. Add --project-test to run repository tests.
 // Only --live-members starts Claude.
 import assert from 'node:assert/strict'
-import {openDispatches} from './check-dispatch-panel.mjs'
+import {openSettings,reveal,showOrder} from './check-dispatch-panel.mjs'
 import {execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
@@ -78,7 +78,6 @@ test('invalid inventory rows do not add stock', () => {
 const goal='按项目 README 实现库存汇总，并交付可独立复核的补丁。'
 const afterRestart='工作台已恢复，请确认先前派单的当前状态。'
 const follow='请检查当前工作副本中的实现，指出一个已覆盖的输入边界。不要改动任何文件。'
-const evidence='在独立临时副本应用本次补丁，固定验收断言全部通过；源仓库仍是原提交。'
 const assignment={key:'stock',title:'实现库存汇总',agent:'claude-cli',mode:'workspace',
   goal:'按 README 实现 countStock，并保持导出接口。',
   scope:'仅修改 src/stock.mjs。只使用本合成工作副本，不得联网、读取凭据、访问其他项目、改动 Git 或启动其他 Agent。',
@@ -115,7 +114,7 @@ async function upstream(url,options) {
     assert.deepEqual(request.tools.map(tool=>tool.name),['inspect'])
     const rows=JSON.parse(last.content.slice(last.content.indexOf('[',1)))
     reports.push(...rows)
-    return complete('成员已交付，等待查看补丁及人工验收。')
+    return complete('成员在独立副本完成了库存汇总，补丁可在成员对话查看。')
   }
   assert.equal(last.role,'user')
   turns.push(last.content)
@@ -123,7 +122,7 @@ async function upstream(url,options) {
     name:'dispatch',status:'completed',arguments:JSON.stringify(assignment)}])
   assert.equal(last.content,afterRestart)
   assert.ok(request.input.some(row=>row.role==='user' && row.content===goal))
-  return complete('已恢复原任务记录，保持待验收状态。')
+  return complete('已恢复原任务记录，仍可查看成员回报和补丁。')
 }
 
 let app,browser,page,origin,home,source
@@ -232,7 +231,6 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   const main=()=>page.locator('#write textarea')
   const settings=()=>page.locator('.lead-setup')
   const click=selector=>page.locator(selector).first().click()
-  const taskCard=id=>page.locator('#brief-orders .lead-task[data-order="'+id+'"]')
   const record=p=>p.coordination.orders.find(o=>o.key==='stock')
   const turn=(p,text)=>p.coordination.turns.find(t=>t.input===text)
   async function send(text) {
@@ -240,6 +238,8 @@ Return an empty object for an empty array. Do not modify input, add dependencies
     await page.getByRole('button',{name:'发送给 Coordinator',exact:true}).click()
   }
   async function connect() {
+    const account=settings().locator('[data-lead-accounts]')
+    if(await account.getAttribute('open')===null) await account.locator(':scope > summary').click()
     await settings().locator('#lead-provider').selectOption('openrouter')
     await settings().locator('[data-account=add]').click()
     await settings().locator('input[type=password]').fill(key)
@@ -258,9 +258,11 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   await connect()
   await settings().locator('#lead-profile').selectOption({index:1})
   await settings().locator('#lead-model').selectOption(model)
+  await settings().locator('[data-lead-members] > summary').click()
   await settings().locator('#lead-policy').selectOption('confirm')
-  await settings().locator('[name=maxParallel]').fill('1')
   await settings().locator('[value=claude-cli]').check()
+  await settings().locator('[data-lead-advanced] > summary').click()
+  await settings().locator('[name=maxParallel]').fill('1')
   await settings().locator('[name=consent]').check()
   await settings().locator('[type=submit]').click()
   await settings().waitFor({state:'detached'})
@@ -269,8 +271,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   const {id:orderId}=record(proposed)
   assert.equal(record(proposed).job.projectTest,projectTest?'node':undefined)
   assert.equal(launches.length,0)
-  await openDispatches(page)
-  await taskCard(orderId).locator('[data-action=lead-approve]').click()
+  await page.locator('#timeline .lead-task[data-order="'+orderId+'"] [data-action=lead-approve]').click()
   const permission=page.getByRole('dialog',{name:'确认派发'})
   await permission.getByText(/隔离副本写文件/u).waitFor()
   await permission.getByText(assignment.title,{exact:true}).waitFor()
@@ -313,8 +314,8 @@ Return an empty object for an empty array. Do not modify input, add dependencies
     projectEvidence=workspace.project
   }
   assert.equal(reports.filter(event=>event.messageId===order.messageId && event.kind==='answered').length,1)
-  await openDispatches(page)
-  await page.locator('#brief-orders .lead-trace[data-child="'+order.threadId+'"]').click()
+  const evidenceLink=page.locator('#timeline .lead-trace[data-child="'+order.threadId+'"]')
+  await (await reveal(evidenceLink)).click()
   const details=page.locator('#workers .managed-details')
   await details.locator('summary').click()
   await details.getByText(implementationPath,{exact:true}).waitFor()
@@ -338,7 +339,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   if(projectTest) assertProjectPassed(await runWorkspaceTest(replay,'node'),'replayed candidate repository tests')
   await assertSource()
 
-  // Restart before review. The original task survives and an offline prompt
+  // Restart after delivery. The original task survives and an offline prompt
   // stays queued until the same synthetic OpenRouter account is reconnected.
   await page.close()
   await stop()
@@ -352,7 +353,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   await send(afterRestart)
   await until('offline prompt queued',p=>turn(p,afterRestart)?.status==='queued')
   assert.deepEqual(turns,[goal])
-  await click('[data-action=lead-setup]')
+  await openSettings(page)
   await connect()
   await settings().getByRole('button',{name:'关闭',exact:true}).click()
   const reconnected=await until('same account resumed the queue',p=>p.lead.connected && turn(p,afterRestart)?.status==='completed')
@@ -361,8 +362,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.equal(launches.length,1)
   assert.equal(record(reconnected).status,'review')
 
-  await openDispatches(page)
-  await taskCard(orderId).getByRole('button',{name:/进入成员对话/u}).click()
+  await (await showOrder(page,orderId)).locator('[data-action=thread]').click()
   const direct=page.getByRole('textbox',{name:'子会话消息'})
   await direct.fill(follow)
   await direct.press('Enter')
@@ -378,22 +378,27 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   if(projectTest) assert.deepEqual((await readDelivery()).workspace.project,projectEvidence)
   await capture('recovered')
 
-  await openDispatches(page)
-  await taskCard(orderId).locator('[data-action=lead-review]').click()
-  const review=page.getByRole('dialog',{name:'核验交付'})
-  await review.getByText(/验收不会合并文件/u).waitFor()
-  await review.locator('[name=verdict]').selectOption('accept')
-  await review.locator('[name=text]').fill(evidence)
-  await review.getByRole('button',{name:'记录结论',exact:true}).click()
-  await review.waitFor({state:'hidden'})
-  const accepted=await until('human acceptance persisted',p=>record(p)?.status==='accepted')
-  assert.equal(accepted.brief.tasks.find(t=>t.id===order.taskId)?.evidence,evidence)
-  assert.equal(record(accepted).messageId,order.messageId)
   await assertSource()
   await page.reload()
-  await openDispatches(page)
-  await taskCard(orderId).getByText('已验收',{exact:true}).waitFor()
-  await capture('accepted')
+  const card=await showOrder(page,orderId)
+  await card.locator('[data-status=review]').waitFor()
+  assert.equal(await card.locator('[data-action=lead-review],[data-verdict]').count(),0)
+  // Reading a proposed change does not accept or apply it. The optional
+  // decision is tucked into the original dispatch and uses its pinned patch.
+  const choose=card.locator('[data-action=lead-finishReply]')
+  assert.equal(await choose.isVisible(),false)
+  await card.locator('details[data-record="'+orderId+'"] > summary').click()
+  await choose.click()
+  const decision=page.getByRole('dialog',{name:'采用这条回复'})
+  await decision.getByText('改动尚未通过独立验证。请先检查对应的补丁。').waitFor()
+  assert.equal(await decision.locator('a[download]').getAttribute('href'),'/api/workspace.patch?message='+order.messageId)
+  assert.match(await decision.innerText(),new RegExp(implementationPath))
+  assert.equal(await decision.locator('textarea,input').count(),0)
+  await decision.getByRole('button',{name:'取消',exact:true}).click()
+  const final=record(await state())
+  assert.equal(final.messageId,order.messageId)
+  assert.ok(!final.verdict)
+  await capture('reported')
   assert.deepEqual(turns,[goal,afterRestart])
   assert.equal(reports.length,1)
   assert.deepEqual(errors,[])
@@ -401,7 +406,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   console.log(JSON.stringify({liveMembers:live,changes:[implementationPath],baseline:baseline.status,
     downloadedCandidate:candidate.status,workspaceCertificate:member.workspace.status,
     ...(projectEvidence?{projectTests:{baseline:projectEvidence.baseline.status,candidate:projectEvidence.candidate.status}}:{}),
-    recovered:true,originalSessionResumed:true,review:record(accepted).status,sourceUnchanged:true}))
+    recovered:true,originalSessionResumed:true,delivery:final.status,sourceUnchanged:true}))
 } catch(error) {
   if(page && !page.isClosed()) console.error(JSON.stringify({errors,
     screen:await page.locator('body').innerText().then(text=>text.slice(-1100)).catch(()=>null)}))

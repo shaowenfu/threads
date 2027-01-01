@@ -306,29 +306,40 @@ export function memberOperation(project,thread,managed,busy=false) {
   const order=managed && orders.findLast(o=>o.threadId===id && o.messageId)
   if(managed && (!project.lead?.active || !order || order.conversation!==project.lead.conversation ||
       order.job.mode==='desktop' || order.job.agent!==thread.provider)) return blocked(translate("当前主会话无管理权限"))
+  let allowReported=false
   if(!restore) {
     if(busy || thread.sessionStatus==='active' || thread.lastDelivery==='running' || thread.lifecycle==='working') return blocked(translate("执行中或有消息排队"))
     if(thread.lifecycle && thread.lifecycle!=='idle') return blocked(thread.lifecycleReason || translate("请先处理待答问题或阻塞"))
     if(thread.lastDelivery==='unknown') return blocked(translate("请先核对中断回执"))
-    if(project.brief?.tasks?.some(t=>t.threadId===id && t.status!=='accepted') ||
-        orders.some(o=>(o.threadId===id || o.job.member===id) && !['accepted','withdrawn','cancelled'].includes(o.status)))
-      return blocked(translate("请先处理未完成任务或验收交付"))
-    if(managed && (order.verdict!=='accepted' || order.stale || order.basisChanged || !thread.confirmed))
-      return blocked(translate("请先核对成员身份和最新验收"))
-    if(order && orders.some(o=>o.conversation===order.conversation && o.job.after?.includes(order.key) &&
-        !['accepted','withdrawn','cancelled'].includes(o.status))) return blocked(translate("依赖任务尚未结束"))
+    // A plain report only permits this explicit archive. Keep older attempts,
+    // external assignments and dependencies under their existing protections.
+    const related=orders.filter(o=>o.threadId===id || o.job.member===id)
+    const reports=new Map(related.filter(o=>managed && o.reported===true && o.status==='review' &&
+      o.delivery==='answered' && o.messageId && o.threadId===id && o.conversation===project.lead.conversation &&
+      o.job.agent===thread.provider && !o.verdict && !o.stale && !o.basisChanged).map(o=>[o.messageId,o]))
+    const unresolved=project.brief?.tasks?.some(t=>t.threadId===id && t.status!=='accepted' &&
+      !(t.status==='review' && reports.get(t.messageId)?.taskId===t.id))
+    if(unresolved || related.some(o=>!['accepted','withdrawn','cancelled'].includes(o.status) && !reports.has(o.messageId)))
+      return blocked(translate("成员还有待处理的事项"))
+    if(managed && (!thread.confirmed || order.stale || order.basisChanged ||
+        (order.verdict!=='accepted' && !reports.has(order.messageId))))
+      return blocked(translate("请先核对成员身份和最近的回报"))
+    const keys=new Set(related.filter(o=>o.conversation===order?.conversation).map(o=>o.key))
+    if(order && orders.some(o=>o.conversation===order.conversation && o.job.after?.some(key=>keys.has(key)) &&
+        (!['accepted','withdrawn','cancelled'].includes(o.status) || o.basisChanged))) return blocked(translate("依赖任务尚未结束"))
+    allowReported=reports.size>0
   }
   return managed
-    ? {label,type:restore?'restore':'archive',fields:{id:order.id,messageId:order.messageId,confirm:true}}
+    ? {label,type:restore?'restore':'archive',fields:{id:order.id,messageId:order.messageId,confirm:true,...(allowReported?{allowReported:true}:{})}}
     : {label,type:'setStatus',fields:{threadId:id,status:restore?'open':'done',
         expectedSessionId:thread.sessionId??null,expectedProvider:thread.provider??undefined}}
 }
 
-export function memberButton(thread,operation,esc,compact=false) {
+export function memberButton(thread,operation,esc,compact=false,icon=null) {
   const {label,reason}=operation
   return `<button type="button" class="secondary member-status-action" data-action="member-status"
     data-id="${esc(thread.id)}" aria-haspopup="dialog" aria-label="${translate("{0}「{1}」",label,esc(thread.title))}"
-    ${reason?`disabled title="${esc(reason)}" aria-description="${esc(reason)}"`:''}>${label}</button>${reason && !compact?`<small class="member-status-reason">${esc(reason)}</small>`:''}`
+    ${reason?`disabled title="${esc(reason)}" aria-description="${esc(reason)}"`:`title="${label}"`}>${icon?icon(thread.status==='done'?'restore':'archive'):label}</button>${reason && !compact?`<small class="member-status-reason">${esc(reason)}</small>`:''}`
 }
 
 const changingMembers=new Set()

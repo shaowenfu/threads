@@ -1,6 +1,6 @@
 // The Coordinator is always synthetic. Only --live-members starts one Claude Code turn.
 import assert from 'node:assert/strict'
-import {openDispatches} from './check-dispatch-panel.mjs'
+import {openSettings,reveal,showOrder} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdir,mkdtemp,readdir,rm} from 'node:fs/promises'
@@ -127,7 +127,6 @@ async function closeServer() {
 const state=async()=> (await (await fetch(origin+'/api/state')).json()).projects[0]
 const order=p=>p.coordination?.orders.findLast(row=>row.key===spec.key)
 const eventRows=p=>p.coordination.turns.flatMap(t=>t.events)
-const card=id=>page.locator('#brief-orders .lead-task[data-order="'+id+'"]')
 const settings=()=>page.locator('.lead-setup')
 const click=selector=>page.locator(selector).first().click()
 const main=()=>page.getByRole('textbox',{name:'Coordinator 消息'})
@@ -146,7 +145,7 @@ async function until(label,condition) {
     memberStarted:calls.map(call=>call.readyAt!==undefined),turnErrors:p.coordination?.turns.flatMap(t=>t.error?[t.error.code]:[])}))
 }
 async function connectAccount() {
-  await settings().locator('#lead-provider').selectOption('openrouter')
+  await (await reveal(settings().locator('#lead-provider'))).selectOption('openrouter')
   await settings().locator('[data-account=add]').click()
   await settings().locator('input[type=password]').fill(key)
   await settings().locator('[data-account=connect]').click()
@@ -157,8 +156,7 @@ async function send(text) {
   await page.getByRole('button',{name:'发送给 Coordinator',exact:true}).click()
 }
 async function stopMember(id) {
-  await openDispatches(page)
-  await card(id).locator('[data-action=lead-cancel]').click()
+  await (await showOrder(page,id)).locator('[data-action=lead-cancel]').click()
   const confirmation=page.getByRole('dialog',{name:'停止任务'})
   await confirmation.waitFor()
   assert.equal(calls.at(-1).signal.aborted,false)
@@ -190,8 +188,8 @@ try {
   await connectAccount()
   await settings().locator('#lead-profile').selectOption({index:1})
   await settings().locator('#lead-model').selectOption(model)
-  await settings().locator('#lead-policy').selectOption('confirm')
-  await settings().locator('[name=maxParallel]').fill('1')
+  await (await reveal(settings().locator('#lead-policy'))).selectOption('confirm')
+  await (await reveal(settings().locator('[name=maxParallel]'))).fill('1')
   await settings().locator('[value=claude-cli]').check()
   await settings().locator('[name=consent]').check()
   await settings().locator('[type=submit]').click()
@@ -200,8 +198,7 @@ try {
   const suggested=await until('single proposal',p=>order(p)?.status==='suggested')
   const firstId=order(suggested).id
   assert.equal(calls.length,0)
-  await openDispatches(page)
-  await card(firstId).locator('[data-action=lead-approve]').click()
+  await (await showOrder(page,firstId)).locator('[data-action=lead-approve]').click()
   const running=await until('initial member was confirmed running',p=>order(p)?.status==='running' &&
     order(p).confirmed && calls[0]?.readyAt!==undefined)
   const initialOrder=order(running)
@@ -209,8 +206,7 @@ try {
   if(!live) {
     const intermediate=await until('pending stop was tracked',p=>order(p)?.status==='cancelling' && calls[0].signal.aborted)
     assertNoLateWrites(intermediate)
-    await openDispatches(page)
-    await card(firstId).getByText('停止中',{exact:true}).waitFor()
+    await (await showOrder(page,firstId)).getByText('停止中',{exact:true}).waitFor()
     calls[0].release()
   }
   const stopped=await until('confirmed stop and exactly one report',p=>order(p)?.status==='cancelled' &&
@@ -224,14 +220,11 @@ try {
   assert.deepEqual(eventRows(stopped).map(e=>e.kind),['cancelled'])
   assert.deepEqual(reports.map(e=>e.kind),['cancelled'])
   assertNoLateWrites(stopped)
-  await openDispatches(page)
-  await card(first.id).getByText('已取消',{exact:true}).waitFor()
-  await page.locator('#workers .thread-row .brief-status').filter({hasText:'任务 · 已取消'}).waitFor()
-  await page.locator('#brief-orders .exchange-status').filter({hasText:'已取消'}).first().waitFor()
+  await (await showOrder(page,first.id)).getByText('已取消',{exact:true}).waitFor()
+  await page.locator('#workers .thread-row[data-id="'+first.threadId+'"]').waitFor()
   if(live && process.env.THREADS_UI_SCREENSHOTS) await page.screenshot({path:join(process.env.THREADS_UI_SCREENSHOTS,'stop-live-confirmed.png')})
   await page.reload()
-  await openDispatches(page)
-  await card(first.id).getByText('已取消',{exact:true}).waitFor()
+  await (await showOrder(page,first.id)).getByText('已取消',{exact:true}).waitFor()
 
   await page.close()
   await closeServer()
@@ -244,7 +237,7 @@ try {
   assert.equal(restored.threads.find(t=>t.id===first.threadId).sessionId,calls[0].sessionId)
   assert.deepEqual(eventRows(restored),eventRows(stopped))
   assertNoLateWrites(restored)
-  await click('[data-action=lead-setup]')
+  await openSettings(page)
   await connectAccount()
   await settings().getByRole('button',{name:'关闭',exact:true}).click()
   await send(resumed)
@@ -255,8 +248,7 @@ try {
   if(!live) {
     // Explicitly retry on the original member, then simulate an unconfirmed
     // stop. Recovery requires the user to confirm the interruption.
-    await openDispatches(page)
-    await card(first.id).locator('[data-action=lead-retry]').click()
+    await (await showOrder(page,first.id)).locator('[data-action=lead-retry]').click()
     const retry=page.getByRole('dialog',{name:'重新派发'})
     await retry.locator('[name=text]').fill('请从头复核同一组算术，不改变任务范围。')
     await retry.getByRole('button',{name:'确认重试',exact:true}).click()
@@ -274,9 +266,9 @@ try {
       p.coordination.turns.some(t=>t.status==='completed' && t.events.some(e=>e.messageId===second.messageId && e.kind==='unknown')))
     assert.equal(calls[1].confirmedAt,undefined)
     await page.reload()
-    await openDispatches(page)
-    await card(second.id).getByText('待核对',{exact:true}).waitFor()
-    await card(second.id).locator('[data-action=lead-resolve]').click()
+    const interrupted=await showOrder(page,second.id)
+    await interrupted.locator('[data-status=unknown]').waitFor()
+    await interrupted.locator('[data-action=lead-resolve]').click()
     const resolve=page.getByRole('dialog',{name:'核对中断'})
     await resolve.getByRole('button',{name:'确认',exact:true}).click()
     await resolve.waitFor({state:'hidden'})

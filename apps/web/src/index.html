@@ -47,27 +47,27 @@
         <button class="icon show-left" data-action="left" title="项目与环境" data-i18n-title="项目与环境" aria-label="项目与环境" data-i18n-aria-label="项目与环境"><svg><use href="/icons.svg#panel"/></svg></button>
         <div id="breadcrumb"></div>
         <div class="spacer"></div>
-        <button type="button" id="brief-button" data-action="brief" disabled aria-haspopup="dialog">
-          <svg aria-hidden="true"><use href="/icons.svg#board"/></svg><span><span data-i18n="项目简报">项目简报</span></span><span class="brief-attention" hidden></span>
-        </button>
+        <details id="conversation-options" class="project-mode-bar" data-mode="create" hidden>
+          <summary aria-label="对话选项" data-i18n-aria-label="对话选项" title="对话选项" data-i18n-title="对话选项">
+            <span id="mode-title"></span><svg aria-hidden="true"><use href="/icons.svg#down"/></svg>
+          </summary>
+          <div class="coordinator-options">
+            <div class="project-mode-switch" role="group" aria-label="项目模式" data-i18n-aria-label="项目模式">
+              <button type="button" data-action="project-mode" data-id="create"><span></span></button>
+              <button type="button" data-action="project-mode" data-id="work"><span></span></button>
+            </div>
+            <div class="lead-bar"></div>
+            <div id="lead-goals"></div>
+            <button type="button" data-action="sources" hidden data-i18n="共享资料">共享资料</button>
+            <button type="button" data-action="resources" hidden data-i18n="成员模型与额度">成员模型与额度</button>
+            <div id="lead-work" hidden></div>
+            <button type="button" data-action="coordinator-handoff" class="lead-handoff" aria-haspopup="dialog" hidden></button>
+          </div>
+        </details>
         <button class="icon" data-action="history" title="项目动态" data-i18n-title="项目动态" aria-label="项目动态" data-i18n-aria-label="项目动态"><svg><use href="/icons.svg#history"/></svg></button>
         <button class="icon" data-action="right" title="子会话面板" data-i18n-title="子会话面板" aria-label="子会话面板" data-i18n-aria-label="子会话面板"><svg><use href="/icons.svg#right"/></svg></button>
       </header>
-      <div class="project-mode-bar" data-mode="create">
-        <div class="project-mode-inner">
-          <div class="project-mode-switch" role="group" aria-label="项目模式" data-i18n-aria-label="项目模式" aria-describedby="project-mode-hint">
-            <button type="button" data-action="project-mode" data-id="create" aria-pressed="true" disabled
-              title="高频沟通，用户定方向，成员并行探索" data-i18n-title="高频沟通，用户定方向，成员并行探索"><svg aria-hidden="true"><use href="/icons.svg#fork"/></svg><span data-i18n="创造">创造</span></button>
-            <button type="button" data-action="project-mode" data-id="work" aria-pressed="false" disabled
-              title="按计划推进，Coordinator 主导关键步骤及验收" data-i18n-title="按计划推进，Coordinator 主导关键步骤及验收"><svg aria-hidden="true"><use href="/icons.svg#board"/></svg><span data-i18n="工作">工作</span></button>
-          </div>
-          <p id="project-mode-hint" aria-live="polite"><span data-i18n="高频沟通，用户定方向，成员并行探索">高频沟通，用户定方向，成员并行探索</span></p>
-        </div>
-        <div class="lead-overview">
-          <div id="lead-goals"></div>
-          <div id="lead-work" hidden></div>
-        </div>
-      </div>
+      <div class="conversation-notice" role="status" hidden></div>
       <div id="center" class="empty">
         <div class="welcome">
           <img src="/art.svg" alt="" width="416" height="158">

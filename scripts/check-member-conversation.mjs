@@ -8,7 +8,7 @@ import {join} from 'node:path'
 import {setTimeout as wait} from 'node:timers/promises'
 import {createWorkbenchServer} from '../apps/web/src/index.ts'
 import {createModelAccounts} from '../apps/web/src/model-accounts.ts'
-import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
+import {showOrder} from './check-dispatch-panel.mjs'
 
 const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE || 'playwright')
 const home=await mkdtemp(join(tmpdir(),'threads-member-browser-'))
@@ -97,7 +97,6 @@ async function until(label,predicate) {
 const right=()=>page.locator('#workers')
 const main=()=>page.locator('#write textarea')
 const settings=()=>page.locator('.lead-setup')
-const taskCard=id=>page.locator('#brief-orders .lead-task[data-order="'+id+'"]')
 const memberEntry=id=>right().locator('[data-entry="'+id+'"]')
 async function showMember(threadId,entryId) {
   const row=right().locator('.thread-row[data-id="'+threadId+'"]:visible')
@@ -133,6 +132,7 @@ try {
   await settings().getByText(/选择账号后可查看模型|账号已授权/u).waitFor()
   await settings().locator('#lead-profile').selectOption({index:1})
   await settings().locator('#lead-model').selectOption(model)
+  await settings().locator('[data-lead-members] > summary').click()
   await settings().locator('#lead-policy').selectOption('confirm')
   await settings().locator('[value=claude-cli]').check()
   await settings().locator('[name=consent]').check()
@@ -141,10 +141,7 @@ try {
   await main().fill(goal)
   await main().press('Enter')
   const suggested=findOrder(await until('suggested',p=>findOrder(p)?.status==='suggested'))
-  assert.equal(await page.locator('#timeline .lead-task').count(),0)
-  await openDispatches(page)
-  await taskCard(suggested.id).locator('[data-action=lead-approve]').click()
-  await closeDispatches(page)
+  await page.locator('#timeline .lead-task[data-order="'+suggested.id+'"] [data-action=lead-approve]').click()
   const running=findOrder(await until('running',p=>findOrder(p)?.status==='running'))
   await right().locator('.thread-row[data-id="'+running.threadId+'"]').click()
   const dispatch=memberEntry(running.messageId)
@@ -160,9 +157,7 @@ try {
   const questionId=waiting.messages.find(m=>m.questionOpen)?.id
   assert.ok(questionId)
   await memberEntry(questionId).getByText(question).waitFor()
-  await openDispatches(page)
-  assert.equal(await taskCard(running.id).getByText('等你回复').count(),1)
-  await closeDispatches(page)
+  await (await showOrder(page,running.id)).getByText('等你回复',{exact:true}).waitFor()
   assert.ok(!JSON.stringify(waiting.brief).includes(question))
   assert.ok(!JSON.stringify(waiting.coordination).includes(question))
   await page.reload()

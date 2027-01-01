@@ -4,15 +4,15 @@
 
 **One local workbench for your coding agents.**
 
-Keep talking to the Coordinator while members work in parallel. Open any member’s conversation to ask a follow-up, check what the agents told each other and review each delivery separately.
+Tell the Coordinator what you want to accomplish and keep talking while members work in parallel. Open a member on the right to ask a follow-up in its own conversation. The Coordinator organizes the work, checks the evidence it can access and brings the results back to the main chat.
 
 Threads is an independent project recreating the Project Coordinator workflow of Claude Code Projects across local Codex, Claude Code and Antigravity environments.
 
 [![Threads workbench showing the Coordinator and a member conversation](docs/media/threads-demo-en.gif)](docs/media/threads-demo-en.mp4)
 
-**[One timeout, two reviews. Is it safe to click Retry?](docs/blog/README.md)** See how two members split an API review and how one follow-up changes the acceptance test.
+**[Why does dark mode reset on reload?](docs/blog/README.md)** The walkthrough uses simulated replies. Two members investigate in parallel while you add a new requirement about syncing tabs. Switch one member’s model and follow up in the same chat.
 
-This [40-second English walkthrough](docs/media/threads-demo-en.mp4) uses the real workbench with simulated members and model responses. See [how to reproduce it](docs/media/README.md).
+In the [English walkthrough](docs/media/threads-demo-en.mp4), two members work in parallel while the user continues the main chat and follows up with a member. Model and member responses are simulated. [Scenario and recording instructions](docs/media/README.md)
 
 ## Run locally
 
@@ -31,12 +31,13 @@ The **Threads Desktop** preview is optional. Linux x64 includes a local workbenc
 
 **Interface language** · Choose **中文 / English** on the welcome screen, in **设置 → 界面语言** (Settings → Interface language), or in the desktop menu. Threads remembers your choice on this device. Project names, messages, code and model replies stay in their original language.
 
-## Try a first task
+<a name="try-a-first-task"></a>
 
-1. Choose **New project** and start with an empty project. Open **Set up a dedicated Coordinator**, connect OpenRouter or sign in to ChatGPT, and select a model available to your account.
-2. For chat only, save without selecting a member and start talking to the Coordinator. To try a dispatch, install and sign in to one executor as the Linux or WSL user running the service. Select that agent, choose **Confirm each task** for per-task approval, review the consent and save.
-3. Ask for a text review with a clear deliverable. Try “Propose a member task to write a checklist for checking the date, confirming the owner, and recording the result. Ask me before starting.”
-4. When the proposal arrives, open **Project brief → Dispatch details**, check the task and choose **Start**. Read the member's progress and full reply in the right pane. Use **Answer this question** if the member asks for a decision. Review the result before accepting it.
+## Start a conversation
+
+1. Choose **New project** and start with an empty project or open a local checkout. Set up a Coordinator with OpenRouter or ChatGPT, choose an available model and confirm what the account may receive.
+2. Tell the Coordinator what you want, in your own words. Try “I need a short checklist for checking the date, confirming the owner and recording the result.” Add details or change direction in the same chat.
+3. If you want members to help, install and sign in to a supported executor as the Linux or WSL user running the service, then open the menu above the chat and choose **Model settings → Add or manage members**. Follow progress in the main chat or ask a member directly on the right. Confirm actions that require approval in the conversation where they appear.
 
 ## Desktop and CLI adapters
 
@@ -57,7 +58,7 @@ The built-in Coordinator uses its own model account. Managed Claude Code CLI mem
 
 The workbench stores projects, task records and evidence in local SQLite and listens on loopback. Use it only in a trusted local environment. Messages and authorized context can go to your selected model or executor. Keep secrets out of prompts, attachments and shared material.
 
-New built-in Coordinator setups offer automatic CLI dispatch within the permissions you confirm. Choose per-task approval for closer control. Confirm Desktop assignments, shared attachments and unapproved project tests separately. Development tasks use separate working copies. Inspect the evidence and apply or merge changes yourself. [Task review](docs/guide.md#project-briefing-and-task-review) · [Shared context](docs/guide.md#share-context-by-assignment)
+Choose what to share in **Model settings**. CLI work can run automatically within the permissions you confirm, or require approval each time. Desktop assignments, shared attachments and unapproved project tests still require separate confirmation. The workbench keeps dispatch records and evidence. Development tasks use separate working copies, and a person decides whether to apply or merge changes. [Coordinator records and CLI commands](docs/guide.md#coordinator-records-and-cli-commands) · [Shared context](docs/guide.md#share-context-by-assignment)
 
 This setup connects to local sessions with compatible clients. [Codex Cloud integration notes](docs/codex-cloud.zh-CN.md)
 

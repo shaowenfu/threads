@@ -128,9 +128,9 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     VALUES (?,?,?,?,?,?,'queued',?,?)`)
   const backlog=(project:string)=>Number(pending.get(project)?.n)
   const busy=(project:string)=>!!(backlog(project)||unclaimed.get(project)||orders.busy(project))
-  const control=leadControl(db,createThread,project=>{
+  const control=leadControl(db,createThread,(project,allowReported)=>{
     const selected=get(project)
-    return nativeBusy(project) || busy(project) || !!(selected && orders.unreviewed(selected))
+    return nativeBusy(project) || busy(project) || !!(selected && orders.unreviewed(selected,allowReported))
   })
   const list=()=>db.prepare('SELECT project_id FROM lead_settings ORDER BY rowid').all()
     .flatMap(row=>get(String(row.project_id))??[])
@@ -175,7 +175,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     if(fresh && old && clarifications.open(old)) return conflict('请先结束需求讨论，再更换账号。')
     grants.check(project,config)
     const removed=(old?.residents??[]).filter(g=>!config.residents?.some(r=>sameGrant(g,r)))
-    if((fresh && (busy(project) || old && orders.unreviewed(old))) || nativePending.get(project)) {
+    if((fresh && (busy(project) || old && orders.unreviewed(old,p.allowReported===true))) || nativePending.get(project)) {
       return conflict('请先处理未结消息、派发和待验收的交付，再更换账号或启用创造模式。')
     }
     const pending=!fresh && !!(backlog(project) || unclaimed.get(project))

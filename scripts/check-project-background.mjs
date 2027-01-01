@@ -1,6 +1,6 @@
 // Actual workbench, browser and Responses transport using synthetic local data.
 import assert from 'node:assert/strict'
-import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
+import {openOptions,showOrder} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs'
@@ -86,7 +86,7 @@ try {
   })
   page=await context.newPage()
   page.on('pageerror',error=>pageErrors.push(error.message))
-  const settings=page.getByRole('dialog',{name:'自建 Coordinator',exact:true})
+  const settings=page.locator('.lead-setup')
   const editor=page.locator('.background-dialog')
   const source=(panel,file)=>panel.locator('.background-source').filter({hasText:file})
   const selected=(panel,file)=>source(panel,file).getByRole('checkbox')
@@ -130,9 +130,14 @@ try {
     }
     await settings.locator('#lead-profile').selectOption({index:1})
     await settings.getByLabel('模型',{exact:true}).selectOption(model)
-    if(project===north) await settings.locator('[value=claude-cli]').check()
+    if(project===north) {
+      await settings.locator('[data-lead-members] > summary').click()
+      await settings.locator('[value=claude-cli]').check()
+    }
+    await settings.locator('[data-lead-background] > summary').click()
     const panel=settings.locator('.project-background')
-    assert.equal(await field(panel,'backgroundName').isChecked(),true)
+    assert.equal(await field(panel,'backgroundName').isChecked(),false)
+    await field(panel,'backgroundName').check()
     await preview(panel,project)
     for(const file of ['README.md','AGENTS.md']) assert.equal(await selected(panel,file).isChecked(),false)
     await selected(panel,'README.md').check()
@@ -143,7 +148,10 @@ try {
       await image('setup-preview')
     }
     assert.equal(calls.length,0)
-    await settings.locator('[name=consent]').check()
+    assert.equal(await field(panel,'backgroundAuto').isChecked(),false)
+    assert.equal(await field(panel,'backgroundCli').isChecked(),false)
+    const consent=settings.locator('[name=consent]')
+    if(await consent.isVisible()) await consent.check()
     await settings.getByRole('button',{name:'保存设置',exact:true}).click()
     await settings.waitFor({state:'hidden'})
   }
@@ -162,7 +170,7 @@ try {
   }
 
   async function editBackground() {
-    await page.locator('button[data-edit-background]').click()
+    await (await openOptions(page)).locator('button[data-edit-background]').click()
     await editor.waitFor()
     return editor.locator('.project-background')
   }
@@ -175,29 +183,29 @@ try {
   await page.goto(origin)
   await createProject(south,{connect:true})
   await createProject(north)
-  const hint=page.locator('button[data-first-background]')
-  await hint.waitFor()
-  assert.match(await hint.textContent(),/项目说明和 1 份资料/)
   await image('first-message')
-  await hint.click()
-  await editor.waitFor()
+  await editBackground()
   assert.equal(await field(editor,'backgroundNote').inputValue(),north.note)
   await page.keyboard.press('Escape')
   await editor.waitFor({state:'hidden'})
   assert.equal(calls.length,0)
   await ask(first,{include:background(north),exclude:background(south)})
-  const card=page.locator('#brief-orders .lead-task').filter({hasText:job.title})
-  await openDispatches(page)
-  await card.getByRole('button',{name:'启动',exact:true}).click()
+  const card=page.locator('#timeline .lead-task[data-order]').filter({hasText:job.title})
+  const id=await card.getAttribute('data-order')
+  assert.ok(id)
+  assert.equal(memberPrompts.length,0)
+  await card.locator('[data-action=lead-approve]').click()
   const approval=page.getByRole('dialog',{name:'确认派发'})
   await approval.getByText('给成员的任务正文').waitFor()
   assert.ok((await approval.textContent()).includes(job.goal))
+  assert.equal(memberPrompts.length,0)
   await approval.getByRole('button',{name:'确认派发',exact:true}).click()
   await approval.waitFor({state:'hidden'})
-  await openDispatches(page)
-  await card.locator('[data-status=review]').waitFor()
-  await closeDispatches(page)
   await page.locator('#timeline').getByText('已收到合成成员的回报。',{exact:true}).waitFor()
+  await page.locator('#timeline details.lead-turn-details:not([open])').locator('.lead-task[data-order="'+id+'"]').waitFor({state:'attached'})
+  const reported=await showOrder(page,id)
+  await reported.locator('[data-status=review]').waitFor()
+  assert.equal(await reported.locator('[data-action=lead-approve]').count(),0)
   assert.equal(memberPrompts.length,1)
   assert.ok(memberPrompts[0].includes(job.goal))
   for(const marker of [...background(north),...background(south),north.rules,south.rules,secret]) {

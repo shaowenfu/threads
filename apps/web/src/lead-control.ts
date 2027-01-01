@@ -15,7 +15,7 @@ function conflict(message:string):never {throw new WorkbenchError(409,message)}
 // A route is a role on the original project identity, not a second coordinator.
 // Never accept the session, directory, or history boundary from the HTTP body.
 export function leadControl(db:DatabaseSync,createThread:(project:string,title:string)=>string,
-    busy:(project:string)=>boolean) {
+    busy:(project:string,allowReported:boolean)=>boolean) {
   const original=db.prepare(`SELECT c.session_id AS owner,c.name,p.path,l.project_id IS NOT NULL AS managed,
     l.native_id AS nativeId,k.role,k.kind,k.thread_id AS threadId,k.resume_after AS resumeAfter,s.version
     FROM coordinators c JOIN projects p ON p.id=c.project_id
@@ -64,7 +64,7 @@ export function leadControl(db:DatabaseSync,createThread:(project:string,title:s
       db.prepare(`UPDATE desktop_activity SET data=json_set(data,'$.status','unconfirmed')
         WHERE project_id=? AND json_extract(data,'$.status')='running'`).run(project)
     }
-    if(busy(project)) return conflict('请先处理执行中、排队或结果待核对的工作，再交接主会话。')
+    if(busy(project,p.allowReported===true)) return conflict('请先处理执行中、排队或结果待核对的工作，再交接主会话。')
     const id=r.nativeId??r.owner
     if(identity.get(project,id,id) || identity.get(project,r.owner,r.owner)) return conflict('原会话的项目归属发生冲突。')
     const child=bound.get(id)

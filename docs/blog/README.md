@@ -1,47 +1,47 @@
-# One timeout, two reviews. Is it safe to click Retry?
+# Why does dark mode reset on reload?
 
-You click **Create issue**. The spinner stops, the request times out, and there’s no issue number. Maybe the server never wrote the record. Maybe it saved the issue and lost the response. Either way, the next click could leave you with a duplicate.
+You switch to dark mode, reload the page and find it back in light mode. You want two things from the team. One member can suggest where the preference might be getting lost. The other can turn the symptoms into checks you can run in the browser.
 
-We used that question to try out a specific way of working in Threads. Give one member the API contract and ask another to find a test that could prove it wrong.
+[![Threads showing the theme recommendations in the main chat and both member conversations on the right](../media/threads-demo-en-cover.png)](../media/threads-demo-en.mp4)
 
-[![The Threads workbench with the review checklist in the center and a follow-up about conflicting titles on the right](../media/threads-demo-en-cover.png)](../media/threads-demo-en.mp4)
+*Silent English walkthrough of parallel member conversations in the workbench. Model and member replies are simulated offline.*
 
-*Silent walkthrough in English. The workbench runs locally with real dispatch, queues and review controls. Member and model replies are simulated offline.*
+## Keep talking while both members work
 
-## Add the constraint while the reviews are running
+Start in the main chat and describe what you saw.
 
-Pick a project on the left. In the center, ask the Coordinator for two parallel reviews.
+> Dark mode resets on reload. Can one member suggest a cause and the other propose regression checks?
 
-> Creating an issue timed out. How do we prevent duplicates on retry? Have one member review the API rules and another design the regression tests.
+Claude Code looks at the possible cause while Antigravity drafts checks. Both have already been authorized for this demo. While they work, add the second case in the main chat.
 
-Two conversations appear on the right. Claude Code takes the contract for `POST /issues`. Antigravity takes the test design. While both are working, add one more requirement in the main chat.
+> One more thing. Theme changes should sync across two open tabs.
 
-> What if the requests arrive at the same time? We need to know how many records were actually created.
+The Coordinator acknowledges the new case. You can keep talking while both members finish their work.
 
-That last sentence changes the test. Imagine both callers get the same cached response, but two writes went through. Comparing the IDs would miss the duplicate. Count the new rows too.
+## Follow up with the member
 
-## Ask the member who knows the contract
+Open Claude Code’s conversation on the right to read its full reply. In the recording, the user selects the MiniMax-M4 preset for the next turn and asks a question in the same session.
 
-Open the API review on the right. In the recording, the user selects a model for the next turn and asks a follow-up in the same conversation.
+> When another tab sees the theme change, should it save that preference again?
 
-> If I retry with the same key but change the title, should the server overwrite the original issue?
+The member suggests updating the second tab’s display and saving the preference only when the user changes the theme. That avoids writes bouncing between tabs.
 
-The key identifies a single submission across retries. For this example, the reviewer recommends keeping the original title and returning `409` to signal a conflict. If the intent is to open another issue, use a fresh key.
+## Bring the results back to the main chat
 
-You can expand the messages between agents to check what they passed along. Review each delivery separately. Once both are accepted, ask the Coordinator for a single checklist.
+Ask the Coordinator to summarize the possible fix and the checks to try. The demo recommends saving the theme preference and reading it before the first paint. It also suggests switching themes while two tabs are open to check whether they stay in sync.
 
-| Scenario | What to verify |
+| Scenario | What to check |
 | --- | --- |
-| The first write succeeds but the response times out | A retry with the same key and body returns the original ID |
-| Two identical submissions arrive together | The IDs match and the database gains exactly one row |
-| The same key arrives with a different title | The API returns 409 and preserves the original title |
+| Reload in dark mode | The first paint uses the saved theme |
+| Change the theme with two tabs open | The other tab updates to match |
+| A tab hears about a change from another tab | It updates the page without saving the preference again |
 
-This is a proposed contract. The next step on a real service would be to run the tests and inspect the records.
+The recording ends with a possible fix and a test plan. It uses a synthetic example and runs no checks against a real app.
 
 ## Try a small first contribution
 
-[Threads](https://github.com/shaowenfu/threads) is an independent project recreating the Project Coordinator workflow of Claude Code Projects across local Codex, Claude Code and Antigravity environments. The workbench runs on Linux or WSL and stores state in local SQLite. Authorized requests go to the providers you select. You decide what to merge.
+[Threads](https://github.com/shaowenfu/threads) brings project-level coordination to local Codex, Claude Code and Antigravity sessions. The workbench runs on Linux or WSL and keeps its records in local SQLite. Authorized requests use the providers you select. You decide which changes to merge.
 
-Start with the [demo and recording instructions](../media/README.md). Find one moment that could be clearer. When the reviewer’s model changes, for example, can you tell which turn will use it? Tell us what you did, what you expected and what appeared in [issue #20](https://github.com/shaowenfu/threads/issues/20), or use the [contribution guide](../../CONTRIBUTING.md) to propose a fix. Use synthetic examples and keep real conversations, credentials and local paths private.
+When you watch the demo, see whether you can tell which conversation will receive your next message. If a step is unclear, tell us what you did, what you expected and what you saw. Use a synthetic example and keep real conversations, credentials and local paths private. [Demo and recording instructions](../media/README.md) · [Issue #20](https://github.com/shaowenfu/threads/issues/20) · [Contribution guide](../../CONTRIBUTING.md)
 
 [简体中文](zh-CN.md) · [Get started](../../README.md) · [Desktop preview](../desktop.md) · [MITNC-1.0 license](../../LICENSE)

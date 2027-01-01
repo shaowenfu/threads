@@ -1,6 +1,6 @@
 // Real Threads UI and Responses transport against a temporary, offline workbench.
 import assert from 'node:assert/strict'
-import {closeDispatches,openDispatches} from './check-dispatch-panel.mjs'
+import {openOptions,openSettings,reveal,showOrder} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {mkdirSync,mkdtempSync,rmSync} from 'node:fs'
@@ -31,7 +31,8 @@ const restatement={problem:'复述问题：需要先核对范围',understanding:
 const finalAnswer='已收到最终要求。两项核对建议等待批准。'
 const question='两项核对现在进展如何？'
 const progressAnswer='两项核对都在进行。'
-const reviewNote='独立核对三条记录，验收通过。'
+const followUp='第三条记录为什么要单独保留？'
+const followUpReply='第三条记录有自己的内容，因此单独保留。'
 const jobs=[
   {key:'retry',title:'核对重复提交',goal:'解释记录 A 和 A 的重复提交。',report:'回报 A：只保存一条 A。'},
   {key:'distinct',title:'核对不同提交',goal:'解释第三条记录 B 是否应保留。',report:'回报 B：B 应单独保留。'},
@@ -74,7 +75,7 @@ async function upstream(url,init) {
       const userInputs=request.input.filter(item=>item.role==='user').map(item=>item.content)
       assert.deepEqual(userInputs,[finalText,question])
       reports.push(...events)
-      return completed('已汇总成员回报，等待用户验收。')
+      return completed('两位成员都回复了，可以打开原会话查看。')
     }
     assert.equal(prompt.role,'user')
     if(prompt.content===finalText) {
@@ -108,6 +109,17 @@ async function upstream(url,init) {
 }
 
 async function member(task,progress) {
+  if(task.resume) {
+    try {
+      assert.equal(task.text,followUp)
+      assert.equal(task.sessionId,launches.find(row=>row.key==='distinct').session)
+      progress('agent','正在继续原会话。')
+      return followUpReply
+    } catch(error) {
+      fixtureErrors.push(error.message)
+      throw error
+    }
+  }
   const matches=jobs.filter(job=>task.text.includes(job.spec.goal))
   const launch={session:task.sessionId,key:matches[0]?.spec.key,released:false}
   launches.push(launch)
@@ -201,13 +213,16 @@ try {
     assert.equal(await header.getByText('Coordinator',{exact:true}).isVisible(),!compact)
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`Page overflows at ${width}`)
     if(!openActions) return
-    for(const [button,title] of [[name,'项目设置'],[header.locator('#brief-button'),'项目简报'],
+    for(const [button,title] of [[name,'项目设置'],
       [header.getByRole('button',{name:'项目动态',exact:true}),'项目动态']]) {
       await button.click()
       const dialog=page.getByRole('dialog',{name:title,exact:true})
       await dialog.getByRole('button',{name:'关闭',exact:true}).click()
       await dialog.waitFor({state:'hidden'})
     }
+    const menu=await openOptions(page)
+    await menu.locator('[data-action=lead-setup]').waitFor()
+    await page.keyboard.press('Escape')
     const panel=page.locator('#workers')
     const wasVisible=await panel.isVisible()
     const toggle=header.getByRole('button',{name:'子会话面板',exact:true})
@@ -250,14 +265,14 @@ try {
     body:JSON.stringify({type:'editProject',requestId:randomUUID(),projectId:initial.id,path:work,name:projectName})})
   assert.ok(selected.ok)
   await page.locator('#write [data-action=lead-setup]:visible, #coordinator-setup [value=lead]:visible').first().click()
-  const settings=page.getByRole('dialog',{name:'自建 Coordinator',exact:true})
+  const settings=page.locator('.lead-setup')
   await settings.getByLabel('服务',{exact:true}).selectOption('openrouter')
   await settings.getByRole('button',{name:'添加 OpenRouter 账号',exact:true}).click()
   await settings.getByLabel('OpenRouter 密钥',{exact:true}).fill('sk-or-clarification-fixture')
   await settings.getByRole('button',{name:'连接',exact:true}).click()
   await settings.locator('#lead-profile').selectOption({index:1})
   await settings.getByLabel('模型',{exact:true}).selectOption(model)
-  await settings.locator('[value=claude-cli]').check()
+  await (await reveal(settings.locator('[value=claude-cli]'))).check()
   const policy=settings.getByLabel('执行策略',{exact:true})
   const defaultPolicy=await policy.inputValue()
   assert.equal(defaultPolicy,'cli')
@@ -303,8 +318,8 @@ try {
   assert.equal(confirmations().length,1)
   assert.equal((await protectedState(2)).coordination.turns.at(-1).clarification.state,'dismissed')
 
-  await page.locator('#write [data-action=lead-setup]:visible').click()
-  await policy.selectOption('confirm')
+  await openSettings(page)
+  await (await reveal(policy)).selectOption('confirm')
   await settings.locator('[name=consent]').check()
   await settings.getByRole('button',{name:'保存设置',exact:true}).click()
   await settings.waitFor({state:'hidden'})
@@ -348,11 +363,14 @@ try {
   await openConfirmation(other,pickedGoal)
   await narrowDialog.getByRole('button',{name:'取消',exact:true}).click()
 
-  await page.getByRole('button',{name:'设置要求',exact:true}).click()
-  const guideDialog=page.getByRole('dialog',{name:'固定项目要求',exact:true})
-  await guideDialog.getByLabel('目标',{exact:true}).fill(guide)
-  await guideDialog.getByRole('button',{name:'保存要求',exact:true}).click()
-  await guideDialog.waitFor({state:'hidden'})
+  // Simulate a project with requirements retained from an earlier release.
+  // The old editor is gone, but updates still invalidate staged discussion.
+  const beforeGuide=await state()
+  const savedLegacy=await fetch(origin+'/api/lead',{method:'POST',
+    headers:{Origin:origin,'Content-Type':'application/json'},
+    body:JSON.stringify({type:'saveGuide',projectId:beforeGuide.id,requestId:randomUUID(),version:beforeGuide.lead.version,
+      guideVersion:beforeGuide.coordination.guide.version,goal:guide,constraints:'',acceptance:'',confirm:true})})
+  assert.ok(savedLegacy.ok)
   const renewed=await until('Project requirements did not renew the clarification basis',p=>p?.coordination?.guide.goal===guide)
   assert.notEqual(renewed.coordination.clarification.version,renewed.lead.version)
   await sendButton(other).click()
@@ -423,10 +441,7 @@ try {
   await page.setViewportSize({width:1440,height:920})
   await checkHeader('1440px')
   await image(page,'orders-wide')
-  const card=order=>page.locator('#brief-orders .lead-task[data-order="'+order.id+'"]')
-  assert.equal(await page.locator('#timeline .lead-task').count(),0)
-  await openDispatches(page)
-  for(const order of orders) await card(order).getByText(order.job.title,{exact:true}).waitFor()
+  for(const order of orders) await (await showOrder(page,order.id)).getByText(order.job.title,{exact:true}).waitFor()
   await page.getByRole('button',{name:'全部启动',exact:true}).click()
   await until('Both members must start while their results are still held',p=>launches.length===2 &&
     p?.coordination?.orders.filter(order=>order.status==='running').length===2)
@@ -434,15 +449,14 @@ try {
   assert.ok(launches.every(row=>!row.released))
   assert.equal(new Set(launches.map(row=>row.session)).size,2)
   assert.deepEqual(requests.filter(request=>request.type==='approve').map(request=>request.ids),[orders.map(order=>order.id)])
-  await closeDispatches(page)
 
   await input(page).fill(question)
   await input(page).press('Enter')
   await page.locator('#timeline').getByText(progressAnswer,{exact:true}).waitFor()
   assert.ok(launches.every(row=>!row.released))
   for(const job of jobs) job.gate.resolve()
-  const delivered=await until('Both reports must finish without accepting delivery',p=>reports.length===2 &&
-    p?.coordination?.orders.every(order=>order.status==='review') &&
+  const delivered=await until('Both reports must finish without an acceptance action',p=>reports.length===2 &&
+    p?.coordination?.orders.every(order=>order.status==='review' && order.reported) &&
     p.coordination.turns.filter(turn=>turn.origin==='reports').every(turn=>turn.status==='completed'))
   const summaries=delivered.coordination.turns.filter(turn=>turn.origin==='reports')
   assert.equal(summaries.reduce((total,turn)=>total+turn.events.length,0),2)
@@ -451,43 +465,36 @@ try {
   assert.deepEqual(delivered.coordination.turns.filter(turn=>turn.origin==='user'&&!turn.clarification).map(turn=>turn.input),
     [finalText,question])
   assert.equal(requests.filter(request=>request.type==='review').length,0)
-  await openDispatches(page)
-  for(const order of delivered.coordination.orders) {
-    const {report}=jobs.find(job=>job.spec.key===order.key)
+  for(const key of ['retry','distinct']) {
+    const order=delivered.coordination.orders.find(item=>item.key===key)
+    const {report}=jobs.find(job=>job.spec.key===key)
     assert.equal(reports.find(row=>row.taskKey===order.key)?.excerpt,report)
-    const entry=page.locator('#brief-orders .exchange-entry[data-entry="report-'+order.messageId+'"]')
-    const toggle=entry.locator('.exchange-toggle')
-    await toggle.waitFor()
-    assert.equal(await toggle.getAttribute('aria-expanded'),'false')
-    assert.equal(await entry.locator('.exchange-body').isVisible(),false)
-    await toggle.click()
-    assert.equal(await toggle.getAttribute('aria-expanded'),'true')
-    await entry.getByText(report,{exact:true}).waitFor()
-    await card(order).locator('[data-action=lead-review]').waitFor()
+    const card=await showOrder(page,order.id)
+    assert.equal(await card.locator('[data-action=lead-review]').count(),0)
+    const source=page.locator('#timeline .lead-evidence [data-child="'+order.threadId+'"]').last()
+    await (await reveal(source)).click()
+    await page.locator('#workers .timeline').getByText(report,{exact:true}).waitFor()
   }
 
-  const [reviewed,pending]=delivered.coordination.orders
-  await card(reviewed).locator('[data-action=lead-review]').click()
-  const review=page.getByRole('dialog',{name:'核验交付',exact:true})
-  await review.locator('[name=verdict]').selectOption('accept')
-  await review.locator('[name=text]').fill(reviewNote)
-  await review.getByRole('button',{name:'记录结论',exact:true}).click()
-  await until('Only explicitly reviewed delivery may be accepted',p=>
-    p?.coordination?.orders.find(order=>order.id===reviewed.id)?.status==='accepted' &&
-    p?.coordination?.orders.find(order=>order.id===pending.id)?.status==='review')
-  assert.deepEqual(requests.filter(request=>request.type==='review').map(({id,verdict,text})=>({id,verdict,text})),
-    [{id:reviewed.id,verdict:'accept',text:reviewNote}])
+  const child=page.locator('#workers .child-write textarea')
+  const sentReply=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/action' &&
+    response.request().method()==='POST' && response.request().postDataJSON().type==='sendMemberChat')
+  await child.fill(followUp)
+  await page.locator('#workers .child-write button.send').click()
+  const memberReceipt=await sentReply
+  assert.equal(memberReceipt.status(),200,(await memberReceipt.json()).error)
+  const distinct=delivered.coordination.orders.find(order=>order.key==='distinct')
+  await until('Follow-up did not finish in the original member conversation',p=>p?.messages.some(message=>
+    message.threadId===distinct.threadId && message.text===followUpReply))
+  await page.locator('#workers .timeline').getByText(followUpReply,{exact:true}).waitFor()
   assert.equal(launches.length,2)
+  assert.equal(requests.filter(request=>request.type==='review').length,0)
   assert.deepEqual(responses.filter(row=>row.status>=400 && row.type!=='confirmClarification'),[])
   assert.deepEqual(pageErrors,[])
   assert.deepEqual(external,[])
   assert.deepEqual(fixtureErrors,[])
-  await openDispatches(page)
-  await card(reviewed).locator('[data-status=accepted]').waitFor()
-  await card(pending).locator('[data-status=review]').waitFor()
-  await card(reviewed).scrollIntoViewIfNeeded()
-  await image(page,'review-wide')
-  console.log('Clarification UI passed with offline Chromium, including headers at 320px, 375px, 396px center and 1440px, concurrent confirmation, parallel approval, and explicit acceptance.')
+  await image(page,'member-follow-up-wide')
+  console.log('Clarification UI passed with offline Chromium, including narrow headers, concurrent confirmation, parallel approval and a direct follow-up.')
 } catch(error) {
   const details=await Promise.all((context?.pages()??[]).map(tab=>tab.evaluate(()=>({
     dialog:document.querySelector('#modal[open]')?.innerText,

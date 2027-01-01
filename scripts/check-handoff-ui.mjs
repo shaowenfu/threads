@@ -1,5 +1,6 @@
 // Node 24 + Chromium integration. The workbench is real. Its model and Desktop are synthetic.
 import assert from 'node:assert/strict'
+import {openOptions,openSettings} from './check-dispatch-panel.mjs'
 import {randomUUID} from 'node:crypto'
 import {once} from 'node:events'
 import {chmodSync,mkdirSync,mkdtempSync,rmSync} from 'node:fs'
@@ -162,7 +163,7 @@ async function fixture(t) {
     return route.continue()
   })
   const modal=page.getByRole('dialog')
-  const modelDialog=page.getByRole('dialog',{name:'自建 Coordinator'})
+  const modelDialog=page.locator('.lead-setup')
   const composer=page.locator('#write textarea')
   const center=page.locator('#timeline')
   const workers=page.locator('#workers')
@@ -189,7 +190,7 @@ async function fixture(t) {
     await modelDialog.getByLabel('账号',{exact:true}).selectOption(profileId)
     await modelDialog.getByLabel('模型',{exact:true}).selectOption(model)
     const consent=modelDialog.locator('[name=consent]')
-    await consent.check()
+    if(await consent.isVisible()) await consent.check()
     return save
   }
   const send=async (input,text)=>{await input.fill(text);await input.press('Enter')}
@@ -239,9 +240,9 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   assert.equal(modelCalls[0].text,initial)
   const before=await f.find(newName)
   assert.equal(before.coordination.turns[0].status,'running')
-  const work=page.getByRole('button',{name:'持续工作',exact:true})
+  const work=(await openOptions(page)).locator('[data-action=project-mode][data-id=work]')
   await work.click()
-  await page.getByText(/下一轮按计划和验收推进/u).waitFor()
+  await page.locator('#conversation-options[data-mode=work]:not([open])').waitFor()
   assert.equal((await f.find(newName)).lead.conversation,before.lead.conversation)
   assert.equal((await f.find(newName)).coordination.turns[0].status,'running')
   release()
@@ -272,9 +273,9 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   // Finishing the mocked Desktop turn and importing its receipt happen on
   // separate clocks. Keep it running until the workbench has seen it.
   await center.getByText('Desktop 中正在处理的合成问题',{exact:true}).waitFor()
-  await page.getByRole('button',{name:'自建 Coordinator',exact:true}).click()
+  await openSettings(page)
   const save=await f.configure()
-  const adopt=modelDialog.getByRole('checkbox',{name:'确认把原 Codex 主会话改为常驻成员'})
+  const adopt=modelDialog.getByRole('checkbox',{name:'确认将原 Codex 主会话移到右栏'})
   assert.equal(await adopt.isChecked(),false)
   assert.equal(await save.isDisabled(),true)
   await adopt.check()
@@ -310,7 +311,7 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   const adoption=requests.findLast(row=>row.action.type==='configure').action
   assert.equal(adoption.handoffStamp,unchecked.handoffCheck.stamp)
   assert.doesNotMatch(JSON.stringify(adoption),new RegExp(uncertain,'u'))
-  await page.getByRole('button',{name:'全部历史',exact:true}).click()
+  await (await openOptions(page)).locator('[data-action=lead-history]').click()
   await center.getByText('接管前的原 Desktop 历史。',{exact:true}).waitFor()
   await workers.locator('.thread-row[data-id="'+threadId+'"]').click()
   const privateText='只给原 Codex 的合成私聊'
@@ -323,6 +324,7 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   assert.equal(privateRequest.threadId,threadId)
   assert.equal(await center.getByText(privateText,{exact:true}).count(),0)
 
+  await openOptions(page)
   await handoff.click()
   const restore=modal.getByRole('button',{name:'临时恢复原 Codex',exact:true})
   await restore.click()
@@ -332,7 +334,7 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   await workers.locator('.timeline').getByText(privateReply,{exact:true}).waitFor()
   await restore.click()
   await modal.waitFor({state:'hidden'})
-  await page.getByText('原 Codex 临时担任主会话',{exact:true}).waitFor()
+  await page.locator('#conversation-options .lead-handoff').filter({hasText:'回到自建 Coordinator'}).waitFor({state:'attached'})
   assert.equal(await child.isVisible(),false)
   const restored=await f.find(oldName)
   assert.equal(restored.lead.handoff.role,'coordinator')
@@ -345,6 +347,7 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   assert.equal(deliveries[1].sessionId,f.original.id)
   const nativeRequest=requests.findLast(row=>row.action.type==='sendCoordinator').action
   assert.equal(nativeRequest.roleVersion,restored.lead.version)
+  await openOptions(page)
   await handoff.click()
   const giveBack=modal.getByRole('button',{name:'回到自建 Coordinator',exact:true})
   await giveBack.click()
@@ -370,25 +373,17 @@ test('phase 5 keeps project drafts, model and conversation across mode and Codex
   assert.ok(!JSON.stringify(modelCalls).includes(privateReply))
 })
 
-test('project requirements reach only the authorized conversation after saving',{timeout:60_000},async t=>{
+test('previously saved project requirements stay private and versioned without the old editor',{timeout:60_000},async t=>{
   const f=await fixture(t)
-  const {page,composer,center,modelDialog,modelCalls,requests,deliveries}=f
+  const {page,composer,center,modelDialog,modelCalls,deliveries}=f
   const name='固定要求的合成项目'
   const otherName='同账号的独立合成项目'
   const created=await f.create(name)
   const requirements=page.getByRole('region',{name:'项目要求',exact:true})
-  const editor=page.getByRole('dialog',{name:'固定项目要求',exact:true})
-  const save=editor.getByRole('button',{name:'保存要求',exact:true})
-  const goal=editor.getByLabel('目标',{exact:true})
-  const constraints=editor.getByLabel('不得违反的约束',{exact:true})
-  const acceptance=editor.getByLabel('验收条件',{exact:true})
-  const summary=requirements.locator('summary')
-  const open=()=>requirements.getByRole('button',{name:/^(设置|编辑)要求$/u}).click()
   const first={goal:'第一版合成目标·样例库存',constraints:'第一版合成约束·只做复算',
     acceptance:'第一版合成验收·结果须为 14'}
   const revised={goal:'第二版合成目标·修订库存',constraints:'第二版合成约束·只核对新样例',
     acceptance:'第二版合成验收·结果须为 29'}
-  const scratch='仅编辑器内可见且没有保存的文字'
   const rejected='未单独确认的合成要求'
   const empty={goal:'',constraints:'',acceptance:''}
   const readPinned=call=>{
@@ -401,16 +396,12 @@ test('project requirements reach only the authorized conversation after saving',
     assert.equal(guide.version,version)
     assert.deepEqual({goal:guide.goal,constraints:guide.constraints,acceptance:guide.acceptance},content)
   }
-  const fill=async content=>{
-    await goal.fill(content.goal)
-    await constraints.fill(content.constraints)
-    await acceptance.fill(content.acceptance)
-  }
   async function authorize(first=false) {
     await page.getByRole('button',{name:'设置自建 Coordinator',exact:true}).click()
     await (await f.configure(first)).click()
     await modelDialog.waitFor({state:'hidden'})
-    await summary.getByText('未设置',{exact:true}).waitFor()
+    await page.locator('#write form[data-lead]:not([data-lead=""])').waitFor()
+    assert.equal(await requirements.count(),0)
   }
   async function ask(text) {
     await f.send(composer,text)
@@ -425,64 +416,40 @@ test('project requirements reach only the authorized conversation after saving',
   assert.deepEqual(modelCalls,[])
   await authorize(true)
   const configured=await f.find(name)
-  await f.post('/api/lead',{type:'saveGuide',projectId:created.id,version:configured.lead.version,
-    guideVersion:0,confirm:false,...empty,goal:rejected},409)
+  // Preserve the authorization and version boundaries for existing records
+  // without exposing the retired form during a normal conversation.
+  const save=async (guideVersion,content,confirm,status=200)=>{
+    const {lead}=await f.find(name)
+    assert.equal(lead.conversation,configured.lead.conversation)
+    await f.post('/api/lead',{type:'saveGuide',projectId:created.id,version:lead.version,guideVersion,confirm,...content},status)
+  }
+  await save(0,{...empty,goal:rejected},false,409)
   assertGuide((await f.find(name)).coordination.guide,0,empty)
-  assert.deepEqual(modelCalls,[])
-
-  await open()
-  await fill(first)
-  await save.click()
-  await editor.waitFor({state:'hidden'})
-  await summary.getByText('v1',{exact:true}).waitFor()
+  await save(0,first,true)
   assertGuide((await f.find(name)).coordination.guide,1,first)
   assert.deepEqual(modelCalls,[])
-  const firstSave=requests.findLast(row=>row.action.type==='saveGuide')
-  assert.equal(firstSave.route,'/api/lead')
-  assert.equal(firstSave.action.confirm,true)
-  assert.equal(firstSave.action.guideVersion,0)
-
-  await open()
-  await goal.fill(scratch)
-  await page.keyboard.press('Escape')
-  await editor.waitFor({state:'hidden'})
   const originalPrompt='用保存的第一版核对这个合成例子'
   const release=f.holdModel(originalPrompt)
   await f.send(composer,originalPrompt)
   const originalCall=await f.until('first fixed requirements were not delivered',()=>modelCalls[0])
   assertGuide(readPinned(originalCall),1,first)
   assert.equal(readPinned(originalCall).source,'user')
-  assert.ok(!JSON.stringify(originalCall.messages).includes(scratch))
   assert.ok(!JSON.stringify(originalCall.messages).includes(rejected))
 
-  await open()
-  assert.equal(await goal.inputValue(),scratch)
-  await fill(revised)
-  await save.click()
-  await editor.waitFor({state:'hidden'})
-  await summary.getByText('v2',{exact:true}).waitFor()
+  await save(1,revised,true)
+  await save(1,first,true,409)
   assertGuide((await f.find(name)).coordination.guide,2,revised)
   assert.equal(modelCalls.length,1)
   release()
   await center.getByText(answer(originalPrompt),{exact:true}).waitFor()
   await page.reload()
-  await summary.getByText('v2',{exact:true}).waitFor()
-  await summary.click()
-  await requirements.getByText(revised.goal,{exact:true}).waitFor()
-  assert.equal(await requirements.getByText(first.goal,{exact:true}).count(),0)
-  await open()
-  assert.equal(await goal.inputValue(),revised.goal)
-  await editor.getByLabel('载入版本').selectOption('1')
-  await editor.getByRole('button',{name:'载入草稿'}).click()
-  assert.equal(await goal.inputValue(),first.goal)
-  await editor.getByRole('button',{name:'关闭',exact:true}).last().click()
-  await editor.waitFor({state:'hidden'})
+  await page.locator('#write form[data-lead]:not([data-lead=""])').waitFor()
+  assert.equal(await requirements.count(),0)
   assert.equal(modelCalls.length,1)
-
   const revisedCall=await ask('请按照新版要求核对')
   assertGuide(readPinned(revisedCall),2,revised)
   assert.equal(revisedCall.conversation,configured.lead.conversation)
-  assert.doesNotMatch(JSON.stringify(revisedCall.messages),/第一版合成|仅编辑器内可见|未单独确认/u)
+  assert.doesNotMatch(JSON.stringify(revisedCall.messages),/第一版合成|未单独确认/u)
 
   await f.create(otherName)
   await authorize()
@@ -492,32 +459,28 @@ test('project requirements reach only the authorized conversation after saving',
   assert.doesNotMatch(JSON.stringify(unrelatedCall.messages),/版合成目标|版合成约束|版合成验收/u)
 
   await f.row(name).getByRole('button',{name,exact:true}).click()
-  await summary.getByText('v2',{exact:true}).waitFor()
-  await open()
-  await fill(empty)
-  await save.click()
-  await editor.getByRole('button',{name:'确认清空',exact:true}).waitFor()
+  await page.locator('#breadcrumb').getByRole('button',{name,exact:true}).waitFor()
+  await save(2,empty,false,409)
   assertGuide((await f.find(name)).coordination.guide,2,revised)
-  assert.equal(modelCalls.length,3)
-  await editor.getByRole('button',{name:'确认清空',exact:true}).click()
-  await editor.waitFor({state:'hidden'})
+  await save(2,empty,true)
   assert.equal(modelCalls.length,3)
   await page.reload()
-  await summary.getByText('v3',{exact:true}).waitFor()
-  await summary.click()
-  await requirements.getByText('暂无固定要求',{exact:true}).waitFor()
-  assertGuide((await f.find(name)).coordination.guide,3,empty)
+  await page.locator('#write form[data-lead]:not([data-lead=""])').waitFor()
+  const {guide,guideHistory}=(await f.find(name)).coordination
+  assertGuide(guide,3,empty)
+  assertGuide(guideHistory.find(entry=>entry.version===2),2,revised)
+  assertGuide(guideHistory.find(entry=>entry.version===1),1,first)
   const clearedCall=await ask('清空后检查下一轮')
   assertGuide(readPinned(clearedCall),3,empty)
-  assert.doesNotMatch(JSON.stringify(clearedCall.messages),/版合成目标|版合成约束|版合成验收|仅编辑器内可见|未单独确认/u)
+  assert.doesNotMatch(JSON.stringify(clearedCall.messages),/版合成目标|版合成约束|版合成验收|未单独确认/u)
   assert.deepEqual(deliveries,[])
 })
 
-test('brief sources preserve previews and require the current full version and confirmation to edit',{timeout:55_000},async t=>{
+test('shared sources preserve previews and require the current full version and confirmation to edit',{timeout:55_000},async t=>{
   const f=await fixture(t)
   const {page,composer,center,modal,modelDialog,modelCalls,requests,deliveries}=f
   const projectName='按任务共享资料的项目'
-  const otherName='另一份简报'
+  const otherName='另一份合成项目'
   const sourceName='库存-接口约定_1'
   const first='模拟共享资料第一版。'+ '样例字段和范围。'.repeat(90)+'初版全文尾部，只允许本机查看。'
   const second='来自其他标签页的第二版合成全文。'
@@ -537,14 +500,14 @@ test('brief sources preserve previews and require the current full version and c
     await modelDialog.waitFor({state:'hidden'})
     await page.locator('#write form[data-lead]:not([data-lead=""])').waitFor()
   }
-  async function openBrief() {
-    await page.getByRole('button',{name:/^项目简报/u}).click()
-    await section.locator(':scope > summary').click()
+  async function openSources() {
+    await (await openOptions(page)).locator('[data-action=sources]').click()
+    await page.locator('.source-library').waitFor()
     await editor.getByText('管理资料',{exact:true}).click()
   }
   const created=await f.create(projectName)
   await authorize(true)
-  await openBrief()
+  await openSources()
   assert.equal(await editor.evaluate(element=>element.nextElementSibling.classList.contains('brief-context-list')),true)
   await editor.getByText(/只在确认派单后/u).waitFor()
   await name.fill('!非法条目')
@@ -570,7 +533,7 @@ test('brief sources preserve previews and require the current full version and c
   await close()
   await f.create(otherName)
   await authorize()
-  await openBrief()
+  await openSources()
   await name.fill('另一项目草稿')
   await body.fill(privateDraft)
   const lateResponse=page.waitForResponse(response=>response.request().method()==='POST' &&
@@ -583,7 +546,7 @@ test('brief sources preserve previews and require the current full version and c
   await close()
 
   await f.row(projectName).getByRole('button',{name:projectName,exact:true}).click()
-  await openBrief()
+  await openSources()
   await picker.selectOption(sourceName)
   await editor.getByRole('button',{name:'载入全文',exact:true}).click()
   await editor.getByText('已载入 v1',{exact:true}).waitFor()
@@ -626,15 +589,14 @@ test('brief sources preserve previews and require the current full version and c
   assert.deepEqual(modelCalls,[])
 
   await close()
-  // The button already exists in the static HTML. A slow state request must
-  // not allow the first click to silently disappear during initialization.
+  // The options menu stays unavailable until the project state is loaded.
   const pendingState=f.holdState()
   try {
     await page.reload()
     await pendingState.first
-    assert.equal(await page.locator('#brief-button').isDisabled(),true)
+    assert.equal(await page.locator('#conversation-options').isVisible(),false)
   } finally { pendingState.release() }
-  await openBrief()
+  await openSources()
   await list.getByText(third,{exact:true}).waitFor()
   await close()
   const question='用普通主会话交流，但没有授权发送资料'

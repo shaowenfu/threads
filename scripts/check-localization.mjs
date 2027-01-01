@@ -1,5 +1,6 @@
 // Runs the real web UI against offline, in-memory responses.
 import assert from 'node:assert/strict'
+import {openOptions,openSettings} from './check-dispatch-panel.mjs'
 import {readFile} from 'node:fs/promises'
 
 const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE||'playwright')
@@ -25,7 +26,7 @@ const project={id:'example',name:projectName,path:'/sample/合成项目',environ
     {id:'activity-direct',threadId:'worker',kind:'activity',createdAt:now+1,
       activity:{status:'running',startedAt:now,steps:[{kind:'agent',text:'正在恢复原会话'}]}},
   ],
-  coordinationVersion:5,lead:{active:true,connected:true,version:1,shareResources:true,probeCodex:true,
+  coordinationVersion:5,lead:{active:true,connected:true,version:1,agents:['codex-cli'],shareResources:true,probeCodex:true,
     conversation:'lead-fixture',provider:'openrouter',profileId:'fixture-profile',model:'fixture/model',effort:'default',policy:'cli',maxParallel:2},
   coordination:{turns:[{id:'note',conversation:'lead-fixture',model:'fixture/model',status:'completed',input:body,created:now,updated:now}],orders:[],proposals:[],noticeIds:[],
     resources:{asOf:now,agents:{'codex-cli':{agent:'codex-cli',availability:'available',modelSource:'app-server',
@@ -109,52 +110,47 @@ try {
   await page.locator('#breadcrumb').getByText(projectName,{exact:true}).waitFor()
   await page.locator('.thread-row[data-id=worker]').getByText(memberName,{exact:true}).waitFor()
 
-  // Panes can be resized independently of the window. Verify text bounds,
-  // since a shrinking button can spill into its neighbour without scrolling.
-  const overflows=await page.locator('.project-mode-bar').evaluate(async original=>{
-    const {leadBar}=await import('/lead.js')
-    const bar=original.cloneNode(true)
-    bar.style.cssText='visibility:hidden;position:fixed;inset:0 auto auto 0;padding:0'
-    document.body.append(bar)
-    const problems=[]
-    try {
-      for (const hold of ['', 'Paused']) {
-        leadBar(bar.querySelector('.lead-bar'),{
-          lead:{active:true,connected:true,hold},coordination:{turns:[]},
-          dispatchRecords:[{detail:{current:true,proposals:[],orders:[1,2].map(id=>({id,current:true,status:'review'}))}}],
-        },false)
-        for(const width of [288,330,400,505,550,650,750,860]) {
-          bar.style.width=width+'px'
-          const bounds=bar.getBoundingClientRect()
-          const buttons=bar.querySelectorAll('.lead-bar button')
-          if(![...buttons].some(b=>b.textContent==='2 pending')) throw Error('Missing dispatch indicator')
-          for (const button of buttons) {
-            const range=document.createRange()
-            range.selectNodeContents(button)
-            const text=range.getBoundingClientRect(), box=button.getBoundingClientRect()
-            if(box.left<bounds.left-1 || box.right>bounds.right+1 || text.left<box.left-1 || text.right>box.right+1)
-              problems.push([width,button.textContent])
-          }
-        }
+  // The conversation stays unobstructed at every pane width. Only opening
+  // the menu exposes configuration and resource links.
+  assert.equal(await page.locator('#brief-button, .project-brief, .lead-overview').count(),0)
+  for (const width of [320,360,400,505,550,650,750,860,1280]) {
+    await page.setViewportSize({width,height:750})
+    const menu=await openOptions(page)
+    await menu.getByRole('button',{name:'Member models and limits'}).waitFor()
+    const overflows=await menu.locator('.coordinator-options').evaluate(panel=>{
+      const bounds=panel.getBoundingClientRect()
+      const problems=[]
+      if(bounds.left<0 || bounds.right>innerWidth || bounds.bottom>innerHeight) problems.push('panel')
+      for(const button of panel.querySelectorAll('button')) {
+        if(!button.getClientRects().length) continue
+        const range=document.createRange()
+        range.selectNodeContents(button)
+        const text=range.getBoundingClientRect(), box=button.getBoundingClientRect()
+        if(box.left<bounds.left-1 || box.right>bounds.right+1 || text.left<box.left-1 || text.right>box.right+1)
+          problems.push([button.textContent,box.left,text.left,box.right,text.right])
       }
-    } finally {bar.remove()}
-    return problems
-  })
-  assert.deepEqual(overflows,[])
+      return problems
+    })
+    assert.deepEqual(overflows,[],String(width))
+    await page.keyboard.press('Escape')
+    assert.equal(await menu.evaluate(el=>el.open),false)
+  }
 
   await page.locator('[data-entry="user-note"]').getByRole('button',{name:'Copy original'}).click()
   await page.getByText('Copied',{exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>window.clipboardFixture),body)
-  await page.locator('#brief-button').click()
-  await modal.getByRole('heading',{name:'Project brief'}).waitFor()
-  await modal.getByText('Member models and limits',{exact:true}).click()
+  await (await openOptions(page)).getByRole('button',{name:'Member models and limits'}).click()
+  await modal.getByRole('heading',{name:'Member models and limits'}).waitFor()
   await modal.getByText('Account-wide limits',{exact:true}).waitFor()
   await modal.getByText('55% used, 45% remaining',{exact:true}).waitFor()
   await assertFits(1280)
   await button('Close').click()
 
-  await page.getByRole('button',{name:'Model settings',exact:true}).click()
-  await modal.getByRole('heading',{name:'Dispatch permissions'}).waitFor()
+  await openSettings(page)
+  await modal.getByRole('heading',{name:'Model settings'}).waitFor()
+  assert.equal(await modal.locator('#lead-policy').isVisible(),false)
+  await modal.getByText('Add or manage members',{exact:true}).click()
+  await modal.getByText('More permissions and settings',{exact:true}).click()
   await modal.getByText('Automatically run CLI tasks within granted permissions',{exact:true}).waitFor({state:'attached'})
   await modal.getByText('Project tests that may run automatically in isolated copies',{exact:true}).waitFor()
   await modal.getByText('Let the Coordinator review new CLI tasks and continue eligible planned follow-up work',{exact:true}).waitFor()

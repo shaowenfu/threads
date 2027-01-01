@@ -2,7 +2,7 @@
 
 [English README](../README.md) · [简体中文](../README.zh-CN.md) · [Contributing](../CONTRIBUTING.md) · [Prototype history](architecture-legacy.md)
 
-Threads is a local workbench for coordinating independent coding sessions. One Node.js process serves the browser, owns the delivery queues and publishes state changes to open tabs. Each project can have one active Coordinator. Members retain their own conversations and can work in parallel.
+Threads is a local workbench for coordinating independent coding sessions. One Node.js process serves the browser, owns the delivery queues and publishes state changes to open tabs. Each project can have one active Coordinator. The user describes the goal in the main chat and can follow up directly with any member. Members retain their own conversations and can work in parallel.
 
 ```mermaid
 flowchart LR
@@ -14,7 +14,7 @@ flowchart LR
     M -->|"Matched reply"| W
 ```
 
-中文概要　Threads 在本机工作台统一记录项目、会话绑定、派单回执和验收。自建主会话负责协调，各成员保留自己的原生会话。用户可直接跟进成员，按需分享项目资料，并核对工作副本、测试和回报。启动、配置和操作流程见[中文使用指南](guide.zh-CN.md)。
+中文概要　用户在主对话说明目标，也可以直接与右侧成员沟通。Coordinator 组织工作、核对证据并汇总结果。需要授权的动作在相关对话中确认。工作台在本机保留会话绑定、派单回执、证据和判定。启动与配置见[中文使用指南](guide.zh-CN.md)。
 
 ## Start here
 
@@ -28,11 +28,11 @@ flowchart LR
 | [Coordinator tool protocol](../packages/coordinator/src/commands.ts) and [model accounts](../apps/web/src/model-accounts.ts) | Model-visible commands and the workbench's own authenticated model connection. |
 | [CLI runner](../apps/web/src/cli-tasks.ts) and [direct member chat](../apps/web/src/member-chat.ts) | Starting, identifying, resuming and talking to managed members. |
 | [Codex Desktop](../apps/web/src/codex-desktop.ts), [Claude Desktop](../apps/web/src/claude-desktop.ts) and [Antigravity](../packages/adapters/src/antigravity-session.ts) | Integration-specific session discovery, delivery and reply handling. |
-| [Project brief](../apps/web/src/project-brief.ts), [shared context](../apps/web/src/shared-context.ts) and [workspace verification](../apps/web/src/task-workspace.ts) | Task requirements and attempts, versioned material, work copies and evidence. |
+| [Task records](../apps/web/src/project-brief.ts), [shared context](../apps/web/src/shared-context.ts) and [workspace verification](../apps/web/src/task-workspace.ts) | Task requirements and attempts, versioned material, work copies and evidence. |
 
 ## Coordinator and members
 
-The **built-in Coordinator** sends a bounded turn to its configured OpenRouter or ChatGPT account. The workbench validates model tool calls against current permissions and translates approved orders into deliveries. Report batches can start a read-only model turn for summarization. The same scheduler manages the workbench's pending orders.
+The **built-in Coordinator** sends a bounded turn to its configured OpenRouter or ChatGPT account. The workbench validates model tool calls against current permissions and translates approved orders into deliveries. When an action needs approval, the workbench presents it in the relevant conversation and waits for the recorded confirmation. Report batches can start a read-only model turn for summarization. The same scheduler manages the workbench's pending orders.
 
 A **bound Codex Coordinator** runs in its native Codex conversation. Its messages and local `team.ts` commands refer to that binding. The bridge resolves the Coordinator's project before using the same workbench records and delivery machinery. The original client owns model execution.
 
@@ -54,6 +54,6 @@ The service listens on loopback, checks request Host and Origin, and uses a same
 
 Repository tasks run against a committed snapshot. Research members use a restricted read-only copy. Development members use a separate work copy. A valid follow-up reuses the member's original copy and snapshot. Workspace verification records a candidate patch and the results of any authorized checks, with independent acceptance checks and project tests identified separately.
 
-A report links to the delivery that produced it. The project brief uses the current task version and attempt when presenting evidence for review. Dependencies wait for acceptance of the required version. A dependency orders execution and carries an approval reference. Each member still receives the files or excerpts specifically supplied to its own task. Accepting or returning a delivery records a decision in Threads. A person reviews the patch and decides whether to merge it.
+A report links to the delivery that produced it. The workbench compares evidence against the current task version and attempt. Dependencies wait for acceptance of the required version. A dependency orders execution and carries an approval reference. Each member receives the files or excerpts specifically supplied to its own task. A recorded decision is traceable to the corresponding delivery. A person reviews the patch and decides whether to merge it.
 
 For local verification, use the latest Node.js 24 patch release (minimum 24.2.0) and `npm run check`. Tests use temporary workbench directories and simulated clients. The [contribution guide](../CONTRIBUTING.md) has a smaller smoke test and reporting instructions.

@@ -319,17 +319,69 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
   const granted=(lead:Lead)=>!!currentGrant.get(lead.projectId,lead.owner,lead.conversation,lead.version)
   const held=db.prepare('SELECT 1 FROM lead_work_pauses WHERE conversation=?')
   const paused=db.prepare('SELECT 1 FROM lead_pauses WHERE conversation=?')
-  function canArchive(lead:Lead,row:Order,manual=false) {
+  // A report can finish an independent exchange without certifying the
+  // result. Derive this from the original receipt and its completed summary,
+  // never from a private follow-up, a model's prose or a client-supplied flag.
+  const summarized=db.prepare(`SELECT json_extract(e.verification,'$.base') AS researchBase,
+      json_extract(e.verification,'$.citations') AS citations
+    FROM lead_inbox i JOIN lead_turns summary ON summary.id=i.turn_id AND summary.origin='reports'
+    JOIN lead_orders o ON o.id=i.order_id AND o.conversation=i.conversation
+    JOIN lead_turns origin ON origin.id=o.turn_id AND origin.status='completed' AND origin.origin='user'
+      AND origin.conversation=i.conversation AND summary.conversation=i.conversation
+    JOIN deliveries d ON d.message_id=i.message_id
+    JOIN messages reply ON reply.id=d.reply_id AND reply.project_id=i.project_id AND reply.thread_id=?
+      AND reply.kind='message' AND reply.id<>d.message_id AND length(trim(reply.text))>0
+    LEFT JOIN run_evidence e ON e.message_id=i.message_id
+    LEFT JOIN member_work w ON w.thread_id=reply.thread_id
+    WHERE i.event_id=? AND i.kind='answered' AND i.order_id=? AND i.conversation=?
+      AND ((json_extract(o.spec,'$.mode')='review' AND w.thread_id IS NULL AND e.verification IS NULL)
+        OR (json_extract(o.spec,'$.mode')='research' AND json_extract(w.options,'$.research')=1
+          AND json_extract(e.verification,'$.base')=json_extract(w.workspace,'$.base')
+          AND json_array_length(e.verification,'$.paths')=0 AND json_extract(e.verification,'$.status')='unverified'))
+      AND (summary.status='completed' OR EXISTS(SELECT 1 FROM lead_report_retries r
+        JOIN lead_turns t ON t.id=r.turn_id AND t.status='completed' AND t.origin='reports'
+        WHERE r.source_id=summary.id AND t.conversation=i.conversation))
+      AND NOT EXISTS(SELECT 1 FROM lead_assessments WHERE message_id=i.message_id)
+      AND NOT EXISTS(SELECT 1 FROM member_questions WHERE run_id=i.message_id)
+      AND NOT EXISTS(SELECT 1 FROM delivery_grants WHERE message_id=i.message_id)
+      AND NOT EXISTS(SELECT 1 FROM member_lifecycle WHERE thread_id=reply.thread_id AND lifecycle<>'idle')`)
+  function reportedRuns(lead:Lead,rows=latestOrders.all(lead.conversation).map(unpack)) {
+    // A suggestion or queued order withdrawn before dispatch never used its
+    // prerequisites. A cancelled delivery or an interrupted launch still may
+    // have consumed them, so keep the original checks for those records.
+    const required=new Set(rows.flatMap(row=>row.job.after.length && row.state==='withdrawn' &&
+      !row.messageId && !previousInputs.get(row.id) ? [] : row.job.after))
+    const guide=guides.current(lead).version
+    const runs=new Set<string|null>()
+    for(const row of rows) {
+      if(status(row)!=='review' || !row.messageId || !row.threadId || !row.confirmed || !row.replyId ||
+          row.state!=='sent' || row.revision!==1 || row.version!==1 || row.attempt!==1 || row.retry ||
+          row.job.after.length || required.has(row.key) || row.backgroundRevoked || row.job.context ||
+          row.checkedGuide!==guide || row.guideVersion!==guide || row.basisChanged ||
+          (row.job.mode!=='review' && row.job.mode!=='research')) continue
+      const evidence=summarized.get(row.threadId,row.messageId+':answered',row.id,lead.conversation)
+      if(!evidence) continue
+      if(row.job.mode==='research') {
+        const refs=referenceSummary(evidence,text=>text,32)
+        if(!refs?.matched || refs.mismatched!==0 || refs.truncated!==false || refs.more) continue
+      }
+      runs.add(row.messageId)
+    }
+    return runs
+  }
+  function canArchive(lead:Lead,row:Order,manual=false,allowReported=false) {
+    const reports=manual && allowReported?reportedRuns(lead):new Set<string|null>()
     if(!row.threadId || row.archived || row.job.mode==='desktop' || !row.confirmed || row.stale ||
-        row.delivery!=='answered' || row.verdict!=='accepted' || !basisCurrent(row) || row.cancelling ||
+        row.delivery!=='answered' || (row.verdict!=='accepted' && !reports.has(row.messageId)) || !basisCurrent(row) || row.cancelling ||
         row.checkedGuide!==guides.current(lead).version || lifecycle.read(row.threadId).lifecycle!=='idle') return false
     // Include work started outside lead_orders, including a revised task
     // whose previous attempt was accepted under an older version.
-    if(db.prepare(`SELECT 1 FROM project_tasks t LEFT JOIN task_attempts a
+    if(db.prepare(`SELECT a.message_id FROM project_tasks t LEFT JOIN task_attempts a
         ON a.task_id=t.id AND a.attempt=t.attempt AND a.version=t.version
-      WHERE t.thread_id=? AND a.verdict IS NOT 'accepted' LIMIT 1`).get(row.threadId)) return false
+      WHERE t.thread_id=? AND a.verdict IS NOT 'accepted'`).all(row.threadId)
+      .some(a=>!reports.has(String(a.message_id)))) return false
     const related=all.all(lead.projectId).map(unpack).filter(r=>r.threadId===row.threadId || r.job.member===row.threadId)
-    if(related.some(r=>r.id!==row.id && !['accepted','withdrawn','cancelled'].includes(status(r)))) return false
+    if(related.some(r=>r.id!==row.id && !reports.has(r.messageId) && !['accepted','withdrawn','cancelled'].includes(status(r)))) return false
     const keys=new Set(related.filter(r=>r.conversation===lead.conversation).map(r=>r.key))
     if(latestOrders.all(lead.conversation).map(unpack).some(r=>r.job.after.some(k=>keys.has(k)) &&
         (!['accepted','withdrawn','cancelled'].includes(status(r)) || r.basisChanged))) return false
@@ -425,7 +477,9 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     const pool=poolFor(lead,redact)
     const visibleMembers=new Set(pool.map(m=>m.id))
     const pinned=guides.current(lead)
-    const progress=workProgress(tasks.map(row=>({...row,status:status(row)})),pinned.version)
+    const reported=reportedRuns(lead,tasks)
+    const display=(row:Order)=>reported.has(row.messageId)?'reported':status(row)
+    const progress=workProgress(tasks.map(row=>({...row,status:status(row),reported:reported.has(row.messageId)})),pinned.version)
     // Carry a small, versioned index beyond the dialogue window. Reuse
     // inspect's permission and current-attempt checks, never member chat.
     const findings=[]
@@ -441,13 +495,13 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       if(findings.length>=3) break
     }
     const counts:Record<string,number>={}
-    for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
+    for(const row of tasks) counts[display(row)]=(counts[display(row)]??0)+1
     const catalog=includeResources?resources.view(lead):undefined
     const result={
       ...(catalog?{resources:modelResources(catalog)}:{}),
       project,...(findings.length?{findings}:{}),
       ...(pinned.version?{pinned:{...pinned,source:'user'}}:{}),
-      work:{total:progress.total,accepted:progress.accepted,attention:progress.attention,active:progress.active,
+      work:{total:progress.total,accepted:progress.accepted,reported:progress.reported,attention:progress.attention,active:progress.active,
         waiting:progress.waiting,closed:progress.closed,next:progress.next},
       ...(lead.autoTest?{authorizedProjectTest:lead.autoTest}:{}),
       ...(lead.autoReview?{deliveryReview:'按证据自动核对，只有本次事件中可用的 assessment 能提交结论'}:{}),
@@ -461,7 +515,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
         (lead.shareDetails?'可按需用 field 分页核对当前派单的要求、回报原文和 evidence 执行依据。':'只允许使用摘录，不可用 field 读取原文。')+
         (lead.shareSources?'可用 context 查已授权且版本有效的派单资料。':''),
-      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.backgroundRevoked?'[原背景已撤回]':redact(r.job.title).slice(0,80),status:status(r),after:r.job.after,
+      tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.backgroundRevoked?'[原背景已撤回]':redact(r.job.title).slice(0,80),status:display(r),after:r.job.after,
         member:r.threadId??(!r.backgroundRevoked && r.job.member && visibleMembers.has(r.job.member)?r.job.member:undefined),
         ...(!r.backgroundRevoked && allowed(lead,r.job,r.targetSession)?{agent:r.job.agent,mode:r.job.mode}:{}),
         ...(r.basisChanged?{basisChanged:true}:{}),
@@ -704,8 +758,35 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
       db.prepare(`UPDATE lead_orders SET state='suggested',reason='派发策略已更改，请确认后再启动。',updated=?
         WHERE conversation=? AND state='queued'`).run(Date.now(),lead.conversation)
     },
-    unreviewed(lead:Lead) {
-      return latestOrders.all(lead.conversation).map(unpack).some(row=>status(row)==='review')
+    checkContinuation(lead:Lead,row:Order,p:Input) {
+      if(status(row)!=='review' || !row.messageId || !row.replyId || row.backgroundRevoked ||
+          row.checkedGuide!==guides.current(lead).version || !basisCurrent(row)) {
+        return conflict('回复或依据已变化，请刷新后重新核对。')
+      }
+      // Order IDs change on a retry. Compare the entire set the user saw,
+      // inside the transaction that records the decision on the parent.
+      const rows=latestOrders.all(lead.conversation).map(unpack)
+      const waiting=rows.filter(next=>status(next)==='queued' && next.job.after.includes(row.key))
+        .map(next=>next.id).sort()
+      const expected=p.continueWith,finish=p.finishReply===true
+      if(finish!==(waiting.length===0) || !Array.isArray(expected) ||
+          expected.length!==waiting.length || waiting.some((id,i)=>id!==expected[i])) {
+        return conflict('后续任务已变化，请刷新。')
+      }
+      if(finish && reportedRuns(lead,rows).has(row.messageId)) return conflict('这条回复已经汇总，无需再次确认。')
+      if(row.job.mode==='workspace') {
+        // A later assignment or a private follow-up can change the member's
+        // latest summary. Only the verification attached to this run counts.
+        const proof=db.prepare(`SELECT CASE WHEN json_valid(verification) THEN json_extract(verification,'$.status') END AS status
+          FROM run_evidence WHERE message_id=?`).get(row.messageId)
+        if(proof?.status!=='passed' && proof?.status!=='unverified') return conflict('本次文件检查未通过或缺少记录，请先处理。')
+        if(p.workspaceChecked!==true) return conflict('请先检查本次文件变更和测试结果，再确认采用。')
+      }
+    },
+    unreviewed(lead:Lead,allowReported=false) {
+      const rows=latestOrders.all(lead.conversation).map(unpack)
+      const reports=allowReported?reportedRuns(lead,rows):new Set<string|null>()
+      return rows.some(row=>status(row)==='waiting_user' || (status(row)==='review' && !reports.has(row.messageId)))
     },
     canArchive,basisCurrent,
     cleanup(lead:Lead,id:string) {
@@ -751,17 +832,20 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     },
     view(project:string,lead?:Lead) {
       const guideVersion=lead?guides.current(lead).version:0
+      const rows=all.all(project).map(unpack)
+      const current=new Map(rows.filter(r=>r.conversation===lead?.conversation).map(r=>[r.key,r]))
+      const reported=lead?reportedRuns(lead,[...current.values()]):new Set<string|null>()
       const checked=new Set(lead?db.prepare("SELECT event_id FROM lead_inbox WHERE conversation=? AND kind='check'")
         .all(lead.conversation).map(row=>String(row.event_id)):[])
       const assessments=new Map(db.prepare(`SELECT a.order_id,a.verdict,a.evidence FROM lead_assessments a
         JOIN lead_turns t ON t.id=a.turn_id WHERE t.project_id=?`).all(project).map(a=>[String(a.order_id),a]))
-      return all.all(project).map(unpack).map(row=>{
+      return rows.map(row=>{
         const {owner,retry,...fields}=row
         const basisReview=(row.basisChanged || row.checkedGuide<guideVersion) && row.job.after.length && row.conversation===lead?.conversation && status(row)==='accepted'?
           inputs(row,row.job,guideVersion):undefined
         const reviewRequested=checked.has(row.messageId+':check:'+guideVersion)
         const decision=assessments.get(row.id)
-        return {...fields,status:status(row),supplement:retry?.text,...(decision?{assessment:{verdict:decision.verdict,evidence:decision.evidence}}:{}),...(reviewRequested?{reviewRequested}:{}),...(basisReview?{basisReview}:{}),
+        return {...fields,status:status(row),reported:reported.has(row.messageId),supplement:retry?.text,...(decision?{assessment:{verdict:decision.verdict,evidence:decision.evidence}}:{}),...(reviewRequested?{reviewRequested}:{}),...(basisReview?{basisReview}:{}),
           ...(row.job.mode==='desktop' || (row.privateBasis || row.job.mode==='research') && row.state==='suggested'?{dispatchText:preview(row)}:{})}
       })
     },

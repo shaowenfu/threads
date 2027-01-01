@@ -1,17 +1,17 @@
-# Threads in under a minute · Threads 操作实录
+# Threads walkthrough · Threads 操作实录
 
 | Language · 语言 | Video · 视频 | Animation · 动图 | Still · 截图 |
 | --- | --- | --- | --- |
 | English | [Play](threads-demo-en.mp4) | [GIF](threads-demo-en.gif) | [Cover](threads-demo-en-cover.png) |
 | 简体中文 | [播放](threads-demo.mp4) | [动图](threads-demo.gif) | [封面](threads-demo-cover.png) |
 
-What should happen when a user retries a request to create an issue? This demo sends the API review and test design to different members. While they work, the user adds a constraint, selects a model for the next turn and asks a member a follow-up. After both reports arrive, the user checks and accepts each one before asking for a summary.
+Why does dark mode reset after a reload? One member investigates the cause while another suggests checks. The user adds a request to sync two tabs, switches an existing member to the MiniMax-M4 preset and asks a follow-up. The Coordinator brings the proposed fix and checks back to the main chat.
 
-The interface, task routing, queue, review steps and local storage run in a temporary Threads project. A script supplies the model and member responses. The result is a test plan. The demo makes no provider request and runs no tests against a real issue tracker. The clip is silent. A cursor and chapter captions highlight the actions. Long waits may be shortened. The GIF starts with a still from the end.
+Both recordings use the real workbench in a temporary project with scripted replies. No model service was called and no live app was tested for the proposed fix. The videos are silent and may shorten waits. Each GIF starts with a still from its recording.
 
-这个例子讨论「创建 Issue 的请求超时，重试会不会重复创建」。两位成员分别评审接口、设计测试。用户同时补充要求、调整下一轮模型并单独追问。两份报告分别验收后，主对话汇总建议。
+为什么刷新页面后深色模式会重置？两位成员分头排查原因、设计测试。用户中途补充了两个标签页同步的要求，再把一位成员切到 MiniMax-M4 预设，在原会话追问。Coordinator 回到主对话汇总修复建议和检查步骤。
 
-录屏使用临时项目和真实工作台，模型与成员的回复由脚本提供。实际交付是一份测试方案。录制不会访问真实账号或对真实 Issue 系统执行测试。视频无声，附有鼠标位置和步骤提示，等待时间可能缩短。动图以最后的实拍画面作为封面。
+两份录屏均使用真实工作台和临时项目。回复由脚本提供，未调用模型服务，也未对真实应用验证修复建议。视频无声，等待时间可能缩短。动图以本次录制的画面作为封面。
 
 ## Reproduce locally · 本地重录
 
