@@ -2,6 +2,10 @@
 // single Responses transport, never an agent, account router or retry loop.
 export type ProviderId='codex-subscription'|'openrouter'
 export type ModelInfo={id:string;label:string;efforts?:string[]}
+export function validModelId(value:unknown):value is string {
+  // OpenRouter uses a single leading tilde for floating model aliases.
+  return typeof value==='string' && value.length<=200 && /^~?[a-zA-Z0-9_./:@+-]+$/u.test(value)
+}
 export type ToolSpec={name:string;description:string;inputSchema:Record<string,unknown>}
 export type ToolCall={callId:string;name:string;arguments:string}
 export type ModelMessage=

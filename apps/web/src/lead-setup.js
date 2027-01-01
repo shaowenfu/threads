@@ -1,6 +1,6 @@
 const providers = {'codex-subscription':'ChatGPT 订阅',openrouter:'OpenRouter'}
 const agents = [['claude-cli','Claude Code'],['codex-cli','Codex CLI'],['agy-cli','Antigravity']]
-const efforts = {minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',none:'无'}
+const efforts = {none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高',ultra:'超高',persistent:'持续'}
 let activeDialog
 
 async function request(path, signal, body) {
@@ -20,6 +20,11 @@ function options(select, rows, value) {
     select.replaceChildren(...rows.map(([id,label])=>new Option(label,id)))
   }
   if (select.value!==value) select.value=rows.some(([id])=>id===value)?value:''
+}
+
+function modelLabel({id,label}) {
+  const name = label && label!==id ? label+' · '+id : id
+  return id.startsWith('~') ? name+'（可变别名）' : name
 }
 
 export function openLeadSetup({project,onSaved}) {
@@ -58,10 +63,16 @@ export function openLeadSetup({project,onSaved}) {
             <p>工作台只在内存中使用密钥连接 OpenRouter。重启后须重新输入同一密钥。重新连接原账号后，已授权的排队工作可继续。</p>
           </div>
           <p class="lead-account-status" role="status" aria-live="polite"></p>
+          <div class="lead-model-filter" hidden>
+            <label for="lead-model-search">搜索模型</label>
+            <input id="lead-model-search" type="search" placeholder="输入模型名称或 ID" autocomplete="off" spellcheck="false">
+            <p class="lead-model-search-status" role="status" hidden></p>
+          </div>
           <div class="lead-grid">
             <div><label for="lead-model">模型</label><select id="lead-model" name="model" aria-describedby="lead-model-note"></select></div>
             <div><label for="lead-effort">推理等级</label><select id="lead-effort" name="effort"></select></div>
           </div>
+          <p class="lead-model-alias" hidden>可变别名 <code></code> 由上游解析，实际模型以回执为准。</p>
           <p id="lead-model-note">授权后可选择账号与模型。更换账号或服务会开启一段新的主对话上下文。</p>
         </section>
         <section aria-labelledby="lead-work-title">
@@ -96,6 +107,11 @@ export function openLeadSetup({project,onSaved}) {
   const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,shareDetails,consent} = form.elements
   const keyBox = dialog.querySelector('.lead-key')
   const keyField = keyBox.querySelector('input')
+  const modelFilter = dialog.querySelector('.lead-model-filter')
+  const modelSearch = modelFilter.querySelector('input')
+  const searchStatus = modelFilter.querySelector('p')
+  const aliasNote = dialog.querySelector('.lead-model-alias')
+  const aliasId = aliasNote.querySelector('code')
   const status = dialog.querySelector('.lead-account-status')
   const errorBox = dialog.querySelector('.lead-error')
   const save = form.querySelector('[type=submit]')
@@ -134,9 +150,23 @@ export function openLeadSetup({project,onSaved}) {
     options(profile,[['','选择账号'],...accountsList],selectedProfile)
     profile.disabled = !accountsList.length || busy
     const models = selected?.canInfer ? selected.models : []
-    options(model,[['','选择模型'],...models.map(row=>[row.id,row.label])],selectedModel)
-    model.disabled = !models.length || busy
-    const modelInfo = models.find(row=>row.id===selectedModel)
+    const searchable = models.length>12
+    const query = searchable ? modelSearch.value.trim().toLowerCase() : ''
+    const visibleModels = query ? models.filter(row=>
+      row.id.toLowerCase().includes(query) || row.label?.toLowerCase().includes(query)) : models
+    modelFilter.hidden = !searchable
+    modelSearch.disabled = busy
+    options(model,[['','选择模型'],...visibleModels.map(row=>[row.id,modelLabel(row)])],selectedModel)
+    model.disabled = !visibleModels.length || busy
+    const modelInfo = visibleModels.find(row=>row.id===selectedModel)
+    // A filter can hide a selection without replacing it or changing its effort.
+    const searchMessage = !visibleModels.length ? '没有匹配的模型。' :
+      selectedModel && !modelInfo ? '当前模型不在搜索结果中。清除搜索或明确选择一个结果。' : ''
+    searchStatus.hidden = !query || !searchMessage
+    searchStatus.textContent = query ? searchMessage : ''
+    const alias = modelInfo?.id.startsWith('~') ? modelInfo.id : ''
+    aliasNote.hidden = !alias
+    aliasId.textContent = alias
     const modelEfforts = [...new Set((modelInfo?.efforts ?? []).filter(value=>typeof value==='string' && value!=='default'))]
     options(effort,[['default','默认'],...modelEfforts.map(value=>[value,Object.hasOwn(efforts,value)?efforts[value]:value])],
       modelEfforts.includes(selectedEffort) ? selectedEffort : 'default')
@@ -239,6 +269,7 @@ export function openLeadSetup({project,onSaved}) {
   provider.onchange = () => {
     selectedProfile = selectedModel = ''
     selectedEffort = 'default'
+    modelSearch.value = ''
     resetSharing()
     keyBox.hidden = true
     keyField.value = ''
@@ -249,6 +280,7 @@ export function openLeadSetup({project,onSaved}) {
     selectedProfile = profile.value
     selectedModel = ''
     selectedEffort = 'default'
+    modelSearch.value = ''
     resetSharing()
     render()
   }
@@ -258,6 +290,8 @@ export function openLeadSetup({project,onSaved}) {
     render()
   }
   effort.onchange = () => {selectedEffort = effort.value}
+  modelSearch.oninput = render
+  modelSearch.onkeydown = event => { if (event.key==='Enter') event.preventDefault() }
   consent.onchange = render
   for(const control of permissions) if(control!==consent) control.addEventListener('change',()=>{
     consent.checked=false

@@ -9,6 +9,13 @@ const browser = await chromium.launch({executablePath:process.env.THREADS_UI_CHR
 const origin = 'http://localhost:43172'
 const nativeId = '77777777-1111-4111-8111-222222222222'
 const routerId = '77777777-3333-4333-8333-444444444444'
+const otherRouterId = '77777777-5555-4555-8555-666666666666'
+const routingAlias = '~router/inventory-alias'
+const routerCatalog = [
+  {id:'fixture/router',label:'Router synthetic'},
+  {id:routingAlias,label:'Automatic inventory routing',efforts:['ultra','max','persistent']},
+  ...Array.from({length:320},(_,index)=>({id:'inventory/entry-'+index,label:'库存模型 '+index})),
+]
 const loginPath = '/api/lead/login/77777777-9999-4999-8999-999999999999'
 const fixtureKey = 'sk-or-fixture-secret-not-a-real-token'
 const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -63,8 +70,11 @@ try {
           status:nativeStatus,canInfer:nativeStatus==='ready',
           models:nativeStatus==='ready'?[{id:'codex-fixture',label:'Codex synthetic',efforts:['low','high']},
             {id:'codex-default',label:'Codex default'}]:[]})
-        if (routerStatus==='ready') accounts.push({provider:'openrouter',profileId:routerId,status:'ready',
-          canInfer:true,models:[{id:'fixture/router',label:'Router synthetic'}]})
+        if (routerStatus==='ready') accounts.push(
+          {provider:'openrouter',profileId:routerId,status:'ready',canInfer:true,models:routerCatalog},
+          {provider:'openrouter',profileId:otherRouterId,status:'ready',canInfer:true,
+            models:[{id:'other/small',label:'Second account model'}]},
+        )
         return json({accounts,...(login?{login:{status:'pending'}}:{})})
       }
       const action = route.request().postDataJSON()
@@ -108,6 +118,8 @@ try {
   const label = name => dialog.getByLabel(name,{exact:true})
   const button = name => dialog.getByRole('button',{name,exact:true})
   const save = button('保存设置')
+  const search = label('搜索模型')
+  const consent = label('我同意发送上述内容，允许所选模型在后台处理已授权的回报')
   const waitOption = (field,value) => label(field).locator('option').filter({hasText:value}).first().waitFor({state:'attached'})
   const connectPopup = async name => {
     const window = page.waitForEvent('popup')
@@ -126,6 +138,7 @@ try {
   assert.equal(reads,1)
   assert.deepEqual(mutations,[])
   assert.equal(await label('模型').isDisabled(),true)
+  assert.equal(await search.isVisible(),false)
   assert.equal(await save.isDisabled(),true)
   assert.equal(await label('执行策略').inputValue(),'confirm')
   assert.equal(await label('并行任务上限').inputValue(),'2')
@@ -196,9 +209,62 @@ try {
   assert.equal(await password.inputValue(),'')
   assert.equal(await label('模型').isDisabled(),true)
   await label('账号').selectOption(routerId)
+  await search.waitFor()
+  assert.equal(await label('模型').locator('option').count(),323)
+  await search.fill('ROUTER SYNTHETIC')
+  assert.deepEqual(await label('模型').locator('option').evaluateAll(rows=>rows.map(row=>row.value)),['','fixture/router'])
+  assert.equal(await label('模型').inputValue(),'')
   await label('模型').selectOption('fixture/router')
   assert.equal(await label('推理等级').inputValue(),'default')
   assert.equal(await label('推理等级').isDisabled(),true)
+  assert.equal(await search.evaluate(input=>input.getBoundingClientRect().right<=innerWidth),true)
+  await consent.check()
+  assert.equal(await save.isEnabled(),true)
+  await search.fill('no matching model')
+  await dialog.getByText('没有匹配的模型。',{exact:true}).waitFor()
+  assert.equal(await label('模型').isDisabled(),true)
+  assert.equal(await save.isDisabled(),true)
+  await search.press('Enter')
+  await dialog.locator('form').evaluate(form=>form.requestSubmit())
+  assert.equal(mutations.length,6)
+  await search.fill('')
+  assert.equal(await label('模型').inputValue(),'fixture/router')
+  assert.equal(await save.isEnabled(),true)
+  await search.fill('inventory-alias')
+  await dialog.getByText(/当前模型不在搜索结果中/u).waitFor()
+  assert.equal(await label('模型').inputValue(),'')
+  assert.equal(await save.isDisabled(),true)
+  await label('账号').selectOption(otherRouterId)
+  assert.equal(await search.isVisible(),false)
+  assert.equal(await search.inputValue(),'')
+  assert.equal(await label('模型').inputValue(),'')
+  await label('账号').selectOption(routerId)
+  assert.equal(await search.inputValue(),'')
+  await search.fill('inventory-alias')
+  await label('服务').selectOption('codex-subscription')
+  assert.equal(await search.isVisible(),false)
+  assert.equal(await search.inputValue(),'')
+  await label('服务').selectOption('openrouter')
+  await label('账号').selectOption(routerId)
+  assert.equal(await search.inputValue(),'')
+
+  await page.setViewportSize({width:1200,height:900})
+  await search.fill('~ROUTER/INVENTORY-ALIAS')
+  assert.deepEqual(await label('模型').locator('option').evaluateAll(rows=>rows.map(row=>row.value)),['',routingAlias])
+  assert.equal(await label('模型').inputValue(),'')
+  await label('模型').selectOption(routingAlias)
+  assert.match(await label('模型').locator('option:checked').textContent(),/可变别名/u)
+  const aliasNote=dialog.locator('.lead-model-alias')
+  assert.equal(await aliasNote.locator('code').textContent(),routingAlias)
+  await aliasNote.getByText(/实际模型以回执为准/u).waitFor()
+  assert.deepEqual(await label('推理等级').locator('option').allTextContents(),['默认','超高','最高','持续'])
+  await label('推理等级').selectOption('max')
+  await search.fill('库存模型 318')
+  assert.equal(await label('模型').inputValue(),'')
+  assert.equal(await save.isDisabled(),true)
+  await search.fill('')
+  assert.equal(await label('模型').inputValue(),routingAlias)
+  assert.equal(await label('推理等级').inputValue(),'max')
   await label('执行策略').selectOption('auto')
   await label('并行任务上限').fill('1')
   await label('Claude Code').check()
@@ -218,7 +284,7 @@ try {
   const changed = mutations.at(-1).action
   assert.deepEqual(changed,{type:'configure',requestId:changed.requestId,projectId:'example',
     expectedOwner:'original-owner',version:7,consent:true,config:{provider:'openrouter',profileId:routerId,
-      model:'fixture/router',effort:'default',policy:'auto',maxParallel:1,agents:['claude-cli','agy-cli'],
+      model:routingAlias,effort:'max',policy:'auto',maxParallel:1,agents:['claude-cli','agy-cli'],
       shareReports:true,shareMembers:true,shareDetails:true}})
   assert.deepEqual(mutations.at(-2),mutations.at(-1))
   assert.ok(!JSON.stringify(mutations.filter(item=>item.action.type!=='connectOpenRouter')).includes(fixtureKey))
@@ -229,7 +295,7 @@ try {
   await password.fill(fixtureKey)
   const retainedInput = await password.elementHandle()
   await page.keyboard.press('Escape')
-  await dialog.waitFor({state:'detached'})
+  await page.locator('dialog.lead-setup').waitFor({state:'detached'})
   assert.equal(await retainedInput.evaluate(input=>input.value),'')
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
   assert.deepEqual(unexpected,[])

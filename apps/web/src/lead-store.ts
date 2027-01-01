@@ -4,7 +4,7 @@ import {mkdirSync,mkdtempSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
 import {agentIds,type AgentId} from '../../../packages/coordinator/src/commands.ts'
 import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
-import {errorMessages,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
+import {errorMessages,validModelId,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
 import {WorkbenchError,readId,readText} from './workbench-store.ts'
 import {leadOrders} from './lead-orders.ts'
 import type {projectBrief} from './project-brief.ts'
@@ -30,7 +30,7 @@ export function readConfig(input:unknown):LeadConfig {
     (policy!=='confirm' && policy!=='auto') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
     !Array.isArray(agents) || agents.some(a=>!agentIds.includes(a)) || new Set(agents).size!==agents.length ||
     typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' || typeof shareDetails!=='boolean' ||
-    typeof model!=='string' || !/^[a-zA-Z0-9_./:@+-]{1,200}$/u.test(model) ||
+    !validModelId(model) ||
     typeof effort!=='string' || !/^[a-z]{1,20}$/u.test(effort)) {
     throw new WorkbenchError(400,'请核对模型、成员授权与并行上限。')
   }

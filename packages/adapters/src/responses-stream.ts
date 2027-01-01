@@ -1,4 +1,4 @@
-import {ProviderError,assertActive,credentialForEchoCheck,hasCredentialEcho,safeRequestId,serviceFailure,
+import {ProviderError,assertActive,credentialForEchoCheck,hasCredentialEcho,safeRequestId,serviceFailure,validModelId,
   type ToolCall,type Usage} from './model-provider.ts'
 
 type ObjectValue=Record<string,unknown>
@@ -226,7 +226,7 @@ export async function* responsesStream(response:Response,signal:AbortSignal,secr
         } else check(item.type==='reasoning')
       }
       check(!pending.size && text.length<=128_000 && (!text || !streamed || text===streamed))
-      check(typeof final.model==='string' && /^[a-zA-Z0-9_.:/+@-]{1,200}$/u.test(final.model))
+      check(validModelId(final.model))
       check(text || streamed || toolCalls.length)
       check(!hasCredentialEcho(text,credential) && !hasCredentialEcho(final.model,credential))
       const textTail=textDeltas.tail(), summaryTail=summaryDeltas.tail()

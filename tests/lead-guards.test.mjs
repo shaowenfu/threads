@@ -7,6 +7,7 @@ import {test} from 'node:test'
 import {setImmediate as tick} from 'node:timers/promises'
 import {createCliRunner} from '../apps/web/src/cli-tasks.ts'
 import {createLeadRuntime} from '../apps/web/src/lead-runtime.ts'
+import {readConfig} from '../apps/web/src/lead-store.ts'
 import {openWorkbench,readRequest} from '../apps/web/src/workbench-store.ts'
 
 const provider='codex-subscription'
@@ -14,6 +15,15 @@ const conflict=fn=>assert.throws(fn,{status:409})
 const job=(key,member)=>({key,title:key,agent:'codex-cli',mode:'review',goal:'Review '+key,
   scope:'The supplied example.',deliverable:'A short report.',acceptance:'Cite one finding.',member})
 const ids=row=>({id:row.id,messageId:row.messageId,taskVersion:row.version})
+
+test('project settings retain explicit floating model IDs and reject malformed aliases',()=>{
+  const config={provider:'openrouter',profileId:randomUUID(),model:'~example/latest',effort:'max',
+    policy:'confirm',maxParallel:2,agents:[],shareReports:false,shareMembers:false,shareDetails:false}
+  assert.deepEqual(readConfig(config),config)
+  for(const model of ['~','bad~alias','~~example','~x y','~'+'a'.repeat(200)]) {
+    assert.throws(()=>readConfig({...config,model}),{status:400})
+  }
+})
 
 // Use a real scheduler and reopen the same private database on restart. Only
 // the two account identities, model responses and member processes are fake.

@@ -1,4 +1,4 @@
-import {ProviderError,assertActive,failure,serviceFailure,hasCredentialEcho,
+import {ProviderError,assertActive,failure,serviceFailure,hasCredentialEcho,validModelId,
   type ModelInfo,type ModelProvider,type ProviderEvent,type ProviderId,type TurnInput} from './model-provider.ts'
 import {record,responsesStream} from './responses-stream.ts'
 
@@ -38,16 +38,29 @@ async function readCatalog(response:Response,signal:AbortSignal) {
   }
 }
 
+function properties(value:unknown) {
+  return value && typeof value==='object' && !Array.isArray(value)?record(value):{}
+}
 function modelEntry(value:unknown,subscription:boolean):ModelInfo[] {
-  if (typeof value!=='object' || !value) return []
+  if (typeof value!=='object' || !value || Array.isArray(value)) return []
   const row=record(value)
   if (subscription && row.visibility!=='list') return []
   const id=subscription?row.slug:row.id
   const label=subscription?row.display_name:row.name
-  if (typeof id!=='string' || !/^[a-zA-Z0-9_./:@+-]{1,200}$/u.test(id)) return []
-  const efforts=Array.isArray(row.supported_reasoning_levels)
-    ?row.supported_reasoning_levels.map(v=>typeof v==='string'?v:v?.effort)
-      .filter((v):v is string=>typeof v==='string' && /^[a-z]{1,20}$/u.test(v)):[]
+  if (!validModelId(id)) return []
+  let levels=row.supported_reasoning_levels
+  if (!subscription) {
+    // A catalog is not a grant. Exclude models that explicitly lack one of
+    // our primitives. Older catalogs may omit individual capability fields.
+    const accepts=(items:unknown,need:string)=>items===undefined || Array.isArray(items) && items.includes(need)
+    const architecture=properties(row.architecture)
+    if (!accepts(row.endpoints,'/api/v1/responses') || !accepts(row.supported_parameters,'tools') ||
+        !accepts(architecture.input_modalities,'text') || !accepts(architecture.output_modalities,'text')) return []
+    levels=properties(row.reasoning).supported_efforts??levels
+  }
+  const efforts=Array.isArray(levels)
+    ?[...new Set(levels.map(v=>typeof v==='string'?v:v?.effort)
+      .filter((v):v is string=>typeof v==='string' && /^[a-z]{1,20}$/u.test(v)))]:[]
   return [{id,label:typeof label==='string' && label?label.slice(0,200):id,...(efforts.length?{efforts}:{})}]
 }
 

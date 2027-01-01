@@ -360,3 +360,40 @@ test('the provider blocks echoes of the exact credential sent with the synthetic
   assert.equal(calls.length,3)
   assert.ok(calls.every(call=>call.headers.Authorization==='Bearer '+echoedKey))
 })
+
+test('OpenRouter selects Responses text models with tools, accepts floating aliases and preserves effort',async()=>{
+  const alias='~sample/team-latest:demo'
+  const rows=[
+    {id:alias,name:'Example',endpoints:['/api/v1/responses'],supported_parameters:['reasoning','tools'],
+      architecture:{input_modalities:['text'],output_modalities:['text']},
+      reasoning:{supported_efforts:['max','high','max','none','bad level']}},
+    {id:'chat-only',endpoints:['/api/v1/chat/completions']},
+    {id:'no-tools',supported_parameters:['temperature']},
+    {id:'no-text-input',architecture:{input_modalities:['audio']}},
+    {id:'no-text-output',architecture:{output_modalities:['image']}},
+    {id:'malformed',endpoints:'invalid'},
+    {id:'alias~not-leading'},{id:'~'},{id:'~~'},{id:'~'+'x'.repeat(200)},
+    {id:'legacy/no-fields'}
+  ]
+  const posted=[]
+  const service=new OpenRouterProvider(async()=>'synthetic-only-key',{fetch:async(url,init)=>{
+    if(url.endsWith('/models')) return Response.json({data:rows})
+    const body=JSON.parse(init.body)
+    posted.push(body)
+    return stream([complete(undefined,{model:body.model})])
+  }})
+  assert.deepEqual(await service.listModels('profile'),[
+    {id:alias,label:'Example',efforts:['max','high','none']},{id:'legacy/no-fields',label:'legacy/no-fields'}
+  ])
+  const send=(model,effort)=>Array.fromAsync(service.streamTurn({
+    profileId:'profile',model,effort,requestId:randomUUID(),conversationId:'fixture',
+    messages:[{type:'text',role:'user',text:'Synthetic review'}],tools:[],instructions:'Reply in text.',
+    signal:new AbortController().signal
+  }))
+  assert.equal((await send('no-tools','default'))[0].error.code,'model_unavailable')
+  assert.equal((await send(alias,'medium'))[0].error.code,'model_unavailable')
+  assert.equal((await send(alias,'max'))[0].actualModel,alias)
+  assert.equal(posted.length,1)
+  assert.deepEqual(posted[0].reasoning,{effort:'max'})
+  assert.deepEqual(posted[0].provider,{require_parameters:true,allow_fallbacks:false})
+})
