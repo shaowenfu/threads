@@ -5,6 +5,7 @@ import {once} from 'node:events'
 import {existsSync, mkdtempSync, rmSync, statSync} from 'node:fs'
 import {createServer} from 'node:net'
 import {join, resolve} from 'node:path'
+import {tmpdir} from 'node:os'
 import {setTimeout as delay} from 'node:timers/promises'
 import {probe, workbenchOrigin} from '../apps/desktop/src/workbench.mjs'
 
@@ -101,8 +102,10 @@ async function waitUntilFree() {
   assert.fail('Test port is still occupied')
 }
 
-const home = mkdtempSync(resolve('.d'))
-const second = mkdtempSync(resolve('.d'))
+// Unix socket paths include the data directory. Keep fixtures independent
+// of the user's checkout depth, as the default desktop home is.
+const home = mkdtempSync(join(tmpdir(),'threads-gui-'))
+const second = mkdtempSync(join(tmpdir(),'threads-gui-'))
 const db = join(home, 'workbench.sqlite')
 try {
   await waitUntilFree()

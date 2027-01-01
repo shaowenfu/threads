@@ -32,7 +32,9 @@ try {
   const timestamp = Date.now()
   const entry = (id,text,fields={})=>({id,text,kind:'message',createdAt:timestamp,...fields})
   const exchange = (kind,messageId,fields={})=>({
-    kind,from:'Coordinator',to:'Codex 成员',threadId:'worker',messageId,runId:'child-assignment',
+    // Force a genuine overflow even with narrower fallback fonts on Linux CI.
+    kind,from:'Coordinator',to:'Codex · Monthly inventory verification, reconciliation and independent review 成员',
+    threadId:'worker',messageId,runId:'child-assignment',
     taskId:'task',version:1,attempt:2,status:'running',...fields,
   })
   const note = '【成员交流 · 提问】\n这仍是用户正文，不是内信。\n**说明：**纯文本'

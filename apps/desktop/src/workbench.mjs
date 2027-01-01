@@ -57,8 +57,13 @@ function bridgeInUse(home) {
 export async function connect(origin, directory, platform = process.platform) {
   const status = await probe(origin)
   if (status === 'ready') return null
-  if (status !== 'absent') throw Error(origin + ' 未通过 Threads 协议检查。请核对端口并升级工作台。')
-  if (platform !== 'linux') throw Error('请在 WSL 的 Threads 源码目录启动 npm start，确认 Windows 可访问 ' + origin + '，然后重试。')
+  if (status !== 'absent') throw Error(origin + ' 未通过 Threads 协议检查。请核对端口和工作台版本后重试。')
+  if (platform !== 'linux') {
+    const port = new URL(origin).port || '80'
+    const prefix = port === '4317' ? '' : 'PORT=' + port + ' '
+    throw Error('在 WSL 的 Ubuntu 主目录解压同版本 Linux 包，在该目录运行以下命令。\n' +
+      prefix + './Threads-linux-x64/threads-workbench\n\n保持终端打开。看到 ' + origin + ' 后点击「重试」。')
+  }
 
   const home = process.env.THREADS_HOME || join(homedir(), '.threads-local', 'workbench')
   if (!isAbsolute(home) || await bridgeInUse(home)) {

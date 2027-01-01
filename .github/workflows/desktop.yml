@@ -74,6 +74,7 @@ jobs:
       - name: Exercise the Linux desktop and SQLite restart
         if: runner.os == 'Linux'
         run: |
+          node scripts/check-desktop-headless.mjs
           xvfb-run -a node scripts/check-desktop.mjs --check-clipboard
           tar -C apps/desktop/dist -czf Threads-linux-x64.tar.gz Threads-linux-x64
       - name: Exercise the Windows client against a local fixture

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+unset NODE_OPTIONS NODE_PATH
+export THREADS_DESKTOP_EMBEDDED=1
+launcher=$(/usr/bin/readlink -f -- "$0")
+cd "${launcher%/*}/resources/workbench"
+exec ./bin/node ./apps/web/src/index.ts

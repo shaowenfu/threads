@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process'
-import {copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs'
+import {chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs'
 import {basename, dirname, join, resolve} from 'node:path'
 import {packager} from '@electron/packager'
 import {flipFuses, FuseVersion, FuseV1Options as fuse} from '@electron/fuses'
@@ -85,6 +85,11 @@ try {
     icon: platform === 'win32' ? join(desktop, 'assets/icon.ico') : undefined,
     asar: true, extraResource
   })
+  if (platform === 'linux') {
+    const launcher = join(bundle, 'threads-workbench')
+    copy(join(desktop, 'src/threads-workbench'), launcher)
+    chmodSync(launcher, 0o755)
+  }
   if (platform === 'win32') renameSync(join(bundle, 'electron_wer.dll'), join(bundle, 'Threads_wer.dll'))
   await flipFuses(join(bundle, platform === 'win32' ? 'Threads.exe' : 'Threads'), {
     version: FuseVersion.V1,
