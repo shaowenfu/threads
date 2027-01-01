@@ -54,6 +54,13 @@ export function installLead(db:DatabaseSync) {
       turn_id TEXT REFERENCES lead_turns(id) ON DELETE CASCADE
     ) STRICT;
     CREATE INDEX IF NOT EXISTS lead_inbox_queue ON lead_inbox(project_id,conversation,turn_id,seq);
+    -- A deliberate re-summary reuses the original receipts, never the jobs.
+    -- Each failed attempt may have only one successor, even across tabs.
+    CREATE TABLE IF NOT EXISTS lead_report_retries (
+      turn_id TEXT PRIMARY KEY REFERENCES lead_turns(id) ON DELETE CASCADE,
+      previous_id TEXT UNIQUE NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE,
+      source_id TEXT NOT NULL REFERENCES lead_turns(id) ON DELETE CASCADE
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS lead_receipts (
       id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL
     ) STRICT;

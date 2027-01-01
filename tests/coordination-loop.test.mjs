@@ -227,3 +227,61 @@ test('opaque output counts towards the next model request without creating a tra
   assert.equal(f.requests.length,1)
   assert.ok(!JSON.stringify(f.traces).includes('encrypted_content'))
 })
+
+test('long and escaped reports retain all six sources, including a late failure, in valid bounded JSON',async()=>{
+  const reports=Array.from({length:6},(_,i)=>({
+    eventId:'event-'+i,messageId:'run-'+i,taskKey:'sample-'+i,attempt:i+1,version:2,
+    status:i===5?'failed':'review',verification:'unverified',kind:i===5?'failed':'answered',
+    title:'长任务'+i,after:Array.from({length:12},(_,k)=>'initial-'+k+'a'.repeat(50)),
+    excerpt:'证据'+i+'😀\n"\\\u0002'.repeat(400)
+  }))
+  const f=await fixture(CodexSubscriptionProvider,[stream(complete('sum',[textItem('Noted the failure.')]))])
+  const outcome=await f.run({input:{origin:'reports',reports}})
+  assert.equal(outcome.text,'Noted the failure.')
+  const entry=f.requests[0].body.input.at(-1)
+  const json=entry.content.slice(entry.content.indexOf('[',1))
+  assert.ok(json.length<=14000)
+  const sent=JSON.parse(json)
+  assert.equal(sent.length,6)
+  assert.equal(entry.role,'assistant')
+  for(const [index,event] of sent.entries()) {
+    for(const field of ['eventId','messageId','taskKey','status','kind','attempt','version','verification']) {
+      assert.equal(event[field],reports[index][field])
+    }
+    assert.equal(event.truncated,true)
+    assert.ok(event.excerpt.isWellFormed() && event.excerpt.startsWith('证据'+index))
+    assert.ok(reports[index].excerpt.startsWith(event.excerpt))
+  }
+})
+
+test('long summaries retain earlier user constraints and fit the shared history budget',async()=>{
+  const decision='背景'.repeat(160)+'Preserve final newlines.'
+  const history=Array.from({length:8},(_,i)=>[
+    {role:'user',text:i===7?decision:'Goal '+i+'😀'.repeat(4000)},
+    {role:'assistant',text:'Acknowledged.'}
+  ]).flat().concat(Array.from({length:4},(_,i)=>({role:'assistant',text:'Summary '+i+'x'.repeat(4100)})))
+  const f=await fixture(OpenRouterProvider,[stream(complete('history',[textItem('Ready.')]))])
+  await f.run({history})
+  const before=f.requests[0].body.input.slice(0,-2)
+  assert.deepEqual(before.filter(m=>m.role==='user').at(-1).content,decision)
+  assert.equal(before.length,history.length)
+  assert.ok(before.every(m=>m.content.isWellFormed()))
+  assert.ok(before.reduce((count,m)=>count+m.content.length,0)<=14000)
+})
+
+test('dispatch is scoped to this project in both the advertised schema and validated tool batch',async()=>{
+  for (const agents of [[],['agy-cli'],['claude-cli','agy-cli']]) {
+    const f=await fixture(OpenRouterProvider,[
+      stream(complete('one',[call('one','dispatch',job)])),
+      stream(complete('two',[textItem('Queued.')]))
+    ])
+    const outcome=await f.run({agents})
+    const dispatch=f.requests[0].body.tools.find(t=>t.name==='dispatch')
+    if(agents.length) assert.deepEqual(dispatch.parameters.properties.agent.enum,agents)
+    else assert.equal(dispatch,undefined)
+    if(!agents.includes(job.agent)) {
+      assert.equal(outcome.error.code,'invalid_tool')
+      assert.equal(f.batches.length,0)
+    } else assert.equal(outcome.text,'Queued.')
+  }
+})

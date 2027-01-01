@@ -159,17 +159,18 @@ export async function* responsesStream(response:Response,signal:AbortSignal,secr
       const id=safeRequestId(record(frame.response).id,credential)
       check(id && (!responseId || id===responseId))
       responseId=id
-    } else if (type==='response.output_text.delta' || type==='response.reasoning_summary_text.delta') {
+    } else if (type==='response.output_text.delta' || type==='response.refusal.delta' ||
+               type==='response.reasoning_summary_text.delta') {
       check(typeof frame.delta==='string')
       combinedDeltas.push(frame.delta)
-      if (type==='response.output_text.delta') {
+      if (type==='response.reasoning_summary_text.delta') {
+        const text=summaryDeltas.push(frame.delta)
+        if (text) yield {type:'summary_delta' as const,text}
+      } else {
         streamed+=frame.delta
         check(streamed.length<=128_000)
         const text=textDeltas.push(frame.delta)
         if (text) yield {type:'text_delta' as const,text}
-      } else {
-        const text=summaryDeltas.push(frame.delta)
-        if (text) yield {type:'summary_delta' as const,text}
       }
     } else if (type==='response.output_item.added' || type==='response.output_item.done' ||
                type==='response.function_call_arguments.delta' || type==='response.function_call_arguments.done') {

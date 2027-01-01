@@ -20,23 +20,28 @@ export function projectRows(project) {
   if(!c) return
   const changes=[]
   const active=project.lead?.active && project.lead.conversation
+  const byTurn=Map.groupBy(c.orders,o=>o.turnId)
+  const proposalsByTurn=Map.groupBy(c.proposals,p=>p.turnId)
+  const ordersById=new Map(c.orders.map(o=>[o.id,o]))
+  const titles=new Map(project.threads.map(v=>[v.id,v.title]))
+  const latest=new Map()
+  for(const o of c.orders) if(o.conversation===active) latest.set(o.key,Math.max(latest.get(o.key)||0,o.revision))
   for(const t of c.turns) {
     const base={source:'lead',threadId:null,conversation:t.conversation,turnId:t.id,sessionName:t.model}
     if(t.input) changes.push({...base,id:'user-'+t.id,kind:'prompt',text:t.input,createdAt:t.created})
-    const orders=c.orders.filter(o=>o.turnId===t.id)
+    const orders=byTurn.get(t.id)||[]
     const current=active===t.conversation
-    const currentOrder=o=>current && o.conversation===active &&
-      !c.orders.some(v=>v.key===o.key && v.conversation===o.conversation && v.revision>o.revision)
+    const currentOrder=o=>current && o.conversation===active && latest.get(o.key)===o.revision
     const rows=orders.map(o=>({...o,current:currentOrder(o)}))
-    const proposals=c.proposals.filter(p=>p.turnId===t.id).map(p=>{
-      const order=c.orders.find(o=>o.id===p.orderId)
+    const proposals=(proposalsByTurn.get(t.id)||[]).map(p=>{
+      const order=ordersById.get(p.orderId)
       return {...p,order,current:order && currentOrder(order)}
     })
-    const events=t.events.map(e=>({...e,title:project.threads.find(v=>v.id===e.threadId)?.title}))
+    const events=t.events.map(e=>({...e,title:titles.get(e.threadId)}))
     const showText=t.status==='completed' || t.status==='running' && t.partial
     if(showText) changes.push({...base,id:'answer-'+t.id,kind:'reply',text:t.output||t.partial,createdAt:t.updated})
     const data={status:t.status,stopping:t.stopping,origin:t.origin,error:t.error,current,orders:rows,events,proposals,
-      model:t.model,provider:t.provider,traces:t.traces}
+      model:t.model,provider:t.provider,traces:t.traces,retryOf:t.retryOf,retriedBy:t.retriedBy}
     changes.push({...base,id:'turn-'+t.id,kind:'coordination',text:'协调记录',createdAt:t.updated,detail:data})
   }
   project.messages=[...project.messages,...changes].sort((a,b)=>a.createdAt-b.createdAt)
@@ -142,14 +147,15 @@ export function coordinationEntry(m,project) {
   const t=m.detail
   const suggestions=t.orders.filter(r=>r.current && r.status==='suggested')
   const waiting=t.status==='queued',active=t.status==='running'
-  const label=t.origin==='reports'?'汇总成员回报':'Coordinator'
+  const label=t.retryOf?'重新汇总':t.origin==='reports'?'汇总成员回报':'Coordinator'
   const state=t.status==='completed'?'':t.stopping?'停止中':active?'正在处理':stateOf(t)
   const op=waiting?'撤回':'停止'
   article.innerHTML=`<div class="lead-info">
     ${state?`<span role="status" data-status="${html(t.status)}">${label} · ${state}</span>`:''}
     ${t.current && !t.stopping && (waiting||active)?control('stop',op,m.turnId):''}
     ${t.error?`<span class="lead-warning">${html(t.error.message)}</span>`:''}
-    ${t.current && t.origin==='user' && ['failed','cancelled','unknown'].includes(t.status)?control('retryTurn','重新提问',m.turnId):''}
+    ${t.retriedBy?'<span>已安排重新汇总</span>':''}
+    ${t.current && !t.retriedBy && ['failed','cancelled','unknown'].includes(t.status)?control('retryTurn',t.origin==='reports'?'重新汇总':'重新提问',m.turnId):''}
     ${t.events.length?`<span>依据</span> ${t.events.map(e=>evidence(project,e)).join('')}`:''}
     ${trace(t)}
     </div>
@@ -184,8 +190,14 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
   if(action==='history') return history()
   if(action==='resume') return send('resume',{})
   if(action==='stop') return send('stop',{id})
-  if(action==='retryTurn') return dialog('重新提问','<p>会发起新一轮模型请求。已派出的任务会保留，请先核对结果，避免重复执行。</p>','重新提问',()=>send('retryTurn',{id,confirm:true}))
   const c=project.coordination
+  if(action==='retryTurn') {
+    const report=c.turns.find(t=>t.id===id)?.origin==='reports'
+    const title=report?'重新汇总':'重新提问'
+    const note=report?'会将这批回报按当前权限重新交给主模型汇总，可能消耗额度。成员不会重做任务。':
+      '会发起新一轮模型请求。已派出的任务会保留，请先核对结果，避免重复执行。'
+    return dialog(title,'<p>'+note+'</p>',title,()=>send('retryTurn',{id,confirm:true}))
+  }
   if(action==='dismiss') return send('dismiss',{id,orderId:c.proposals.find(p=>p.id===id)?.orderId})
   const r=c.orders.find(v=>v.id===id)
   if(action==='approve' || action==='all') {

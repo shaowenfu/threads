@@ -51,7 +51,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     try {
       const result=await coordinate({
         ...data.context(lead,row),profileId:lead.profileId,model:lead.model,effort:lead.effort,
-        conversationId:lead.conversation,provider,signal:task.stop.signal,
+        conversationId:lead.conversation,provider,signal:task.stop.signal,agents:lead.agents,
         trace:t=>{if(valid()) data.trace(row.id,t)},
         execute:commands=>{
           if(!valid() || task.stop.signal.aborted || provider.sessionSignal?.aborted) return []
@@ -162,8 +162,9 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       }
       if(p.type==='retryTurn') {
         const row=data.current(id)
-        if(!row || row.conversation!==lead.conversation || row.origin!=='user' ||
+        if(!row || row.conversation!==lead.conversation || row.projectId!==project ||
           !['unknown','failed','cancelled'].includes(row.status) || p.confirm!==true) return conflict('请先检查已发任务，再主动重试。')
+        if(row.origin==='reports') return data.retryReports(lead,row.id)
         return data.enqueue(lead,row.input)
       }
       if(p.type==='dismiss') return orders.decideProposal(lead,id,readId(p.orderId,'原任务编号'),'dismissed')

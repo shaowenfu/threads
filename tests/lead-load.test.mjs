@@ -3,11 +3,13 @@ import {randomUUID} from 'node:crypto'
 import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {DatabaseSync} from 'node:sqlite'
 import {test} from 'node:test'
 import {setTimeout as wait} from 'node:timers/promises'
 import {createCliRunner} from '../apps/web/src/cli-tasks.ts'
 import {createLeadRuntime} from '../apps/web/src/lead-runtime.ts'
 import {openWorkbench} from '../apps/web/src/workbench-store.ts'
+import {parseCommand} from '../packages/coordinator/src/commands.ts'
 
 const agents=['codex-cli','agy-cli','claude-cli']
 const model='test',provider='codex-subscription'
@@ -55,7 +57,7 @@ async function fixture(t) {
   const store=openWorkbench(home)
   const marks=observeOrders(t,store.lead.orders)
   const projectId=store.state().projects[0].id
-  const profileId=randomUUID()
+  const profileId=randomUUID(),otherProfile=randomUUID()
   const launches=[],running=new Set(),peak={project:0,agent:0,model:0,session:0,lead:0}
   const batches=new Map(),gates=new Map(),users=[],reports=[],sizes=[],lookup={}
   let runtime,leadCalls=0
@@ -65,9 +67,9 @@ async function fixture(t) {
     if(identify) identify(task.resume?task.sessionId:randomUUID())
     progress('agent','Synthetic member ready')
     const gate=Promise.withResolvers()
-    const run={agent,task,startedAt,release:()=>{
+    const run={agent,task,startedAt,release:reply=>{
       run.releasedAt??=performance.now()
-      gate.resolve('Evidence for '+task.messageId)
+      gate.resolve(typeof reply==='string'?reply:'Evidence for '+task.messageId)
     }}
     launches.push(run)
     running.add(run)
@@ -95,7 +97,7 @@ async function fixture(t) {
           users.push(label)
           if(gates.has(label)) await gates.get(label).promise
           if(label.startsWith('history-')) text='s'.repeat(40000)
-          if(label==='find-oldest') {
+          if(label==='inspect-task') {
             lookup.snapshot=turn.messages.at(-2).text
             lookup.callId=randomUUID()
           }
@@ -108,8 +110,8 @@ async function fixture(t) {
           lookup.result=JSON.parse(last.output)
         }
         const toolCalls=jobs.map(spec=>({name:'dispatch',callId:randomUUID(),arguments:JSON.stringify(spec)}))
-        if(last.role==='user' && last.text==='find-oldest') {
-          toolCalls.push({name:'inspect',callId:lookup.callId,arguments:JSON.stringify({key:'review-0'})})
+        if(last.role==='user' && last.text==='inspect-task') {
+          toolCalls.push({name:'inspect',callId:lookup.callId,arguments:JSON.stringify(lookup.args)})
         }
         yield {type:'completed',responseId:randomUUID(),actualModel:model,continuation:{},toolCalls,
           text:toolCalls.length?'':text,opaqueCharacters:JSON.stringify(toolCalls).length}
@@ -117,8 +119,10 @@ async function fixture(t) {
     },
   }
   const accounts={
-    state:()=>({accounts:[{provider,profileId,status:'ready',canInfer:true,models:[{id:model,label:model}]}]}),
-    provider:(id,profile)=>id===provider && profile===profileId?fakeProvider:undefined,
+    state:()=>({accounts:[profileId,otherProfile].map(profileId=>({
+      provider,profileId,status:'ready',canInfer:true,models:[{id:model,label:model}]
+    }))}),
+    provider:(id,profile)=>id===provider && [profileId,otherProfile].includes(profile)?fakeProvider:undefined,
   }
   runtime=createLeadRuntime(store,cli,accounts,changed)
   t.after(async()=>{
@@ -145,7 +149,9 @@ async function fixture(t) {
     }
     return state
   }
-  const send=(text,requestId=randomUUID())=>runtime.action({type:'send',projectId,version:1,requestId,text})
+  const lead=()=>store.lead.get(projectId)
+  const act=(type,fields)=>runtime.action({type,projectId,version:lead().version,requestId:randomUUID(),...fields})
+  const send=(text,requestId=randomUUID())=>act('send',{requestId,text})
   async function until(label,condition) {
     const limit=performance.now()+10000
     for(;;) {
@@ -160,7 +166,16 @@ async function fixture(t) {
     }
   }
   const inspect=(scope,before)=>store.lead.orders.inspect(store.lead.get(projectId),undefined,undefined,scope,before)
-  return {runtime,projectId,send,until,view,launches,running,peak,batches,gates,users,reports,sizes,marks,lookup,inspect}
+  async function query(args) {
+    lookup.args=args
+    lookup.result=undefined
+    const receipt=await send('inspect-task')
+    await until('inspect task',({turns})=>turns.find(t=>t.id===receipt.id)?.status==='completed')
+    return lookup.result
+  }
+  const read=(args,identity=lead())=>store.lead.orders.inspect(identity,args.key,undefined,undefined,undefined,args.field,args.offset)
+  return {runtime,projectId,send,until,view,launches,running,peak,batches,gates,users,reports,sizes,marks,lookup,inspect,
+    act,lead,read,query,home,otherProfile}
 }
 
 function metrics(f,orders,waiting) {
@@ -274,8 +289,7 @@ test('36 auto reviews enforce project, agent and model limits and group ordered 
 
   // The bounded snapshot no longer lists the earliest key. Exercise the
   // actual model tool loop after timing to check retrieval by its stable key.
-  const query=await f.send('find-oldest')
-  await f.until('oldest delivery lookup',({turns})=>turns.find(t=>t.id===query.id)?.status==='completed')
+  await f.query({key:'review-0'})
   assert.ok(!f.lookup.snapshot.includes('review-0'))
   assert.equal(f.lookup.result.key,'review-0')
   assert.equal(f.lookup.result.excerpt,'Evidence for '+orders.find(o=>o.key==='review-0').messageId)
@@ -324,4 +338,107 @@ test('two queued assignments for a busy member resume the same session in order'
     turns.flatMap(r=>r.events).length===3 && turns.every(r=>r.status==='completed'))
   assert.equal(new Set(f.launches.map(r=>r.task.sessionId)).size,1)
   assert.equal(f.peak.session,1)
+})
+
+test('inspect pages reconstruct only the current assignment and its reply through the model loop',async t=>{
+  const f=await fixture(t)
+  const key='long'
+  const fields={goal:'\u0001🧪'.repeat(1300),scope:'样本'.repeat(900),
+    deliverable:'清单'.repeat(550),acceptance:'核验'.repeat(720)}
+  const report='界🧪"\n\\\u0002'.repeat(2400)
+  f.batches.set('start',[job(key,'codex-cli',fields)])
+  await f.send('start')
+  await f.until('first launch',()=>f.launches.length===1)
+  assert.ok(!(await f.query({key,field:'report'})).text)
+  f.launches[0].release(report)
+  const received=()=>f.until('answer',({orders,turns})=>orders.at(-1).status==='review' && turns.every(r=>r.status==='completed'))
+  await received()
+  const summary=await f.query({key})
+  assert.deepEqual(summary.truncatedFields,['goal','acceptance','report'])
+  assert.ok(fields.goal.startsWith(summary.goal) && report.startsWith(summary.excerpt))
+  assert.ok(JSON.stringify(summary).length<6000)
+  assert.ok(!Object.hasOwn(summary,'text'))
+  async function readAll(field,source,version=1) {
+    let offset=0,joined='',pages=0
+    for(;;) {
+      const page=await f.query({key,field,offset})
+      assert.equal(page.offset,offset)
+      assert.equal(page.field,field)
+      assert.equal(page.version,version)
+      assert.equal(page.runId,f.view().orders.at(-1).messageId)
+      assert.ok(page.text.length>0 && page.text.isWellFormed())
+      assert.ok(JSON.stringify(page).length<6000)
+      joined+=page.text
+      pages++
+      if(!page.truncated) {
+        assert.equal(page.nextOffset,undefined)
+        break
+      }
+      offset+=Array.from(page.text).length
+      assert.equal(page.nextOffset,offset)
+      assert.ok(offset<Array.from(source).length)
+    }
+    assert.equal(joined,source)
+    return pages
+  }
+  for(const [field,value] of Object.entries(fields)) await readAll(field,value)
+  assert.ok(await readAll('report',report)>2)
+  const first=f.view().orders[0]
+  const revised='Revised only. '+'新要求🧪'.repeat(1900)
+  const ids={id:first.id,messageId:first.messageId}
+  f.act('revise',{...ids,taskVersion:1,text:revised})
+  assert.equal((await f.query({key,field:'report'})).status,'stale')
+  assert.equal((await f.query({key,field:'goal'})).status,'stale')
+  f.act('retry',{...ids,confirm:true,taskVersion:2,text:'Follow the revision.'})
+  await f.until('second launch',()=>f.launches.length===2)
+  f.launches[1].release('Fresh evidence')
+  await received()
+  assert.ok(await readAll('goal',revised,2)>1)
+  await readAll('report','Fresh evidence',2)
+  const updated=await f.query({key})
+  assert.equal(updated.revised,true)
+  assert.equal(updated.acceptance,undefined)
+  assert.equal((await f.query({key,field:'acceptance'})).status,'unavailable')
+  assert.equal(f.launches.length,2)
+})
+
+test('field reads reject ambiguous selectors, invalid cursors and expired grants',async t=>{
+  const f=await fixture(t)
+  const key='isolated',args={key,field:'report'}
+  const parse=params=>parseCommand({name:'inspect',callId:'inspect',arguments:JSON.stringify(params)},true)
+  const invalid=err=>err.detail?.code==='invalid_tool'
+  assert.deepEqual(parse({...args,offset:0}),{type:'inspect',...args,offset:0})
+  for(const params of [{field:'goal'},{key,offset:1},{key,field:'title'},{...args,before:'x'},
+    {...args,scope:'members'},...[-1,1.5,'1',null,2**53].map(offset=>({...args,offset}))]) {
+    assert.throws(()=>parse(params),invalid)
+  }
+  f.batches.set('start',[job(key,'codex-cli')])
+  await f.send('start')
+  await f.until('launch',()=>f.launches.length===1)
+  f.launches[0].release('Private test evidence')
+  await f.until('answer',({orders,turns})=>orders[0].status==='review' && turns.every(r=>r.status==='completed'))
+  const lead=f.lead(),row=f.view().orders[0]
+  assert.equal(f.read(args).text,'Private test evidence')
+  assert.throws(()=>f.read({...args,offset:999}),invalid)
+  for(const change of [{owner:randomUUID()},{projectId:randomUUID()},{profileId:f.otherProfile},{active:false}]) {
+    assert.ok(!f.read(args,{...lead,...change}).text)
+  }
+  const configure=change=>f.act('configure',{expectedOwner:lead.owner,consent:true,config:{...lead,...change}})
+  configure({agents:[]})
+  assert.equal((await f.query(args)).status,'withheld')
+  assert.ok(!f.read(args,lead).text)
+  configure({agents})
+  // Simulate a changed native binding in this temporary database only.
+  const copy=new DatabaseSync(join(f.home,'workbench.sqlite'))
+  try {
+    const bind=copy.prepare('UPDATE child_bindings SET session_id=? WHERE thread_id=?')
+    bind.run(randomUUID(),row.threadId)
+    assert.equal((await f.query(args)).status,'stale')
+    bind.run(f.launches[0].task.sessionId,row.threadId)
+  } finally {copy.close()}
+  f.act('review',{id:row.id,messageId:row.messageId,taskVersion:1,text:'Verified',verdict:'accept'})
+  const previous=f.lead()
+  configure({profileId:f.otherProfile})
+  assert.equal((await f.query(args)).status,'missing')
+  assert.ok(!f.read(args,previous).text)
 })

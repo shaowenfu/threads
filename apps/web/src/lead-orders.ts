@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
-import {assignmentText,type AgentId,type Assignment} from '../../../packages/coordinator/src/commands.ts'
+import {assignmentText,type AgentId,type Assignment,type InspectField} from '../../../packages/coordinator/src/commands.ts'
 import type {ToolBatch} from '../../../packages/coordinator/src/index.ts'
 import {ProviderError} from '../../../packages/adapters/src/model-provider.ts'
 import {settings} from './cli-tasks.ts'
@@ -114,7 +114,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     }
   }
   const poolFor=(lead:Lead)=>members(lead).filter(r=>r.status==='open' && lead.agents.includes(r.agent as AgentId))
-  function inspect(lead:Lead,key?:string,expectedId?:string,scope:'tasks'|'members'='tasks',before?:string) {
+  function inspect(lead:Lead,key?:string,expectedId?:string,scope:'tasks'|'members'='tasks',before?:string,
+      field?:InspectField,offset=0) {
     if(!key) {
       const rows=scope==='tasks'?latestOrders.all(lead.conversation).map(r=>summary(unpack(r))):poolFor(lead)
       const cursor=(row:Record<string,unknown>)=>String(scope==='tasks'?row.key:row.id)
@@ -127,18 +128,75 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       return {[scope]:page,total:rows.length,nextBefore:start+page.length<rows.length?cursor(page.at(-1)!):undefined}
     }
     const row=byKey(lead,key)
-    if(!row) return {key,status:'missing'}
+    if(!row || row.projectId!==lead.projectId || row.owner!==lead.owner) return {key,status:'missing'}
     if(expectedId && row.id!==expectedId) return {key,status:'superseded'}
-    const details=expectedId?{}:{goal:row.job.goal.slice(0,480),acceptance:row.job.acceptance.slice(0,300),
-      context:row.job.context,projectTest:row.job.projectTest}
-    if(!row.messageId || row.stale) return {...summary(row),...details}
-    const data=db.prepare(`SELECT substr(m.text,1,1500) AS excerpt,
+    if(row.stale) return field?{key,status:'stale'}:summary(row)
+    if(!lead.agents.includes(row.job.agent) || (row.job.context && !lead.shareMembers)) {
+      return field?{key,status:'withheld'}:summary(row)
+    }
+    if(field && (!lead.active || !row.confirmed || !row.messageId || !db.prepare(`SELECT 1 FROM lead_settings s
+      JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
+      LEFT JOIN project_modes pm ON pm.project_id=s.project_id
+      WHERE pm.mode IS NOT 'work' AND s.project_id=? AND s.owner=? AND s.conversation=? AND s.version=?
+      AND json_extract(s.config,'$.profileId')=? AND json_extract(s.config,'$.provider')=?`)
+      .get(lead.projectId,lead.owner,lead.conversation,lead.version,lead.profileId,lead.provider))) {
+      return {key,status:'withheld'}
+    }
+    // Only this dispatch's answer is eligible. Never substitute a later
+    // member chat or infer revised requirements from the original job.
+    const data=row.messageId?db.prepare(`SELECT
+        CASE WHEN ? THEN m.text ELSE substr(m.text,1,1501) END AS report,
+        CASE WHEN a.version>1 THEN q.text END AS revised,
         json_extract(e.verification,'$.status') AS verification, json_extract(e.usage,'$.model') AS model,
         json_extract(e.verification,'$.project.baseline.status') AS baselineTest,
         json_extract(e.verification,'$.project.candidate.status') AS candidateTest
-        FROM deliveries d LEFT JOIN messages m ON m.id=d.reply_id LEFT JOIN run_evidence e ON e.message_id=d.message_id
-        WHERE d.message_id=?`).get(row.messageId)
-    return {...summary(row),...details,...data}
+        FROM deliveries d JOIN task_attempts a ON a.message_id=d.message_id
+        JOIN project_tasks p ON p.id=a.task_id AND p.attempt=a.attempt AND p.version=a.version
+        JOIN task_requirements q ON q.task_id=p.id AND q.version=p.version
+        LEFT JOIN messages m ON m.id=d.reply_id AND d.delivery='answered' AND m.project_id=p.project_id AND m.thread_id=p.thread_id
+        LEFT JOIN run_evidence e ON e.message_id=d.message_id
+        WHERE d.message_id=? AND p.project_id=? AND p.coordinator_id=? AND p.thread_id=?`)
+      .get(field==='report'?1:0,row.messageId,lead.projectId,lead.owner,row.threadId):undefined
+    if((row.messageId && !data) || (!row.messageId && row.retry?.taskId)) return field?{key,status:'withheld'}:summary(row)
+    const {report,revised,...evidence}=data??{}
+    const amended=typeof revised==='string'
+    const goal=amended?revised:row.job.goal
+    if(field) {
+      const source=field==='report'?report:field==='goal'?goal:amended?undefined:row.job[field]
+      if(typeof source!=='string') return {key,status:'unavailable',revised:amended}
+      const head={key,field,offset,status:status(row),version:row.version,attempt:row.attempt,runId:row.messageId,revised:amended}
+      // Reserve the entire JSON envelope including the longest possible
+      // cursor, then count escaped code points. Never slice a surrogate pair.
+      let room=5999-JSON.stringify({...head,text:'',truncated:false,nextOffset:source.length}).length
+      let at=0,text=''
+      for(const point of source) {
+        if(at<offset) {at++;continue}
+        room-=JSON.stringify(point).length-2
+        if(room<0) return {...head,text,truncated:true,nextOffset:at}
+        text+=point
+        at++
+      }
+      if(!text) invalid()
+      return {...head,text,truncated:false}
+    }
+    const base={...summary(row),...evidence,...(expectedId?{}:{context:row.job.context,projectTest:row.job.projectTest})}
+    const truncatedFields:InspectField[]=[]
+    let remaining=5800-JSON.stringify(base).length
+    const excerpt=(name:InspectField,value:string,limit:number)=>{
+      let text=''
+      for(const point of value) {
+        const cost=JSON.stringify(point).length-2
+        if(!limit-- || cost>remaining) {truncatedFields.push(name);break}
+        text+=point
+        remaining-=cost
+      }
+      return text
+    }
+    const details=expectedId?{}:{goal:excerpt('goal',goal,480),
+      ...(amended?{revised:true}:{acceptance:excerpt('acceptance',row.job.acceptance,300)})}
+    return {...base,...details,
+      ...(typeof report==='string'?{excerpt:excerpt('report',report,1500)}:{}),
+      ...(truncatedFields.length?{truncatedFields}:{})}
   }
   function execute(lead:Lead,turn:string,batch:ToolBatch) {
     return tx(()=>{
@@ -166,7 +224,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       }
       for(const key of pending.keys()) visit(key,new Set())
       const result=batch.map(({command:c})=>{
-        if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before)
+        if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before,c.field,c.offset)
         if(c.type==='dispatch') {
           const job=c.job
           const row=byKey(lead,job.key)??create(lead,turn,job,lead.policy==='auto' && job.mode==='review' && !job.context)

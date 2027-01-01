@@ -119,14 +119,15 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
   // Lightweight reports are grouped only across adjacent receipts. A user
   // input first flushes older receipts and always creates a sequence boundary.
   function collect(lead:Lead) {
-    const tail=db.prepare('SELECT id,origin,status FROM lead_turns WHERE conversation=? ORDER BY seq DESC LIMIT 1')
+    const tail=db.prepare(`SELECT id,origin,status,EXISTS(SELECT 1 FROM lead_report_retries WHERE turn_id=id) AS replay
+      FROM lead_turns WHERE conversation=? ORDER BY seq DESC LIMIT 1`)
     const count=db.prepare('SELECT count(*) AS n FROM lead_inbox WHERE turn_id=?')
     const attach=db.prepare('UPDATE lead_inbox SET turn_id=? WHERE seq=? AND turn_id IS NULL')
     const queued=db.prepare("SELECT seq,created FROM lead_inbox WHERE conversation=? AND turn_id IS NULL AND kind<>'local' ORDER BY seq LIMIT 120")
     let changed=false
     for(const e of queued.all(lead.conversation)) {
       const last=tail.get(lead.conversation)
-      let id=last?.origin==='reports' && last.status==='queued' && Number(count.get(last.id)?.n)<6?String(last.id):null
+      let id=last?.origin==='reports' && !last.replay && last.status==='queued' && Number(count.get(last.id)?.n)<6?String(last.id):null
       if(!id && backlog(lead.projectId)>=48) break
       id??=record(lead,'reports',null,Number(e.created))
       attach.run(id,e.seq)
@@ -141,10 +142,23 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     db.prepare(`INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,created)
       VALUES (?,?,?,?,?,?)`).run(messageId,lead.projectId,lead.conversation,messageId,lead.shareReports?'notice':'local',Date.now())
   }
-  function enqueue(lead:Lead,text:string) {
+  function reserve(lead:Lead) {
     collect(lead)
     if(backlog(lead.projectId)>=48 || unclaimed.get(lead.projectId)) return conflict('主会话积压较多，请先处理队列或撤回未发送内容。')
+  }
+  function enqueue(lead:Lead,text:string) {
+    reserve(lead)
     return {id:record(lead,'user',readText(text,'消息',32000))}
+  }
+  function retryReports(lead:Lead,previous:string) {
+    reserve(lead)
+    if(db.prepare('SELECT 1 FROM lead_report_retries WHERE previous_id=?').get(previous)) return conflict('这批回报已经重新排队，请查看后续记录。')
+    const source=String(db.prepare('SELECT source_id FROM lead_report_retries WHERE turn_id=?').get(previous)?.source_id??previous)
+    if(!db.prepare('SELECT 1 FROM lead_inbox WHERE turn_id=? AND conversation=? AND project_id=?')
+      .get(source,lead.conversation,lead.projectId)) return conflict('没有可重新汇总的回报。')
+    const id=record(lead,'reports',null)
+    db.prepare('INSERT INTO lead_report_retries VALUES (?,?,?)').run(id,previous,source)
+    return {id}
   }
 
   function events(turnId:string) {
@@ -152,7 +166,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
         i.created,coalesce(m.thread_id,r.thread_id) AS threadId,a.task_id AS taskId,a.version,a.attempt,o.task_key AS taskKey
       FROM lead_inbox i LEFT JOIN messages m ON m.id=i.message_id LEFT JOIN child_reports r ON r.message_id=i.message_id
       LEFT JOIN task_attempts a ON a.message_id=i.message_id LEFT JOIN lead_orders o ON o.id=i.order_id
-      WHERE i.turn_id=? ORDER BY i.seq`).all(turnId)
+      WHERE i.turn_id=coalesce((SELECT source_id FROM lead_report_retries WHERE turn_id=?),?) ORDER BY i.seq`).all(turnId,turnId)
   }
   function reports(lead:Lead,turnId:string) {
     return events(turnId).map(event=>{
@@ -169,7 +183,10 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
   const current=(id:string)=>turnById.get(id) as LeadTurn|undefined
   function timeline(project:string) {
     const traces=db.prepare('SELECT trace FROM lead_calls WHERE turn_id=? ORDER BY rowid')
-    const entries=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE project_id=? ORDER BY seq').all(project) as LeadTurn[]
+    const entries=db.prepare(`SELECT ${turnFields},
+      (SELECT previous_id FROM lead_report_retries WHERE turn_id=lead_turns.id) AS retryOf,
+      (SELECT turn_id FROM lead_report_retries WHERE previous_id=lead_turns.id) AS retriedBy
+      FROM lead_turns WHERE project_id=? ORDER BY seq`).all(project) as LeadTurn[]
     return entries.map(row=>({...row,error:row.error?JSON.parse(row.error) as ModelFailure:null,
       traces:traces.all(row.id).map(t=>JSON.parse(String(t.trace)) as ExchangeTrace),
       events:row.origin==='reports'?events(row.id):[]}))
@@ -189,7 +206,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     })
   }
   return {
-    get,list,busy,orders,current,receive,enqueue,configure,finish,
+    get,list,busy,orders,current,receive,enqueue,retryReports,configure,finish,
     pause:(conversation:string)=>db.prepare('SELECT reason FROM lead_pauses WHERE conversation=?').get(conversation)?.reason as string|undefined,
     resume:(conversation:string)=>db.prepare('DELETE FROM lead_pauses WHERE conversation=?').run(conversation),
     transact(requestId:string,raw:Input,fn:()=>object) {

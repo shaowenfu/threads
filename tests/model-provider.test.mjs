@@ -229,6 +229,33 @@ const textDelta=delta=>({type:'response.output_text.delta',delta})
 const summaryDelta=delta=>({type:'response.reasoning_summary_text.delta',delta})
 const newSignal=()=>new AbortController().signal
 
+test('Responses completes mixed text and refusal streams and refusal-only streams',async()=>{
+  const itemId='item_refusal'
+  const plain='已核对。', refusal='无法提供额外内容。'
+  const refusalDelta=(delta,content_index)=>({type:'response.refusal.delta',output_index:0,item_id:itemId,content_index,delta})
+  const terminal=(content)=>complete([{id:itemId,type:'message',status:'completed',role:'assistant',content}])
+  const refused={type:'refusal',refusal}
+  const mixed=terminal([{type:'output_text',text:plain,annotations:[]},refused])
+  const mixedDeltas=[{...textDelta(plain),output_index:0,item_id:itemId,content_index:0},
+    refusalDelta('无法提供',1),refusalDelta('额外内容。',1)]
+  const {service,send}=fixture([
+    stream([...mixedDeltas,mixed],true),
+    stream([refusalDelta(refusal,0),terminal([refused])],true),
+    stream([mixedDeltas[0],refusalDelta('与终态不一致。',1),mixed]),
+  ])
+  await service.listModels('profile')
+  for(const text of [plain+refusal,refusal]) {
+    const events=await send()
+    assert.equal(events.filter(event=>event.type==='text_delta').map(event=>event.text).join(''),text)
+    assert.equal(events.at(-1).type,'completed')
+    assert.equal(events.at(-1).text,text)
+    assert.deepEqual(events.at(-1).toolCalls,[])
+  }
+  const mismatch=(await send()).at(-1)
+  assert.equal(mismatch.type,'failed')
+  assert.equal(mismatch.error.code,'protocol_error')
+})
+
 test('streaming withholds split credential echoes from public text and summaries',async()=>{
   const first=echoedKey.slice(0,12), last=echoedKey.slice(12)
   for (const frames of [
@@ -236,6 +263,7 @@ test('streaming withholds split credential echoes from public text and summaries
     [textDelta('Safe '+first),summaryDelta('Unrelated'),textDelta(last)],
     [summaryDelta('Safe '+first),summaryDelta(last),complete()],
     [textDelta('Safe '+first),summaryDelta(last)],
+    [textDelta('Safe '+first),{type:'response.refusal.delta',delta:last}],
   ]) {
     const events=[]
     await assert.rejects(async()=>{
