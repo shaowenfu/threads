@@ -5,6 +5,7 @@ import {dirname,join} from 'node:path'
 export type WorkspaceTest = {status:'pass'|'assertion'|'fail'|'unavailable';detail:string;exitCode?:number}
 
 const unavailable:WorkspaceTest={status:'unavailable',detail:'需要可用的 Linux 用户、网络及进程命名空间和 Bubblewrap。'}
+export const missingNpm='未找到可用的系统 npm，未运行项目测试。请在工作台所在环境安装开发工具。'
 const node='/runtime/node'
 const accepted='/project/.threads-acceptance.mjs'
 
@@ -73,15 +74,21 @@ export async function runWorkspaceTest(path:string,check:'acceptance'|'node'|'np
     sandbox.push('--ro-bind',acceptance,accepted)
     command.push(accepted)
   } else if (check==='npm') {
-    const npm=join(dirname(executable),'../lib/node_modules/npm')
-    if (await access(join(npm,'bin/npm-cli.js')).then(()=>true,()=>false)) {
+    // The portable desktop contains Node and SQLite. Allow the bundled
+    // interpreter's sibling or OS installations, never an npm from the project.
+    const roots=[join(dirname(executable),'../lib/node_modules/npm'),'/usr/local/lib/node_modules/npm','/usr/lib/node_modules/npm']
+    let npm:string|undefined
+    for(const root of new Set(roots)) {
+      if(await access(join(root,'bin/npm-cli.js')).then(()=>true,()=>false)) { npm=root;break }
+    }
+    if (npm) {
       sandbox.push('--ro-bind',npm,'/runtime/npm','--symlink','/runtime/npm/bin/npm-cli.js','/runtime/bin/npm')
       command=[node,'/runtime/npm/bin/npm-cli.js','--offline','--ignore-scripts','--no-audit','--no-fund','test']
     } else if (await access('/usr/share/nodejs/npm/bin/npm-cli.js').then(()=>true,()=>false)) {
       sandbox.push('--ro-bind','/usr/share/nodejs','/usr/share/nodejs','--symlink','/usr/share/nodejs/npm/bin/npm-cli.js','/runtime/bin/npm')
       command=[node,'/usr/share/nodejs/npm/bin/npm-cli.js','--offline','--ignore-scripts','--no-audit','--no-fund','test']
     } else {
-      return {status:'fail',detail:'找不到本机 npm 测试运行时。'}
+      return {status:'unavailable',detail:missingNpm}
     }
   }
   // A full project suite can take longer than a focused acceptance script.

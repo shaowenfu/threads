@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
+import {existsSync, mkdtempSync, rmSync, statSync} from 'node:fs'
+import {createServer} from 'node:net'
+import {join, resolve} from 'node:path'
+import {setTimeout as delay} from 'node:timers/promises'
+import {probe, workbenchOrigin} from '../apps/desktop/src/workbench.mjs'
+
+assert.ok(process.env.DISPLAY, 'Run under Xvfb or a graphical Linux session.')
+const executable = resolve(import.meta.dirname, '../apps/desktop/dist/Threads-linux-x64/Threads')
+const server = createServer().listen(0, '127.0.0.1')
+await once(server, 'listening')
+const port = String(server.address().port)
+const origin = workbenchOrigin(port)
+server.close()
+await once(server, 'close')
+
+// Drive the packaged renderer over private pipes. No TCP debugging port,
+// production profile, native account, project directory or real executor.
+async function run(home, check) {
+  const proc = spawn(executable, [
+    '--remote-debugging-pipe', '--disable-gpu'
+  ], {
+    env: {
+      PATH: '/usr/bin:/bin', DISPLAY: process.env.DISPLAY, XAUTHORITY: process.env.XAUTHORITY,
+      DBUS_SESSION_BUS_ADDRESS: 'disabled:', NO_AT_BRIDGE: '1', HOME: home, XDG_CONFIG_HOME: join(home, 'config'), XDG_CACHE_HOME: join(home, 'cache'),
+      TMPDIR: '/proc/self/cwd', THREADS_HOME: home, THREADS_DESKTOP_PORT: port
+    },
+    cwd: home, stdio: ['ignore', 'inherit', 'inherit', 'pipe', 'pipe']
+  })
+  const exit = once(proc, 'exit')
+  for (const pipe of proc.stdio.slice(3)) pipe.on('error', () => {})
+  let input = '', serial = 0, sessionId
+  const pending = new Map()
+  proc.stdio[4].setEncoding('utf8').on('data', data => {
+    input += data
+    const messages = input.split('\0')
+    input = messages.pop()
+    for (const message of messages) {
+      const reply = JSON.parse(message)
+      pending.get(reply.id)?.(reply)
+      pending.delete(reply.id)
+    }
+  })
+  function call(method, params, target) {
+    const id = ++serial
+    const reply = new Promise(resolve => pending.set(id, resolve))
+    proc.stdio[3].write(JSON.stringify({id, method, params, sessionId: target}) + '\0')
+    return Promise.race([reply, exit]).then(({result, error}) => {
+      if (!result || error) throw Error('Packaged app failed at ' + method + ': ' + JSON.stringify(error))
+      return result
+    })
+  }
+  const timer = setTimeout(() => proc.kill('SIGKILL'), 30000)
+  async function evaluate(expression, userGesture = false) {
+    const {result, exceptionDetails} = await call('Runtime.evaluate', {expression, userGesture, awaitPromise: true, returnByValue: true}, sessionId)
+    assert.equal(exceptionDetails, undefined)
+    return result.value
+  }
+  try {
+    for (let i = 0; i < 150; i++) {
+      await delay(100)
+      const {targetInfos} = await call('Target.getTargets')
+      const page = targetInfos.find(target => target.type === 'page' && target.url === origin + '/')
+      if (!page) continue
+      sessionId ??= (await call('Target.attachToTarget', {targetId: page.targetId, flatten: true})).sessionId
+      if (await evaluate('!!document.querySelector("#projects button")')) break
+    }
+    assert.ok(sessionId, 'Workbench page did not load')
+    assert.equal(await evaluate('!!document.querySelector("#projects button")'), true)
+    assert.equal(await evaluate('document.querySelectorAll(".splitter").length'), 2)
+    assert.equal(await evaluate('typeof process + ":" + typeof require'), 'undefined:undefined')
+    assert.equal(await evaluate('window.open("https://example.invalid") === null'), true)
+    await evaluate('location.href = "/api/state"')
+    await delay(100)
+    assert.equal(await evaluate('location.href'), origin + '/')
+    assert.equal(await evaluate('typeof marked + ":" + typeof DOMPurify + ":" + typeof hljs + ":" + typeof katex'),
+      'object:function:object:object')
+    if (process.argv.includes('--check-clipboard')) {
+      await call('Page.bringToFront', {}, sessionId)
+      await evaluate('navigator.clipboard.writeText("Desktop copy fixture")', true)
+      assert.equal(await evaluate('navigator.clipboard.readText().then(() => false, () => true)'), true)
+    }
+    await check(evaluate)
+    proc.stdio[3].write(JSON.stringify({id: ++serial, method: 'Page.close', sessionId}) + '\0')
+    assert.deepEqual(await exit, [0, null])
+  } finally {
+    clearTimeout(timer)
+    if (proc.exitCode === null && !proc.signalCode) proc.kill('SIGKILL')
+  }
+}
+
+async function waitUntilFree() {
+  // WSL may briefly reset connections to a just-closed forwarded port.
+  for (let i = 0; i < 20; i++) {
+    if (await probe(origin) === 'absent') return
+    await delay(100)
+  }
+  assert.fail('Test port is still occupied')
+}
+
+const home = mkdtempSync(resolve('.d'))
+const second = mkdtempSync(resolve('.d'))
+const db = join(home, 'workbench.sqlite')
+try {
+  await waitUntilFree()
+  await run(home, async evaluate => {
+    assert.equal(statSync(db).mode & 0o777, 0o600)
+    assert.equal(await evaluate('document.querySelector("#projects").innerText.includes("Threads")'), true)
+    const action = body => evaluate(`fetch('/api/action', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({...(${JSON.stringify(body)}), requestId: crypto.randomUUID()})
+    }).then(response => response.json())`)
+    const {id: projectId} = await action({type: 'createProject', name: 'Desktop fixture'})
+    assert.ok(projectId)
+    await run(second, async inspect => {
+      assert.equal(await inspect('document.querySelector("#projects").innerText.includes("Desktop fixture")'), true)
+      assert.equal(existsSync(join(second, 'workbench.sqlite')), false)
+    })
+    assert.equal(await probe(origin), 'ready')
+    assert.ok((await action({type: 'message', projectId, threadId: null, text: 'Saved before close'})).id)
+  })
+  await waitUntilFree()
+  const store = new DatabaseSync(db, {readOnly: true})
+  try {
+    assert.equal(store.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+    assert.equal(store.prepare('SELECT COUNT(*) AS count FROM messages WHERE text = ?').get('Saved before close').count, 1)
+  } finally {
+    store.close()
+  }
+  await run(home, async evaluate => {
+    assert.equal(await evaluate('document.querySelector("#projects").innerText.includes("Desktop fixture")'), true)
+  })
+  await waitUntilFree()
+  console.log('Desktop renderer, isolation, workbench reuse, SQLite restart and shutdown passed.')
+} finally {
+  for (const path of [home, second]) rmSync(path, {recursive: true, force: true})
+}

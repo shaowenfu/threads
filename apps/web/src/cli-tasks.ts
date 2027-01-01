@@ -487,6 +487,7 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     }
     try {
       const blocks=new Map<string,Activity['steps'][number]>()
+      const deltas=new WeakSet<Activity['steps'][number]>()
       const progress:Parameters<RunClaude>[1]=(kind,text,block,replace,complete)=>{
         if (!active.has(task.messageId) || current.cancelling) return
         if (kind==='agent' && !isAgy && !isCodex) confirmed = true
@@ -494,15 +495,16 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
         const last = steps.at(-1)
         if (kind==='commentary') {
           if(question) return
-          // Older adapters emit contiguous Claude text deltas without a block ID.
+          // Older Claude and Antigravity adapters emit contiguous text deltas without a block ID.
           // Codex sends complete, independent progress messages.
           const existing=block ? blocks.get(block)
-            : !isCodex && !isAgy && last?.kind==='commentary' && !('body' in last) ? last : undefined
+            : last && deltas.has(last) ? last : undefined
           const step=existing ?? {kind,text,at:Date.now()}
           if (existing) step.text=replace ? text : step.text+text
           else {
             steps.push(step)
             if(block) blocks.set(block,step)
+            else if(!isCodex) deltas.add(step)
           }
           // Save only complete public blocks. A partial credential or tag
           // can look like ordinary text until its remaining tokens arrive.

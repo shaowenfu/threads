@@ -2,7 +2,9 @@
 
 [简体中文](README.zh-CN.md) · [Project structure](docs/structure.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
-Threads aims to let people and AI sessions communicate across coding tools. Each conversation needs its own identity, even when several run in the same app.
+Threads brings the project-level Coordinator experience to local coding agents. Give the Coordinator a goal, keep talking while independent members work, and inspect the evidence in their own conversations.
+
+**[Desktop preview](docs/desktop.zh-CN.md)** · Linux x64 includes Node 24 and the SQLite workbench. Windows x64 connects to an existing WSL workbench on port 4317. Use [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) to inspect builds. Preview archives are unsigned. Verify the matching SHA-256 checksum and keep the entire extracted directory together.
 
 ## Local workbench
 

@@ -2,7 +2,9 @@
 
 [English](README.md) · [项目结构](docs/structure.md) · [贡献指南](CONTRIBUTING.md) · [许可证](LICENSE)
 
-Threads 希望让人和不同编程工具里的 AI 会话互相通信。即使在同一个软件里，每个会话也需要自己的身份。
+Threads 希望把 Claude Code Projects 的 Project Coordinator 体验带给不同的本地编程工具。告诉主会话你的目标，多位成员各自工作时，你仍能继续交流，也能进入成员会话查看依据。
+
+**[桌面预览](docs/desktop.zh-CN.md)** · Linux x64 内置 Node 24 和 SQLite 工作台。Windows x64 连接已运行的 WSL 工作台，默认端口 4317。可在 [Actions](https://github.com/shaowenfu/threads/actions/workflows/desktop.yml) 查看构建。预览包尚未签名，请核对 SHA-256 并保留完整解压目录。
 
 ## 本地工作台
 

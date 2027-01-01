@@ -4,7 +4,7 @@ import {constants} from 'node:fs'
 import {cp,lstat,mkdir,mkdtemp,open,readlink,readdir,realpath,rename,rm,symlink,writeFile} from 'node:fs/promises'
 import {dirname,isAbsolute,join,normalize,relative,resolve} from 'node:path'
 import {researchCitations} from './research-citations.ts'
-import {runWorkspaceTest,type WorkspaceTest} from './task-workspace-test.ts'
+import {missingNpm,runWorkspaceTest,type WorkspaceTest} from './task-workspace-test.ts'
 
 export type TaskWorkspace = {path:string;base:string;root:string;seal:string;research?:true}
 export type WorkspaceOptions = {research?:true;researchBase?:string;acceptanceScript?:string;projectTest?:'node'|'npm'}
@@ -463,7 +463,7 @@ export async function verifyWorkspace(task:TaskWorkspace):Promise<WorkspaceVerif
       result.project={baseline:before,candidate:after}
     }
     if ([result.baseline,result.candidate,result.project?.candidate].some(test=>test?.status==='unavailable')) {
-      result.reason='无法建立可靠的本地验收隔离。'
+      result.reason=result.project?.baseline.detail===missingNpm ? missingNpm : '无法建立可靠的本地验收隔离。'
     } else if ((result.candidate && result.candidate.status!=='pass') || (result.project && result.project.candidate.status!=='pass')) {
       result.status='failed'
       result.reason=projectBlockedOnBoth(result)
