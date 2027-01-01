@@ -78,7 +78,8 @@ export function openLeadSetup({project,onSaved}) {
         </section>
         <section aria-labelledby="lead-sharing-title">
           <h3 id="lead-sharing-title">发送范围</h3>
-          <p>所选模型会收到本次主对话、任务状态和相关成员回报摘录。工作台会在后台汇总已派发任务，可能使用额度。设置本身不会启动新任务。授权信息仅在本机使用，登录令牌不写入项目数据库。</p>
+          <p>所选模型会收到本次主对话、任务状态、要求和回报的摘录。后台汇总会使用模型额度。你与成员的单独对话留在成员会话中。登录令牌不写入项目数据库。</p>
+          <label class="lead-checkbox"><input type="checkbox" name="shareDetails">允许按需查阅本次协调中已派任务的完整要求和回报</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareMembers">纳入本项目原有 CLI 成员名单及已发布资料的名称和版本</label>
           <label class="lead-checkbox"><input type="checkbox" name="shareReports">纳入已绑定 Desktop 成员主动来信的摘录</label>
           <label class="lead-checkbox lead-consent"><input type="checkbox" name="consent">我同意发送上述内容，允许所选模型在后台处理已授权的回报</label>
@@ -92,7 +93,7 @@ export function openLeadSetup({project,onSaved}) {
     </form>`
   dialog.querySelector('.lead-project').textContent = project.name || ''
   const form = dialog.querySelector('form')
-  const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,consent} = form.elements
+  const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,shareDetails,consent} = form.elements
   const keyBox = dialog.querySelector('.lead-key')
   const keyField = keyBox.querySelector('input')
   const status = dialog.querySelector('.lead-account-status')
@@ -108,6 +109,7 @@ export function openLeadSetup({project,onSaved}) {
   maxParallel.value = lead?.maxParallel ?? 2
   shareMembers.checked = Boolean(lead?.shareMembers)
   shareReports.checked = Boolean(lead?.shareReports)
+  shareDetails.checked = Boolean(lead?.shareDetails)
   form.querySelectorAll('[name=agent]').forEach(input=>{input.checked = lead?.agents?.includes(input.value) ?? false})
   let selectedProfile = lead?.profileId ?? ''
   let selectedModel = lead?.model ?? ''
@@ -231,10 +233,13 @@ export function openLeadSetup({project,onSaved}) {
     void accountAction({type:'begin',...(profileId?{profileId}:{})},popup)
   }
 
+  const resetSharing = () => {
+    shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = false
+  }
   provider.onchange = () => {
     selectedProfile = selectedModel = ''
     selectedEffort = 'default'
-    consent.checked = false
+    resetSharing()
     keyBox.hidden = true
     keyField.value = ''
     error()
@@ -244,7 +249,7 @@ export function openLeadSetup({project,onSaved}) {
     selectedProfile = profile.value
     selectedModel = ''
     selectedEffort = 'default'
-    consent.checked = false
+    resetSharing()
     render()
   }
   model.onchange = () => {
@@ -254,6 +259,10 @@ export function openLeadSetup({project,onSaved}) {
   }
   effort.onchange = () => {selectedEffort = effort.value}
   consent.onchange = render
+  for(const control of permissions) if(control!==consent) control.addEventListener('change',()=>{
+    consent.checked=false
+    render()
+  })
   keyField.oninput = render
   keyField.onkeydown = event => { if (event.key==='Enter') event.preventDefault() }
   buttons.add.onclick = () => {
@@ -278,7 +287,7 @@ export function openLeadSetup({project,onSaved}) {
     const config = {provider:provider.value,profileId:selectedProfile,model:selectedModel,effort:effort.value,
       policy:policy.value,maxParallel:maxParallel.valueAsNumber,
       agents:Array.from(form.querySelectorAll('[name=agent]:checked'),input=>input.value),
-      shareReports:shareReports.checked,shareMembers:shareMembers.checked}
+      shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked}
     const signature = JSON.stringify(config)
     if (attempt?.signature!==signature) attempt = {signature,requestId:crypto.randomUUID()}
     busy = saving = true

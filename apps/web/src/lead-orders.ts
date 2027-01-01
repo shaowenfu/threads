@@ -134,11 +134,12 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     if(!lead.agents.includes(row.job.agent) || (row.job.context && !lead.shareMembers)) {
       return field?{key,status:'withheld'}:summary(row)
     }
-    if(field && (!lead.active || !row.confirmed || !row.messageId || !db.prepare(`SELECT 1 FROM lead_settings s
+    if(field && (!lead.shareDetails || !lead.active || !row.confirmed || !row.messageId || !db.prepare(`SELECT 1 FROM lead_settings s
       JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
       LEFT JOIN project_modes pm ON pm.project_id=s.project_id
       WHERE pm.mode IS NOT 'work' AND s.project_id=? AND s.owner=? AND s.conversation=? AND s.version=?
-      AND json_extract(s.config,'$.profileId')=? AND json_extract(s.config,'$.provider')=?`)
+      AND json_extract(s.config,'$.profileId')=? AND json_extract(s.config,'$.provider')=?
+      AND json_extract(s.config,'$.shareDetails')=1`)
       .get(lead.projectId,lead.owner,lead.conversation,lead.version,lead.profileId,lead.provider))) {
       return {key,status:'withheld'}
     }
@@ -227,7 +228,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
         if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before,c.field,c.offset)
         if(c.type==='dispatch') {
           const job=c.job
-          const row=byKey(lead,job.key)??create(lead,turn,job,lead.policy==='auto' && job.mode==='review' && !job.context)
+          const auto=lead.policy==='auto' && job.mode==='review' && !job.context && !job.requireApproval
+          const row=byKey(lead,job.key)??create(lead,turn,job,auto)
           return summary(row)
         }
         const row=byKey(lead,c.key)??invalid()
@@ -249,7 +251,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       agents:lead.agents,limits:{maxParallel:lead.maxParallel,capacity:96},
       capabilities:'CLI 支持独立会话，文本评审与工作副本分开。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
-      query:'此页只列近期条目。用 inspect 分页查看全部现有任务和成员，用 key 复核原要求与交付。',
+      query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
+        (lead.shareDetails?'可按需用 field 分页核对当前派单的要求与回报原文。':'只允许使用摘录，不可用 field 读取原文。'),
       tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.job.title.slice(0,80),status:status(r),member:r.threadId,after:r.job.after})),
       members:pool.slice(0,32).map(m=>({...m,title:String(m.title).slice(0,64)}))
     }

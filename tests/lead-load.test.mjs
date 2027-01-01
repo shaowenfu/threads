@@ -134,7 +134,7 @@ async function fixture(t) {
   })
   runtime.start()
   await runtime.action({type:'configure',requestId:randomUUID(),projectId,expectedOwner:null,version:0,consent:true,
-    config:{provider,profileId,model,effort:'default',policy:'auto',maxParallel:24,agents,shareReports:true,shareMembers:true}})
+    config:{provider,profileId,model,effort:'default',policy:'auto',maxParallel:24,agents,shareReports:true,shareMembers:true,shareDetails:true}})
   // Sample the review receipt and its corresponding report event separately.
   // The 5 ms polling interval and view construction are included, so these
   // are upper bounds on local visibility. No network or browser is involved.
@@ -424,6 +424,10 @@ test('field reads reject ambiguous selectors, invalid cursors and expired grants
     assert.ok(!f.read(args,{...lead,...change}).text)
   }
   const configure=change=>f.act('configure',{expectedOwner:lead.owner,consent:true,config:{...lead,...change}})
+  configure({shareDetails:false})
+  assert.equal((await f.query(args)).status,'withheld')
+  assert.ok(!f.read(args,{...f.lead(),shareDetails:true}).text)
+  assert.equal((await f.query({key})).excerpt,'Private test evidence')
   configure({agents:[]})
   assert.equal((await f.query(args)).status,'withheld')
   assert.ok(!f.read(args,lead).text)

@@ -141,6 +141,7 @@ test('queued and running input cannot silently acquire a new model or broader au
     conflict(()=>f.configure({policy:'auto'}))
     conflict(()=>f.configure({shareMembers:true}))
     conflict(()=>f.configure({shareReports:true}))
+    conflict(()=>f.configure({shareDetails:true}))
     conflict(()=>f.configure({agents:['codex-cli','agy-cli']}))
   }
   check()

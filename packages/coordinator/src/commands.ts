@@ -5,7 +5,7 @@ export type AgentId=typeof agentIds[number]
 export type Assignment={
   key:string;title:string;agent:AgentId;mode:'review'|'workspace'
   goal:string;scope:string;deliverable:string;acceptance:string
-  projectTest?:'node'|'npm'
+  projectTest?:'node'|'npm';requireApproval?:boolean
   priority:number;after:string[];member?:string;model?:string;effort?:string
   context?:{name:string;version:number}
 }
@@ -28,11 +28,12 @@ const inspect:ToolSpec={
 }
 const tools:ToolSpec[]=[
   inspect,
-  {name:'dispatch',description:'提出一项独立任务，同一轮可并列调用多次。使用全新且稳定的 key，重复同一项沿用原 key。新建成员或以 member 续接。等待确认或排队都不代表正在执行。',
+  {name:'dispatch',description:'生成一张可启动的任务卡，同一轮可并列调用多次。使用全新且稳定的 key，重复同一项沿用原 key。新建成员或以 member 续接。等待确认或排队都不代表正在执行。',
     inputSchema:schema({
       key,title:string(100),agent:{type:'string',enum:agentIds},mode:{type:'string',enum:['review','workspace']},
       goal:string(4000),scope:string(2000,'工作边界、允许触及的文件和禁止项'),deliverable:string(1200),acceptance:string(1600),
       priority:{type:'integer',minimum:0,maximum:3,description:'默认 1，较大者优先'},
+      requireApproval:{type:'boolean',description:'用户想先看任务建议、暂不启动时设为 true。只能额外要求确认，不能取消项目的确认要求。'},
       after:{type:'array',maxItems:12,uniqueItems:true,items:key,description:'依赖的任务 key，验收通过后才派发'},
       member:string(36,'同项目原成员编号，续接时保持 Agent、工作范围和成员设置不变'),
       model:string(128,'仅创建时可指定'),effort:string(24,'仅创建时可指定'),
@@ -74,7 +75,7 @@ function number(v:unknown,min:number,max:number) {
   return typeof v==='number' && Number.isSafeInteger(v) && v>=min && v<=max?v:reject()
 }
 export function readJob(value:unknown):Assignment {
-  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest'])
+  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest','requireApproval'])
   const key=id(v.key)
   if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='workspace')) reject()
   const after=v.after===undefined?[]:v.after
@@ -84,6 +85,8 @@ export function readJob(value:unknown):Assignment {
   const job:Assignment={key,title:text(v.title,100),agent:v.agent as AgentId,mode:v.mode,
     goal:text(v.goal,4000),scope:text(v.scope,2000),deliverable:text(v.deliverable,1200),acceptance:text(v.acceptance,1600),
     priority:v.priority===undefined?1:number(v.priority,0,3),after:deps.sort()}
+  if(v.requireApproval!==undefined && typeof v.requireApproval!=='boolean') reject()
+  if(v.requireApproval===true) job.requireApproval=true
   if(v.member!==undefined) {
     job.member=text(v.member,36)
     if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(job.member) || v.model!==undefined || v.effort!==undefined) reject()

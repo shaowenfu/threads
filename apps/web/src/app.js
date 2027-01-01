@@ -21,6 +21,15 @@ const deliveryLabels = {
   answered: '已回复', failed: '发送或执行失败', unknown: '投递结果待确认', cancelled: '已撤回'
 }
 const taskLabels = {running: '执行中', review: '待验收', stale: '已过期', blocked: '已阻塞', accepted: '已验收', returned: '已退回'}
+// The brief groups retryable work under "blocked". Show the actual terminal
+// receipt next to the task without changing how the scheduler handles it.
+const stoppedTasks = {cancelled:'已取消',withdrawn:'已撤回',failed:'执行失败',unknown:'待核对'}
+function taskDisplay(task) {
+  if (task?.status==='blocked' && Object.hasOwn(stoppedTasks,task.delivery)) {
+    return {status:task.delivery,label:stoppedTasks[task.delivery]}
+  }
+  return {status:task?.status,label:task && Object.hasOwn(taskLabels,task.status)?taskLabels[task.status]:''}
+}
 const planLabels = {pending: '待开始', running: '进行中', blocked: '已阻塞', review: '待验收', done: '已完成'}
 const projectModeHints = {
   create: '高频沟通，用户定方向，成员并行探索',
@@ -57,7 +66,7 @@ function childConnection(thread) {
     const busy = thread.lastDelivery === 'running'
     const state = thread.status === 'done' ? '已归档' : busy ? '执行中'
       : thread.lastDelivery === 'unknown' ? '中断 · 待核对' : thread.lastDelivery === 'failed' ? '执行失败'
-      : thread.lastDelivery === 'cancelled' ? '已核对结束' : thread.lastDelivery==='answered' ? '已回报' : '等待确认'
+      : thread.lastDelivery === 'cancelled' ? '已取消' : thread.lastDelivery==='answered' ? '已回报' : '等待确认'
     return {online:busy || state==='已回报', busy, label:cliProviders[thread.provider] + ' · ' + state}
   }
   const waiting = waitingThreads.has(thread.id)
@@ -551,6 +560,7 @@ const messageSizes = new ResizeObserver(entries => {
     if (view && target.clientHeight) {
       if (view.deferred) restoreTimelinePosition(target,view,view.deferred)
       else if (view.following) target.scrollTop = target.scrollHeight
+      else if (view.position) restoreTimelinePosition(target,view,view.position)
       view.jump.hidden = timelineAtEnd(target)
     }
   }
@@ -561,7 +571,8 @@ function exchangeEntry(m, childId) {
   const template = document.createElement('template')
   const kind = exchangeKinds[x.kind] || '内信'
   const state = m.cancelling ? 'stopping' : x.status || m.delivery || m.reportStatus
-  const label = m.stale ? '已过期' : m.cancelling ? '停止中' : taskLabels[state] || noticeLabels[state] || kind
+  const label = m.stale ? '已过期' : m.cancelling ? '停止中' : ['report','assignment','peer'].includes(x.kind) && state==='cancelled' ? '已取消'
+    : taskLabels[state] || noticeLabels[state] || kind
   const from = x.from || '成员', to = x.to || '成员'
   const direction = from + ' → ' + to
   const notice = !m.threadId && ['notice','response'].includes(x.kind)
@@ -707,7 +718,7 @@ function positionInTimeline(el, remaining) {
   }
   while (remaining && low < el.children.length && !remaining.has(el.children[low].dataset.entry)) low++
   const anchor = el.children[low]
-  return {following:timelineAtEnd(el), top:el.scrollTop, id:anchor?.dataset.entry,
+  return {following:timelineAtEnd(el), top:el.scrollTop, id:anchor?.dataset.entry, width:el.clientWidth,
     offset:anchor ? anchor.getBoundingClientRect().top - viewportTop : 0}
 }
 function timelineView(el) {
@@ -726,13 +737,18 @@ function timelineView(el) {
   timelineViews.set(el,view)
   view.remember = () => {
     if (!view.key || !el.clientHeight || view.deferred) return
+    // Layout may clamp scrollTop before ResizeObserver delivers a width
+    // change. Keep the old visible entry until it can be restored.
+    if (!view.following && view.position?.width && view.position.width!==el.clientWidth) return
     const position = positionInTimeline(el)
+    view.position = position
     view.following = position.following
     jump.hidden = position.following
     sessionStorage.setItem(view.key,JSON.stringify(position))
   }
   el.addEventListener('scroll',view.remember,{passive:true})
   jump.onclick = () => {
+    view.following = true
     el.scrollTop = el.scrollHeight
     view.remember()
   }
@@ -747,8 +763,13 @@ function restoreTimelinePosition(el, view, position, preserveScroll = false) {
   view.deferred = null
   const anchor = feedEntries.get(el)?.get(position.id)?.node
   if (position.following && !preserveScroll) el.scrollTop = el.scrollHeight
-  else if (anchor) el.scrollTop += anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - position.offset
+  else if (anchor) {
+    const rect = anchor.getBoundingClientRect()
+    const offset = Math.max(1-rect.height,position.offset)
+    el.scrollTop += rect.top - el.getBoundingClientRect().top - offset
+  }
   else el.scrollTop = position.top
+  view.position = positionInTimeline(el)
   view.jump.hidden = timelineAtEnd(el)
 }
 function needsUpdate(message, before) {
@@ -772,7 +793,8 @@ function feed(el, entries, preserveScroll = false, childId = '') {
     if (!next.has(message.id)) next.set(message.id, message)
   }
 
-  const position = (sameView && el.clientHeight ? positionInTimeline(el,next)
+  const reflow = !view.following && view.position?.width && view.position.width!==el.clientWidth
+  const position = (sameView && el.clientHeight ? view.deferred || (reflow ? view.position : positionInTimeline(el,next))
     : JSON.parse(sessionStorage.getItem(key))) || {following:true,top:0}
   view.key = key
   view.following = position.following
@@ -790,8 +812,15 @@ function feed(el, entries, preserveScroll = false, childId = '') {
     } else if (!item || needsUpdate(message, before.message)) {
       const replacement = feedEntry(message,childId)
       if (item?.contains(document.activeElement)) {
-        const action = document.activeElement.dataset.action
-        if (action) focus = replacement.querySelector(`[data-action="${CSS.escape(action)}"]`)
+        const old = document.activeElement
+        const action = old.dataset.action
+        if (action) {
+          // A turn can contain many "start" buttons. Never transfer Enter
+          // to another job when the old action disappears during an update.
+          focus = [...replacement.querySelectorAll('[data-action]')].find(button =>
+            ['action','id','child','entry'].every(key=>button.dataset[key]===old.dataset[key]) &&
+            button.closest('[data-order]')?.dataset.order===old.closest('[data-order]')?.dataset.order)
+        }
         else if (document.activeElement.matches('.exchange-toggle')) focus = replacement.querySelector('.exchange-toggle')
       }
       if (item === cursor) cursor = item.nextElementSibling
@@ -973,8 +1002,7 @@ function rows(threads, group, latestTasks) {
         ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : ''
     const summary = t.lifecycleReason || preview
     const binding = childConnection(t)
-    const taskState = latestTasks.get(t.id)?.status
-    const taskLabel = Object.hasOwn(taskLabels, taskState) ? taskLabels[taskState] : ''
+    const {status:taskState,label:taskLabel} = taskDisplay(latestTasks.get(t.id))
     return `<button class="thread-row" data-action="thread" data-id="${t.id}">
       <span class="line">${memberDot(value)}${text(t.title)}${stamp(latest?.createdAt || t.createdAt)}</span>
       ${attention || binding || taskLabel ? `<span class="thread-row-meta">
@@ -987,6 +1015,23 @@ function rows(threads, group, latestTasks) {
   }).join('')
 }
 let workerListMarkup
+function saveMemberList(pane) {
+  const list = pane.querySelector('.thread-list')
+  if (!list?.clientHeight) return
+  const top = list.getBoundingClientRect().top
+  const item = list.scrollTop && [...list.querySelectorAll('.thread-row')].find(row=>row.getBoundingClientRect().bottom>top)
+  sessionStorage.setItem(pane.dataset.view,JSON.stringify({
+    top:list.scrollTop,id:item?.dataset?.id,offset:item?item.getBoundingClientRect().top-top:0
+  }))
+}
+function restoreMemberList(pane) {
+  const list = pane.querySelector('.thread-list')
+  if (!list) return
+  const saved = JSON.parse(sessionStorage.getItem(pane.dataset.view))
+  if (!saved?.top) return
+  const anchor = saved.id && list.querySelector(`.thread-row[data-id="${CSS.escape(saved.id)}"]`)
+  list.scrollTop = anchor?anchor.getBoundingClientRect().top-list.getBoundingClientRect().top-saved.offset:saved.top
+}
 const managedDetails = new WeakMap()
 function renderManagedDetails(el, thread) {
   const {usage, workspace} = thread
@@ -1030,10 +1075,14 @@ function renderWorkers(preserveScroll = false) {
     if (sameList && markup === workerListMarkup) return
     const log = pane.querySelector('.timeline')
     if (log) messageSizes.unobserve(log)
-    const scrollTop = sameList && pane.querySelector('.thread-list')?.scrollTop
+    saveMemberList(pane)
+    const focused = pane.contains(document.activeElement) ? document.activeElement.dataset : null
     pane.dataset.view = key
     pane.innerHTML = workerListMarkup = markup
-    if (scrollTop) pane.querySelector('.thread-list').scrollTop = scrollTop
+    restoreMemberList(pane)
+    if (sameList && focused?.id) {
+      pane.querySelector(`[data-action="${CSS.escape(focused.action)}"][data-id="${CSS.escape(focused.id)}"]`)?.focus({preventScroll:true})
+    }
     return
   }
   const key = JSON.stringify([projectId, active.id])
@@ -1043,6 +1092,7 @@ function renderWorkers(preserveScroll = false) {
   if (pane.dataset.view !== key) {
     const log = pane.querySelector('.timeline')
     if (log) messageSizes.unobserve(log)
+    saveMemberList(pane)
     pane.dataset.view = key
     pane.innerHTML = `<header class="topbar">
       ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
@@ -1125,9 +1175,10 @@ function renderWorkers(preserveScroll = false) {
     const label = taskPanel.querySelector('.brief-status')
     link.dataset.id = task.id
     link.title = `查看任务 · ${task.title}`
-    label.dataset.status = task.status
+    const display = taskDisplay(task)
+    label.dataset.status = display.status
     briefText(taskPanel, '.truncate', task.title)
-    briefText(taskPanel, '.brief-status', Object.hasOwn(taskLabels, task.status) ? taskLabels[task.status] : '状态未知')
+    briefText(taskPanel, '.brief-status', display.label || '状态未知')
     briefText(taskPanel, '.thread-task-result', batchTask(task) ? batchResultLabel(currentBatchReplies.get(task.id))
       : task.status !== 'stale' && task.summary ? '展开往来查看原文' : '')
   }
@@ -1315,10 +1366,11 @@ function updateBriefItem(row, entry, task, threads) {
     ? [entry.owner, `要求 v${entry.version}`, entry.attempt > 0 ? `第 ${entry.attempt} 次派发` : '',
       assignment ? `${batchRoles[assignment.role]} · ${assignment.paths.length} 个授权文件` : ''].filter(Boolean).join(' · ') : '')
   const label = row.querySelector('.brief-status')
-  const status = task ? entry.status : entry.delivery
+  const display = task && taskDisplay(entry)
+  const status = task ? display.status : entry.delivery
   label.dataset.status = status
   briefText(row, '.brief-status', task
-    ? (Object.hasOwn(taskLabels, status) ? taskLabels[status] : '状态未知')
+    ? (display.label || '状态未知')
     : (Object.hasOwn(noticeLabels, status) ? noticeLabels[status] : '投递状态未知'))
   if (task) {
     const outdated = (entry.summary || entry.evidence) && (entry.status === 'stale' || (entry.runVersion && entry.runVersion !== entry.version))

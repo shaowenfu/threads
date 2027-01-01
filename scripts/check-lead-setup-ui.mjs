@@ -148,7 +148,7 @@ try {
   assert.deepEqual(mutations.map(({action})=>action.type),['begin','configure'])
   assert.deepEqual(mutations[0].action,{type:'begin'})
   const defaults = {provider:'codex-subscription',profileId:nativeId,model:'codex-fixture',effort:'high',
-    policy:'confirm',maxParallel:2,agents:[],shareReports:false,shareMembers:false}
+    policy:'confirm',maxParallel:2,agents:[],shareReports:false,shareMembers:false,shareDetails:false}
   const first = mutations[1].action
   assert.match(first.requestId,/^[a-f\d-]{36}$/u)
   assert.deepEqual(first,{type:'configure',requestId:first.requestId,projectId:'example',
@@ -206,6 +206,9 @@ try {
   await label('纳入本项目原有 CLI 成员名单及已发布资料的名称和版本').check()
   await label('纳入已绑定 Desktop 成员主动来信的摘录').check()
   await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').check()
+  await label('允许按需查阅本次协调中已派任务的完整要求和回报').check()
+  assert.equal(await save.isDisabled(),true)
+  await label('我同意发送上述内容，允许所选模型在后台处理已授权的回报').check()
   conflicts = 1
   await save.click()
   await dialog.getByText('设置已变化，请重试。').waitFor()
@@ -216,7 +219,7 @@ try {
   assert.deepEqual(changed,{type:'configure',requestId:changed.requestId,projectId:'example',
     expectedOwner:'original-owner',version:7,consent:true,config:{provider:'openrouter',profileId:routerId,
       model:'fixture/router',effort:'default',policy:'auto',maxParallel:1,agents:['claude-cli','agy-cli'],
-      shareReports:true,shareMembers:true}})
+      shareReports:true,shareMembers:true,shareDetails:true}})
   assert.deepEqual(mutations.at(-2),mutations.at(-1))
   assert.ok(!JSON.stringify(mutations.filter(item=>item.action.type!=='connectOpenRouter')).includes(fixtureKey))
 

@@ -220,6 +220,8 @@ try {
   assert.deepEqual(reports.map(e=>e.kind),['cancelled'])
   assertNoLateWrites(stopped)
   await card(first.id).getByText('已取消',{exact:true}).waitFor()
+  await page.locator('#workers .thread-row .brief-status').filter({hasText:'任务 · 已取消'}).waitFor()
+  await page.locator('#timeline .exchange-status').filter({hasText:'已取消'}).waitFor()
   if(live && process.env.THREADS_UI_SCREENSHOTS) await page.screenshot({path:join(process.env.THREADS_UI_SCREENSHOTS,'stop-live-confirmed.png')})
   await page.reload()
   await card(first.id).getByText('已取消',{exact:true}).waitFor()

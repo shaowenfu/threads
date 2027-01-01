@@ -11,7 +11,7 @@ import type {projectBrief} from './project-brief.ts'
 
 export type LeadConfig={
   provider:ProviderId;profileId:string;model:string;effort:string
-  policy:'confirm'|'auto';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean
+  policy:'confirm'|'auto';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean;shareDetails:boolean
 }
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
@@ -25,17 +25,17 @@ export const conflict=(message:string):never=>{throw new WorkbenchError(409,mess
 
 export function readConfig(input:unknown):LeadConfig {
   if(!input || typeof input!=='object' || Array.isArray(input)) throw new WorkbenchError(400,'请检查主模型设置。')
-  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers}=input as Input
+  const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false}=input as Input
   if ((provider!=='codex-subscription' && provider!=='openrouter') ||
     (policy!=='confirm' && policy!=='auto') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
     !Array.isArray(agents) || agents.some(a=>!agentIds.includes(a)) || new Set(agents).size!==agents.length ||
-    typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' ||
+    typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' || typeof shareDetails!=='boolean' ||
     typeof model!=='string' || !/^[a-zA-Z0-9_./:@+-]{1,200}$/u.test(model) ||
     typeof effort!=='string' || !/^[a-z]{1,20}$/u.test(effort)) {
     throw new WorkbenchError(400,'请核对模型、成员授权与并行上限。')
   }
   return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,
-    maxParallel:Number(maxParallel),agents,shareReports,shareMembers}
+    maxParallel:Number(maxParallel),agents,shareReports,shareMembers,shareDetails}
 }
 
 function workspace(home:string) {
@@ -55,7 +55,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
   function get(projectId:string):Lead|undefined {
     const row=query.get(projectId)
     if(!row) return
-    return {...JSON.parse(String(row.config)),projectId,owner:String(row.owner),version:Number(row.version),
+    return {shareDetails:false,...JSON.parse(String(row.config)),projectId,owner:String(row.owner),version:Number(row.version),
       local:!!row.local,conversation:String(row.conversation),active:row.mode!=='work'}
   }
   const orders=leadOrders(db,tx)
@@ -95,7 +95,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     }
     if(!fresh && (backlog(project) || unclaimed.get(project)) &&
       (old.model!==config.model || old.effort!==config.effort || old.shareReports!==config.shareReports ||
-       old.shareMembers!==config.shareMembers || old.policy!==config.policy ||
+       old.shareMembers!==config.shareMembers || old.shareDetails!==config.shareDetails || old.policy!==config.policy ||
        JSON.stringify(old.agents)!==JSON.stringify(config.agents))) {
       return conflict('请先结束当前协调轮次或撤回排队消息，再更换模型或授权。')
     }
