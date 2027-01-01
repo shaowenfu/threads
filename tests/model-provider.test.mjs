@@ -1,0 +1,224 @@
+import assert from 'node:assert/strict'
+import {test} from 'node:test'
+import {randomUUID} from 'node:crypto'
+import {CodexSubscriptionProvider,OpenRouterProvider} from '../packages/adapters/src/responses-provider.ts'
+import {ProviderError,failure} from '../packages/adapters/src/model-provider.ts'
+
+const id='fixture/m'
+function message(text) { return {type:'message',role:'assistant',content:[{type:'output_text',text}]} }
+const complete=(output=[message('两个进行中，三个完成')],extra={})=>({type:'response.completed',
+  response:{status:'completed',id:'resp_1',model:id,output,...extra}})
+const call={type:'function_call',call_id:'call_1',name:'get_project_status',id:'item_1',arguments:'{"projectId":"演示"}'}
+const added={type:'response.output_item.added',output_index:1,item:{...call,arguments:''}}
+const fragment=delta=>({type:'response.function_call_arguments.delta',item_id:'item_1',output_index:1,delta})
+const itemDone={type:'response.output_item.done',output_index:1,item:call}
+const frame=row=>typeof row==='string'?row:'data: '+JSON.stringify(row)+'\r\n\r\n'
+function stream(events,split=false) {
+  const bytes=new TextEncoder().encode(events.map(frame).join(''))
+  return new Response(split?new ReadableStream({start(c){for(const byte of bytes)c.enqueue(Uint8Array.of(byte));c.close()}}):bytes,
+    {headers:{'content-type':'text/event-stream','x-request-id':'request-0'}})
+}
+function fixture(responses,Provider=CodexSubscriptionProvider) {
+  const calls=[],access=[]
+  const service=new Provider(async profile=>{access.push(profile);return 'synthetic-'+profile},{fetch:async(url,options)=>{
+    assert.equal(options.redirect,'error')
+    if (url.endsWith('/models')) {
+      assert.equal(options.method,'GET')
+      return Response.json(Provider===OpenRouterProvider?{data:[{id,name:'Example'}]}:
+        {models:[{slug:'invisible',visibility:'hide'},{slug:id,visibility:'list',display_name:'Example'}]})
+    }
+    calls.push({url,body:JSON.parse(options.body),headers:options.headers})
+    const result=responses.shift()
+    if (result instanceof Error) throw result
+    return result
+  }})
+  const send=async (opts={})=>Array.fromAsync(service.streamTurn({
+    profileId:'profile',conversationId:'conversation',requestId:randomUUID(),model:id,
+    instructions:'Only read status',messages:[{type:'text',role:'user',text:'进度'}],
+    tools:[{name:call.name,description:'仅查询',inputSchema:{type:'object'}}],signal:new AbortController().signal,...opts}))
+  return {service,calls,send,access}
+}
+
+for (const Provider of [CodexSubscriptionProvider,OpenRouterProvider]) {
+  test(Provider.name+' only uses the selected catalog, waits for completion and replays opaque items in order',async()=>{
+    const item={type:'reasoning',id:'opaque',encrypted_content:'INTERNAL',summary:[]}
+    const {service,calls,send}=fixture([stream([': keepalive\n\n',added,fragment('{"project'),fragment('Id":"演示"}'),
+      {type:'response.function_call_arguments.done',arguments:call.arguments,output_index:1,item_id:call.id},
+      itemDone,complete([item,call]),complete([item,call])],true),
+      stream([{type:'response.output_text.delta',delta:'两个进行中，三个完成'},complete(undefined,
+        {usage:{input_tokens:23,output_tokens:10,input_tokens_details:{cached_tokens:2},output_tokens_details:{reasoning_tokens:1}}})],true)],Provider)
+    assert.equal((await send())[0].error.code,'model_unavailable')
+    assert.deepEqual(await service.listModels('profile'),[{id,label:'Example'}])
+    assert.equal((await send({model:'invisible'}))[0].error.code,'model_unavailable')
+    const first=await send()
+    assert.equal(first.length,1)
+    assert.equal(first[0].type,'completed')
+    assert.deepEqual(first[0].toolCalls,[{name:call.name,callId:call.call_id,arguments:call.arguments}])
+    assert.equal(first[0].usage,undefined)
+    assert.ok(!JSON.stringify(first).includes('INTERNAL'))
+    const expected=Provider===OpenRouterProvider?'https://openrouter.ai/api/v1':'https://api.openai.com/v1'
+    assert.equal(calls[0].url,expected+'/responses')
+    assert.equal(calls[0].body.stream,true)
+    assert.equal(calls[0].body.store,false)
+    assert.equal(calls[0].headers.Authorization,'Bearer synthetic-profile')
+    assert.ok(!('previous_response_id' in calls[0].body))
+    if (Provider===OpenRouterProvider) assert.equal(calls[0].body.provider.allow_fallbacks,false)
+    const messages=[{type:'text',role:'user',text:'进度'},{type:'continuation',ref:first[0].continuation},
+      {type:'tool_result',callId:'call_1',output:'{"active":2,"completed":3}'}]
+    await service.listModels('other')
+    for (const options of [{conversationId:'wrong'},{profileId:'other'},{messages:messages.slice(0,-1)}]) {
+      assert.equal((await send({messages,...options}))[0].error.code,'protocol_error')
+    }
+    const second=await send({messages})
+    assert.equal(second[0].type,'text_delta')
+    assert.equal(second[1].text,'两个进行中，三个完成')
+    assert.equal(second[1].requestId,'request-0')
+    assert.deepEqual(second[1].usage,{inputTokens:23,outputTokens:10,cachedTokens:2,reasoningTokens:1})
+    assert.deepEqual(calls[1].body.input,[{role:'user',content:'进度'},item,call,
+      {type:'function_call_output',call_id:'call_1',output:'{"active":2,"completed":3}'}])
+    assert.equal(calls.length,2)
+  })
+}
+
+test('truncated, malformed and conflicting calls are never executable, no automatic POST replay',async()=>{
+  const invalid=[
+    [added,fragment('incomplete')],[added,'data: [DONE]\n\n'],
+    [added,{type:'response.failed',response:{error:{message:'PRIVATE'}}}],
+    [added,{type:'response.incomplete'}],['data: {broken}\n\n'],[complete([{...call,call_id:undefined}])],
+    [complete([call,call])],[added,complete()],[added,fragment('mismatch'),itemDone,complete([message(''),call])],
+    [added,fragment(call.arguments),itemDone,complete([message(''),{...call,name:'archive'}])],
+    [{type:'response.created',response:{id:'a'}},complete()],[complete(undefined,{status:'incomplete'})],
+    [{type:'response.output_text.delta',delta:'partial'},complete()]
+  ]
+  const {calls,service,send}=fixture(invalid.map(rows=>stream(rows)))
+  await service.listModels('profile')
+  for (const [index] of invalid.entries()) {
+    const events=await send()
+    assert.equal(events.at(-1).type,'failed','sample '+index)
+    assert.ok(!JSON.stringify(events).includes('PRIVATE'))
+    assert.ok(!events.some(e=>e.type==='completed'))
+    assert.equal(calls.length,index+1)
+  }
+})
+
+test('abort during a stalled read releases the stream without waiting for another byte',async()=>{
+  const abort=new AbortController()
+  let cancelled=false
+  const body=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode(frame(added)))},cancel(){cancelled=true}})
+  const {send,service}=fixture([new Response(body)])
+  await service.listModels('profile')
+  const result=send({signal:abort.signal})
+  await new Promise(resolve=>setImmediate(resolve))
+  abort.abort()
+  assert.equal((await result)[0].error.code,'cancelled')
+  assert.ok(cancelled)
+})
+
+test('HTTP and in-stream admission errors stay redacted, quotas pause the affected profile only',async()=>{
+  const {send,service,calls}=fixture([Response.json({error:{message:'PRIVATE'}},{status:429,headers:{'Retry-After':'5'}}),
+    Response.json({error:{message:'PRIVATE'}},{status:403}),new Error('PRIVATE'),
+    stream([{type:'response.failed',response:{error:{code:'subscription_sharing_usage_limit_exceeded',message:'PRIVATE'}}}]),
+    stream([complete()])])
+  await service.listModels('profile')
+  await service.listModels('other')
+  for (const code of ['rate_limited','auth_rejected','delivery_unknown','subscription_sharing_usage_limit_exceeded','subscription_sharing_usage_limit_exceeded']) {
+    const [event]=await send()
+    assert.equal(event.error.code,code)
+    assert.ok(!JSON.stringify(event).includes('PRIVATE'))
+    if (code==='rate_limited') assert.equal(event.error.retryAfterMs,5000)
+  }
+  assert.equal(calls.length,4)
+  assert.equal((await send({profileId:'other'}))[0].type,'completed')
+})
+
+test('opaque continuations count serialized characters and oversized inputs never request access',async()=>{
+  const item={type:'reasoning',id:'opaque',encrypted_content:'PRIVATE'+'x'.repeat(200_000)}
+  const output=[item,call]
+  const {service,send,calls,access}=fixture([stream([complete(output)])])
+  await service.listModels('profile')
+  const [first]=await send()
+  assert.equal(first.opaqueCharacters,JSON.stringify(output).length)
+  assert.doesNotMatch(JSON.stringify(first),/PRIVATE/u)
+  for (const options of [
+    {messages:[{type:'continuation',ref:first.continuation},{type:'tool_result',callId:call.call_id,output:'{}'}]},
+    {messages:[{type:'text',role:'user',text:'"'.repeat(54_000)}]},
+    {instructions:'中'.repeat(180_000)},
+    {tools:[{name:'inspect',description:'x'.repeat(512*1024),inputSchema:{}}]},
+  ]) {
+    const [error]=await send(options)
+    assert.equal(error.error.code,'budget_exhausted')
+  }
+  assert.equal(access.length,2)
+  assert.equal(calls.length,1)
+})
+
+test('input and body limits are inclusive and count JSON syntax and UTF-8 bytes respectively',async()=>{
+  const {service,send,calls,access}=fixture([stream([complete()]),stream([complete()])])
+  await service.listModels('profile')
+  const empty=JSON.stringify([{role:'user',content:''}]).length
+  const messages=[{type:'text',role:'user',text:'界'.repeat(108_000-empty)}]
+  assert.equal((await send({messages,instructions:''}))[0].type,'completed')
+  const space=512*1024-Buffer.byteLength(JSON.stringify(calls[0].body))
+  assert.equal((await send({messages,instructions:'a'.repeat(space)}))[0].type,'completed')
+  assert.equal((await send({messages,instructions:'a'.repeat(space+1)}))[0].error.code,'budget_exhausted')
+  messages[0].text+='x'
+  assert.equal((await send({messages}))[0].error.code,'budget_exhausted')
+  assert.equal(access.length,3)
+  assert.equal(calls.length,2)
+})
+
+test('catalog reader stops a never-ending response at its byte cap and cancels stalled reads',async()=>{
+  let cancelled=0,pulls=0
+  const block=new Uint8Array(1024*1024).fill(32)
+  const unlimited=new ReadableStream({pull(c){pulls++;c.enqueue(block)},cancel(){cancelled++}})
+  const waiting=new ReadableStream({cancel(){cancelled++}})
+  const streams=[unlimited,waiting]
+  const provider=new CodexSubscriptionProvider(async()=>'fake',{fetch:async()=>new Response(streams.shift())})
+  await assert.rejects(provider.listModels('profile'),e=>e.detail.code==='protocol_error')
+  assert.equal(cancelled,1)
+  assert.ok(pulls<=18)
+  const ctl=new AbortController()
+  const active=provider.listModels('profile',ctl.signal)
+  await new Promise(resolve=>setImmediate(resolve))
+  ctl.abort()
+  await assert.rejects(active,e=>e.detail.code==='cancelled')
+  assert.equal(cancelled,2)
+})
+
+test('tool identity, output index and argument fragments must agree through the final item',async()=>{
+  const end=item=>complete([message(''),item])
+  const samples=[
+    [added,end({...call,id:undefined})],
+    [added,{...itemDone,item:{...call,id:undefined}},end(call)],
+    [added,{...itemDone,item_id:'different'},end(call)],
+    [added,end({...call,id:'different'})],
+    [added,fragment(''),end(call)],
+    [added,{...fragment(call.arguments),item_id:'different'},end(call)],
+    [{...added,item:{...call,arguments:'wrong'}},end(call)],
+    [added,{...itemDone,item:message('replaced')},end(call)],
+    [{...added,item:message('not a function')},end(call)],
+    [complete([call,{...call,call_id:'second'}])],
+    [added,itemDone,fragment('extra'),end(call)],
+  ]
+  const {service,send}=fixture(samples.map(events=>stream(events)))
+  await service.listModels('profile')
+  for (const [index] of samples.entries()) {
+    const result=await send()
+    assert.equal(result.at(-1).error?.code,'protocol_error','case '+index)
+    assert.ok(!result.some(e=>e.type==='completed'))
+  }
+})
+
+test('untrusted failure details never override an allowlisted UI error',async()=>{
+  const untrusted={code:'PRIVATE',message:'PRIVATE',requestId:'Bearer PRIVATE',raw:'PRIVATE'}
+  const mapped=failure(new ProviderError('auth_rejected',untrusted))
+  assert.equal(mapped.code,'auth_rejected')
+  assert.doesNotMatch(JSON.stringify(mapped),/PRIVATE/u)
+  const {service,send}=fixture([stream([{type:'response.failed',response:{error:{
+    code:'subscription_sharing_invalid_user',message:'PRIVATE',requestId:'PRIVATE',
+  }}}])])
+  await service.listModels('profile')
+  const [event]=await send()
+  assert.equal(event.error.code,'auth_rejected')
+  assert.doesNotMatch(JSON.stringify(event),/PRIVATE/u)
+})

@@ -1,0 +1,185 @@
+import {ProviderError,assertActive,failure,serviceFailure,
+  type ModelInfo,type ModelProvider,type ProviderEvent,type ProviderId,type TurnInput} from './model-provider.ts'
+import {record,responsesStream} from './responses-stream.ts'
+
+type Access=(profile:string,signal?:AbortSignal)=>Promise<string>
+type Options={fetch?:typeof fetch;timeoutMs?:number}
+type Opaque={scope:string;output:unknown[];calls:string[];characters:number}
+const urls={
+  'codex-subscription':'https://api.openai.com/v1',
+  openrouter:'https://openrouter.ai/api/v1'
+}
+
+async function readCatalog(response:Response,signal:AbortSignal) {
+  if (!response.body) throw new ProviderError('protocol_error')
+  const reader=response.body.getReader()
+  const abort=()=>{void reader.cancel().catch(()=>{})}
+  const decoder=new TextDecoder('utf-8',{fatal:true})
+  let bytes=0,text=''
+  signal.addEventListener('abort',abort,{once:true})
+  try {
+    for (;;) {
+      assertActive(signal)
+      const {done,value}=await reader.read()
+      assertActive(signal)
+      if (done) break
+      bytes+=value.byteLength
+      if (bytes>16*1024*1024) throw new ProviderError('protocol_error')
+      text+=decoder.decode(value,{stream:true})
+    }
+    return record(JSON.parse(text+decoder.decode()))
+  } catch {
+    assertActive(signal)
+    throw new ProviderError('protocol_error')
+  } finally {
+    signal.removeEventListener('abort',abort)
+    abort()
+    reader.releaseLock()
+  }
+}
+
+function modelEntry(value:unknown,subscription:boolean):ModelInfo[] {
+  if (typeof value!=='object' || !value) return []
+  const row=record(value)
+  if (subscription && row.visibility!=='list') return []
+  const id=subscription?row.slug:row.id
+  const label=subscription?row.display_name:row.name
+  if (typeof id!=='string' || !/^[a-zA-Z0-9_./:@+-]{1,200}$/u.test(id)) return []
+  const efforts=Array.isArray(row.supported_reasoning_levels)
+    ?row.supported_reasoning_levels.map(v=>typeof v==='string'?v:v?.effort)
+      .filter((v):v is string=>typeof v==='string' && /^[a-z]{1,20}$/u.test(v)):[]
+  return [{id,label:typeof label==='string' && label?label.slice(0,200):id,...(efforts.length?{efforts}:{})}]
+}
+
+// The raw output (including any opaque reasoning items) lives only as long as
+// its specific tool loop. It cannot be supplied by a browser or another model.
+class ResponsesProvider implements ModelProvider {
+  readonly id:ProviderId
+  readonly #access:Access
+  readonly #fetch:typeof fetch
+  readonly #timeout:number
+  readonly #catalogs=new Map<string,ModelInfo[]>()
+  readonly #paused=new Set<string>()
+  readonly #refs=new WeakMap<object,Opaque>()
+  constructor(id:ProviderId,access:Access,options:Options) {
+    this.id=id
+    this.#access=access
+    this.#fetch=options.fetch??fetch
+    this.#timeout=options.timeoutMs??120_000
+  }
+  clear(profileId:string) {
+    this.#catalogs.delete(profileId)
+    this.#paused.delete(profileId)
+  }
+  async #request(profile:string,signal:AbortSignal,body?:string,requestId?:string) {
+    assertActive(signal)
+    if (body && Buffer.byteLength(body)>512*1024) throw new ProviderError('budget_exhausted')
+    const token=await this.#access(profile,signal)
+    assertActive(signal)
+    if (!token || /\s/u.test(token)) throw new ProviderError('auth_invalid')
+    const headers:Record<string,string>={Authorization:'Bearer '+token,Accept:body?'text/event-stream':'application/json'}
+    if (body) headers['Content-Type']='application/json'
+    if (requestId) headers['X-Client-Request-Id']=requestId
+    const response=await this.#fetch(urls[this.id]+(body?'/responses':'/models'),{
+      method:body?'POST':'GET',signal,redirect:'error',cache:'no-store',credentials:'omit',headers,
+      body
+    })
+    assertActive(signal)
+    if (!response.ok) {
+      let error:unknown
+      try { error=(await readCatalog(response,signal)).error } catch { /* only expose safe metadata */ }
+      assertActive(signal)
+      throw serviceFailure(error,response.status,response.headers)
+    }
+    return response
+  }
+  async listModels(profile:string,external?:AbortSignal) {
+    const timeout=AbortSignal.timeout(Math.min(this.#timeout,20_000))
+    const signal=external?AbortSignal.any([external,timeout]):timeout
+    this.#catalogs.delete(profile)
+    try {
+      const body=await readCatalog(await this.#request(profile,signal),signal)
+      assertActive(signal)
+      const subscription=this.id==='codex-subscription'
+      const rows=subscription?body.models:body.data
+      if (!Array.isArray(rows)) throw new ProviderError('protocol_error')
+      const models=rows.flatMap(row=>modelEntry(row,subscription))
+      this.#catalogs.set(profile,structuredClone(models))
+      return models
+    } catch (e) {
+      if (e instanceof ProviderError) throw e
+      throw new ProviderError(external?.aborted?'cancelled':failure(e).code)
+    }
+  }
+  #input(turn:TurnInput,scope:string) {
+    const input:unknown[]=[]
+    const due=new Set<string>()
+    // Count JSON syntax and escapes, including the exact internal output
+    // carried by a continuation. Bound expansion before appending its items.
+    let characters=2
+    function append(items:unknown[],size=JSON.stringify(items).length) {
+      if (!items.length) return
+      characters+=size-2+(input.length?1:0)
+      if (characters>108_000) throw new ProviderError('budget_exhausted')
+      input.push(...items)
+    }
+    for (const part of turn.messages) {
+      if (part.type==='tool_result') {
+        if (!due.delete(part.callId)) throw new ProviderError('protocol_error')
+        append([{type:'function_call_output',call_id:part.callId,output:part.output}])
+      } else if (due.size) throw new ProviderError('protocol_error')
+      else if (part.type==='text') append([{role:part.role,content:part.text}])
+      else {
+        const entry=this.#refs.get(part.ref)
+        if (!entry || entry.scope!==scope) throw new ProviderError('protocol_error')
+        append(entry.output,entry.characters)
+        for (const id of entry.calls) due.add(id)
+      }
+    }
+    if (due.size) throw new ProviderError('protocol_error')
+    return input
+  }
+  async *streamTurn(turn:TurnInput):AsyncGenerator<ProviderEvent> {
+    const {profileId,model,conversationId,requestId}=turn
+    const timeout=AbortSignal.timeout(this.#timeout)
+    const signal=AbortSignal.any([turn.signal,timeout])
+    try {
+      assertActive(signal)
+      if (this.#paused.has(profileId)) throw new ProviderError('subscription_sharing_usage_limit_exceeded')
+      const selection=this.#catalogs.get(profileId)?.find(entry=>entry.id===model)
+      if (!selection) throw new ProviderError('model_unavailable')
+      const scope=JSON.stringify([this.id,profileId,model,conversationId])
+      const effort=turn.effort && turn.effort!=='default'?turn.effort:undefined
+      if (effort && !selection.efforts?.includes(effort)) throw new ProviderError('model_unavailable')
+      const body={
+        model,store:false,stream:true,instructions:turn.instructions,input:this.#input(turn,scope),
+        tools:turn.tools.map(tool=>({type:'function',name:tool.name,description:tool.description,parameters:tool.inputSchema,strict:false})),
+        ...(effort?{reasoning:{effort}}:{}),
+        ...(this.id==='openrouter'?{provider:{allow_fallbacks:false,require_parameters:true}}:{})
+      }
+      const response=await this.#request(profileId,signal,JSON.stringify(body),requestId)
+      for await (const event of responsesStream(response,signal)) {
+        assertActive(signal)
+        if (event.type!=='complete') { yield event; continue }
+        const {output,...data}=event
+        const continuation=Object.freeze({})
+        const opaqueCharacters=JSON.stringify(output).length
+        this.#refs.set(continuation,{scope,output,calls:event.toolCalls.map(c=>c.callId),characters:opaqueCharacters})
+        yield {...data,type:'completed',continuation,opaqueCharacters}
+        return
+      }
+    } catch (e) {
+      const error=turn.signal.aborted?failure({},'cancelled'):timeout.aborted?failure({},'delivery_unknown'):failure(e,'delivery_unknown')
+      if (error.code==='subscription_sharing_usage_limit_exceeded') this.#paused.add(profileId)
+      if (error.code==='auth_expired' || error.code==='auth_invalid') this.#catalogs.delete(profileId)
+      yield {type:'failed',error}
+    }
+  }
+}
+
+export class CodexSubscriptionProvider extends ResponsesProvider {
+  constructor(access:Access,options:Options={}) { super('codex-subscription',access,options) }
+}
+export class OpenRouterProvider extends ResponsesProvider {
+  constructor(access:Access,options:Options={}) { super('openrouter',access,options) }
+}
