@@ -18,6 +18,7 @@ export type NativeUsage = {model?:string;input?:number;output?:number;cached?:nu
 export type ClaudeRun = {
   sessionId:string; resume:boolean; model:string; effort:string; path:string; text:string
   execution?:'workspace'|'review'; onUsage?:(usage:NativeUsage)=>void
+  onStopped?:()=>void
 }
 export type Progress = (kind:'agent'|'commentary'|'tool', text:string)=>void
 export type RunClaude = (job:ClaudeRun, progress:Progress, signal:AbortSignal)=>Promise<string>
@@ -132,7 +133,10 @@ export const runClaude:RunClaude = (job,progress,signal) => {
 }
 
 export async function executeClaude(binary:string,job:ClaudeRun,progress:Progress,signal:AbortSignal) {
-  if (signal.aborted) throw Error('执行已取消。')
+  if (signal.aborted) {
+    job.onStopped?.()
+    throw Error('执行已取消。')
+  }
   const inherited = {...process.env}
   for (const key of Object.keys(inherited)) {
     if (/^(CODEX_|THREADS_|ANTIGRAVITY_|CLAUDE_CODE_SESSION_ID$)/u.test(key)) delete inherited[key]
@@ -141,7 +145,15 @@ export async function executeClaude(binary:string,job:ClaudeRun,progress:Progres
   if (settingsFile && (!isAbsolute(settingsFile) || !existsSync(settingsFile))) throw Error('Claude profile unavailable')
   const workspace = job.execution === 'workspace'
   const args = claudeArgs(job,workspace && settingsFile ? claudeGatewayInSandbox : settingsFile)
-  const launch = workspace ? await nativeWorkspaceLaunch(binary,job.path,{kind:'claude',policy:claudeWorkspacePolicy,gateway:settingsFile},signal) : undefined
+  const launch = workspace ? await nativeWorkspaceLaunch(binary,job.path,{kind:'claude',policy:claudeWorkspacePolicy,gateway:settingsFile},signal).catch(error=>{
+    if (signal.aborted) job.onStopped?.()
+    throw error
+  }) : undefined
+  if (signal.aborted) {
+    launch?.cleanup()
+    job.onStopped?.()
+    throw Error('执行已取消。')
+  }
   const detached = process.platform !== 'win32'
   const proc = spawn(launch?.binary ?? binary,[...(launch?.args ?? []),...args],
     {cwd:launch?.cwd ?? job.path,env:launch?.env ?? inherited,detached,stdio:['pipe','pipe','pipe']})
@@ -151,18 +163,21 @@ export async function executeClaude(binary:string,job:ClaudeRun,progress:Progres
   })
   const lines = createInterface({input:proc.stdout,crlfDelay:Infinity})
   function stop() {
+    let signalled=false
     if (proc.pid && proc.exitCode===null && proc.signalCode===null) {
       try {
-        if (detached) process.kill(-proc.pid,'SIGKILL')
-        else proc.kill('SIGKILL')
+        signalled=detached ? process.kill(-proc.pid,'SIGKILL') : proc.kill('SIGKILL')
       } catch { /* Already exited. */ }
     }
     lines.close()
     proc.stdin.destroy()
     proc.stdout.destroy()
     proc.stderr.destroy()
+    return signalled
   }
-  signal.addEventListener('abort',stop,{once:true})
+  let interrupted=false
+  const cancel=()=>{interrupted=stop()}
+  signal.addEventListener('abort',cancel,{once:true})
   let diagnostic = '', inputError = false
   proc.stderr.setEncoding('utf8').on('data',(part:string)=>{ diagnostic += part.slice(0,Math.max(0,8192-diagnostic.length)) })
   proc.stdin.on('error',()=>{ inputError = true })
@@ -210,9 +225,10 @@ export async function executeClaude(binary:string,job:ClaudeRun,progress:Progres
     }
     return reply
   } finally {
-    signal.removeEventListener('abort',stop)
+    signal.removeEventListener('abort',cancel)
     stop()
     await exited
-    launch?.cleanup()
+    try { launch?.cleanup() }
+    finally { if (interrupted && proc.signalCode==='SIGKILL') job.onStopped?.() }
   }
 }

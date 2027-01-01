@@ -46,8 +46,8 @@ function fixture(t) {
       model:provider==='agy-cli'?'default':'sonnet',effort:provider==='agy-cli'?'default':'medium',...p})
   }
   async function members() {
-    const alice=start()
-    const bob=start('agy-cli')
+    const alice=start('claude-cli',{title:'Alice'})
+    const bob=start('agy-cli',{title:'Bob'})
     jobs[0].answer('Ready, Alice.')
     const bobNative=jobs[1].answer('Ready, Bob.')
     await tick()
@@ -86,7 +86,7 @@ test('confirming a new Codex identity preserves its authorized question through 
 })
 
 test('managed CLI members exchange a question when the peer is idle and the original dispatch finishes',async t=>{
-  const {members,jobs,follow,request,result,state,brief,publish,home}=fixture(t)
+  const {members,jobs,follow,request,result,state,brief,publish,restart,home}=fixture(t)
   const {alice,bob,aliceNative,bobNative}=await members()
   publish(0,'Zero is a significant value.')
   const peerTask=follow(bob,{text:'A separate review already running.'})
@@ -127,15 +127,40 @@ test('managed CLI members exchange a question when the peer is idle and the orig
   await tick()
   assert.equal(result(assignment).reply,'Confirmed that the export preserves zero.')
   assert.equal(brief().tasks.length,4)
-  assert.equal(brief().tasks.find(task=>task.messageId===assignment.messageId).status,'review')
-  const timeline=state().messages
-  for (const threadId of [alice.threadId,bob.threadId]) {
-    const exchange=timeline.filter(message=>message.threadId===threadId && message.text.startsWith('【成员交流'))
-    assert.deepEqual(exchange.map(message=>message.text),[
-      '【成员交流 · 提问】\nDoes the CSV preserve zero?','【成员交流 · 答复】\nYes. The second row contains zero.',
-    ])
+  const task=brief().tasks.find(task=>task.messageId===assignment.messageId)
+  assert.equal(task.status,'review')
+  function assertExchange() {
+    const timeline=state().messages
+    const exchanges=timeline.filter(message=>message.kind!=='activity' && message.exchange?.kind==='peer')
+    assert.equal(exchanges.length,4)
+    assert.equal(new Set(exchanges.map(message=>message.id)).size,4)
+    const link={runId:assignment.messageId,taskId:task.id,version:1,attempt:1,status:'answered'}
+    for (const {threadId} of [alice,bob]) {
+      const [question,answer]=exchanges.filter(message=>message.threadId===threadId)
+      assert.equal(question.text,'【成员交流 · 提问】\nDoes the CSV preserve zero?')
+      assert.equal(answer.text,'【成员交流 · 答复】\nYes. The second row contains zero.')
+      for (const [message,from,to] of [[question,'Alice','Bob'],[answer,'Bob','Alice']]) {
+        assert.deepEqual(message.exchange,{...link,kind:'peer',messageId:message.id,threadId,from,to})
+      }
+      if (threadId===bob.threadId) assert.equal(question.id,peer.messageId)
+    }
+    assert.deepEqual(timeline.find(message=>message.id==='activity-'+peer.messageId).exchange,
+      exchanges.find(message=>message.id===peer.messageId).exchange)
+    const workerPrompt=timeline.find(message=>message.id===assignment.messageId)
+    assert.deepEqual(workerPrompt.exchange,{...link,kind:'assignment',messageId:workerPrompt.id,
+      threadId:alice.threadId,from:'Coordinator',to:'Alice'})
+    const report=timeline.find(message=>message.id==='report-'+assignment.messageId)
+    assert.equal(report.threadId,null)
+    const original=timeline.find(message=>message.id===report.exchange.messageId)
+    assert.equal(original.threadId,alice.threadId)
+    assert.equal(original.text,report.text)
+    assert.deepEqual(report.exchange,{...link,kind:'report',messageId:original.id,
+      threadId:alice.threadId,from:'Alice',to:'Coordinator'})
+    assert.deepEqual(original.exchange,report.exchange)
   }
-  assert.equal(timeline.filter(message=>!message.threadId && message.text.startsWith('【成员交流')).length,0)
+  assertExchange()
+  restart()
+  assertExchange()
 })
 
 test('question envelopes cannot select a recipient or authorize a second question',async t=>{

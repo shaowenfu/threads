@@ -27,7 +27,13 @@ In creative mode, **Enter** tries to add input to the active Codex turn. If Desk
 
 **插话** or **Ctrl+Enter** (⌘+Enter on Mac) targets only the current turn. A workbench-created Coordinator uses the connection that started that turn. An existing Desktop chat can accept [turn/steer](https://developers.openai.com/codex/app-server/#steer-an-active-turn) only if the connected server controls that turn. If a separate Desktop process owns it, the draft stays in the browser. Use the original window for immediate input or choose **排队**. Threads never retries an uncertain delivery. Check Desktop before sending it again. Claude and Antigravity wait for an idle session.
 
-Paste images in the right-hand input, with or without text. Each message can include up to four PNG, JPEG, WebP or GIF images totaling 5 MiB. Unsent images stay in this tab until reload. Submitted images remain in the private workbench directory. A connected child receives local file paths and needs read access to view them.
+For a connected desktop member, paste images in the right-hand input, with or without text. Each message can include up to four PNG, JPEG, WebP or GIF images totaling 5 MiB. Unsent images stay in this tab until reload. Submitted images remain in the private workbench directory. A connected child receives local file paths and needs read access to view them.
+
+### Talk to a member
+
+Open a CLI member in the right pane to chat with its original session. A busy member can queue up to 12 text messages. You can withdraw one before it starts. The member keeps its working copy and reads model and effort settings when it starts each turn. Direct chat can change that copy. Its replies stay in the member timeline and do not replace earlier task evidence or submit a patch for review. An unconfirmed stop or interrupted run requires a check before the queue can continue.
+
+Correspondence between agents is collapsed in both timelines. Expand it to inspect the source, original message, status and linked task or jump to the other pane. Threads matches receipts by ID, even if a user sends the same text. An already connected Codex Desktop conversation still receives bridge reports as native input. Scrolling up pauses automatic following. The down arrow returns to the latest message.
 
 ### Continue a Codex Desktop conversation
 

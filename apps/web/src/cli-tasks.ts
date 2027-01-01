@@ -1,6 +1,7 @@
 import {WorkspaceIsolationFailure} from '../../../packages/adapters/src/native-workspace.ts'
 import {execution,executionOptions} from './execution.ts'
 import {memberLifecycle} from './member-lifecycle.ts'
+import {cliSessionTail,memberChat} from './member-chat.ts'
 import {CodexFailure,codexRunner} from './codex-run.ts'
 import {randomUUID,createHash} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
@@ -19,9 +20,10 @@ export function isCliProvider(provider:unknown):provider is CliProvider {
   return provider==='claude-cli' || provider==='agy-cli' || provider==='codex-cli'
 }
 
-type Task = ClaudeRun & {provider:CliProvider;threadId:string;messageId:string;projectId:string;askPeer?:true}
+type Task = ClaudeRun & {provider:CliProvider;threadId:string;messageId:string;projectId:string;askPeer?:true;direct?:true}
 type Question = {origin:Task;text:string}
 type Turn = {task:Task;question?:Question;continuation?:true}
+type Terminal = 'answered'|'unknown'|'failed'|'cancelled'
 type Owner = {projectId:string;path:string}
 type Member = {id:string;provider:CliProvider;sessionId:string;model:string;effort:string;status:string;confirmed:number}
 type Params = Record<string,unknown>
@@ -56,7 +58,14 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     brief:ReturnType<typeof projectBrief>,home:string) {
   const jobs=execution(db,home)
   const bump = ()=>db.exec('UPDATE state SET version=version+1')
-  const exchange = transaction(()=>teamExchange(db))
+  const exchange = transaction(()=>{
+    db.exec(`CREATE TABLE IF NOT EXISTS cli_cancellations (
+      message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id) ON DELETE CASCADE,
+      requested_at INTEGER NOT NULL
+    ) STRICT`)
+    return teamExchange(db)
+  })
+  const direct = memberChat(db,record)
   const lifecycle = memberLifecycle(db)
   const owner = db.prepare(`SELECT p.id AS projectId,p.path FROM projects p JOIN coordinators c ON p.id=c.project_id
     WHERE c.session_id=?`)
@@ -65,29 +74,45 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     JOIN threads t ON t.id=x.thread_id WHERE x.coordinator_id=? AND t.project_id=? AND t.id=?`)
   const busy = db.prepare("SELECT 1 FROM deliveries WHERE session_id=? AND delivery='running'")
   const pending = db.prepare("SELECT provider FROM deliveries WHERE message_id=? AND provider IN ('claude-cli','agy-cli','codex-cli') AND delivery='running'")
-  const blocked = db.prepare("SELECT delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1")
+  const blocked = db.prepare(cliSessionTail)
   const addDelivery = db.prepare(`INSERT INTO deliveries(message_id,session_id,session_name,delivery,provider,source)
     VALUES (?,?,?,'running',?,?)`)
   const startActivity = db.prepare("INSERT INTO child_activity(message_id,status,started_at) VALUES (?,'running',?)")
+  const cancellable = db.prepare(`SELECT d.delivery FROM deliveries d JOIN messages m ON m.id=d.message_id
+    JOIN threads t ON t.id=m.thread_id AND t.project_id=m.project_id AND t.status='open'
+    JOIN cli_members x ON x.thread_id=t.id AND x.coordinator_id=?
+    JOIN child_bindings b ON b.thread_id=t.id AND b.session_id=d.session_id AND b.provider=d.provider
+    WHERE m.project_id=? AND m.id=? AND b.provider IN ('claude-cli','agy-cli','codex-cli')`)
+  const cancellation = db.prepare('SELECT 1 FROM cli_cancellations WHERE message_id=?')
+  const markCancellation = db.prepare('INSERT OR IGNORE INTO cli_cancellations VALUES (?,?)')
+  const clearCancellation = db.prepare('DELETE FROM cli_cancellations WHERE message_id=?')
+  const isCancelling = (messageId:string)=>Boolean(cancellation.get(messageId))
   function requireMember(coordinator:string,project:string,id:string) {
     const row = member.get(coordinator,project,id) as Member|undefined
     if (!row) throw new WorkbenchError(403,'此子会话不属于当前 Coordinator。')
     return row
   }
+  function launchName(model:string,effort:string) {
+    return [model==='default'?'默认模型':model,effort==='default'?'默认等级':effort].join(' · ')
+  }
   function launchDelivery(messageId:string,sessionId:string,provider:CliProvider,model:string,effort:string,source:string|null=null) {
-    addDelivery.run(messageId,sessionId,[model==='default'?'默认模型':model,effort==='default'?'默认等级':effort].join(' · '),provider,source)
+    addDelivery.run(messageId,sessionId,launchName(model,effort),provider,source)
     startActivity.run(messageId,Date.now())
   }
-  function saveFinish(id:string, state:'answered'|'unknown'|'failed', reply?:string, reason?:string) {
+  function saveFinish(id:string, state:Terminal, reply?:string, reason?:string) {
     const target=pending.get(id)
     if (!target) return false
+    const stopping=isCancelling(id)
+    if (state==='answered' && stopping) state='unknown'
     const m = db.prepare('SELECT project_id,thread_id FROM messages WHERE id=?').get(id)!
-    const replyId = reply ? record(String(m.project_id),String(m.thread_id),'message',reply) : null
-    const error = state==='unknown' ? '任务中断，结果待核对。未自动重发。'
+    const replyId = state==='answered' && reply ? record(String(m.project_id),String(m.thread_id),'message',reply) : null
+    const error = state==='unknown' ? (stopping?'停止结果待核对。未自动重发。':'任务中断，结果待核对。未自动重发。')
+      : state==='cancelled' ? '已确认停止。'
       : state==='failed' ? (reason ?? (target.provider==='codex-cli'?'Codex CLI 未返回结果，请检查工作目录和本机服务。':target.provider==='agy-cli'?'未确认 Antigravity CLI 返回结果，请检查安装、登录或模型。':'未确认 Claude Code 返回结果。请检查安装、登录、模型或权限。')) : null
     db.prepare('UPDATE deliveries SET delivery=?,reply_id=?,error=? WHERE message_id=?').run(state,replyId,error,id)
     db.prepare('UPDATE child_activity SET status=?,completed_at=? WHERE message_id=?')
-      .run(reply?'completed':state==='unknown'?'unconfirmed':'failed',Date.now(),id)
+      .run(replyId?'completed':state==='unknown'?'unconfirmed':state==='cancelled'?'interrupted':'failed',Date.now(),id)
+    if (stopping) clearCancellation.run(id)
     bump()
     return true
   }
@@ -136,6 +161,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     if (busy.get(m.sessionId)) throw new WorkbenchError(409,'任务运行中，请等结果后再操作。')
     let task:Task|undefined
     if (text) {
+      if (direct.hasPending(threadId)) throw new WorkbenchError(409,'成员还有直接消息待发，请先处理队列。')
       if ((specification || peerId) && jobs.isWorkspace(threadId)) throw new WorkbenchError(409,'工作目录成员请直接派单，文件供稿和问答请另选文本成员。')
       if(peerId && jobs.isWorkspace(peerId)) throw new WorkbenchError(409,'仅向文本成员发起会话问答。')
       const peer=peerId ? requireMember(coordinator,projectId,peerId) : undefined
@@ -156,10 +182,10 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     } else if (op==='state') {
       lifecycle.set(coordinator,threadId,p.state,p.reason)
     } else if (op==='resolve') {
-      const row = db.prepare("SELECT message_id,delivery FROM deliveries WHERE session_id=? ORDER BY rowid DESC LIMIT 1").get(m.sessionId)
+      const row = blocked.get(m.sessionId)
       if (row?.delivery!=='unknown' || row.message_id!==resolution) throw new WorkbenchError(409,'没有待核对的任务。')
       db.prepare("UPDATE deliveries SET delivery=?,error=? WHERE message_id=?").run(account?'failed':'cancelled',
-        account ? (m.provider==='codex-cli'?'请核对 Codex CLI 的登录状态。':m.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message) : '已由 Coordinator 核对并结束，未重发。',row.message_id)
+        account ? (m.provider==='codex-cli'?'请核对 Codex CLI 的登录状态。':m.provider==='agy-cli'?'请核对 Antigravity CLI 的登录状态。':new ClaudeFailure('account').message) : '已核对并结束，未重发。',row.message_id)
       db.prepare('UPDATE child_activity SET status=? WHERE message_id=?').run(account?'failed':'interrupted',row.message_id)
     } else {
       if (op!=='archive' && op!=='restore') throw new WorkbenchError(400,'未知操作。')
@@ -175,7 +201,31 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
     return {receipt:task?{threadId,messageId:task.messageId}:{threadId},task}
   }
   return {
-    jobs,lifecycle,
+    jobs,lifecycle,direct,isCancelling,
+    takeDirect() {
+      return transaction(()=>{
+        const tasks=direct.take(launchName)
+        for (const task of tasks) startActivity.run(task.messageId,Date.now())
+        if (tasks.length) bump()
+        return tasks
+      })
+    },
+    requestStop(p:Params,tracked:boolean) {
+      const coordinator=readId(p.coordinatorId,'Coordinator')
+      const messageId=readId(p.messageId,'派发')
+      const defer=db.isTransaction
+      const request=()=>{
+        const matches=owner.all(coordinator) as Owner[]
+        if (matches.length>1) throw new WorkbenchError(409,'此 Codex 会话绑定了多个项目。'+coordinatorUnbindHint)
+        const delivery=matches.length===1 ? cancellable.get(coordinator,matches[0].projectId,messageId) : undefined
+        if (!delivery) throw new WorkbenchError(403,'该消息不属于当前 Coordinator 和成员。')
+        if (delivery.delivery!=='running' || !tracked) throw new WorkbenchError(409,'该消息已离开执行。')
+        if (markCancellation.run(messageId,Date.now()).changes) bump()
+      }
+      if (defer) request()
+      else transaction(request)
+      return defer
+    },
     canRepair(task:Task) {
       return !!db.prepare(`SELECT 1 FROM task_attempts a JOIN project_tasks t ON t.id=a.task_id
         JOIN coordinators c ON c.project_id=t.project_id AND c.session_id=t.coordinator_id
@@ -183,7 +233,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
         WHERE a.message_id=? AND a.attempt=t.attempt AND t.version=a.version AND d.delivery='running'
         AND x.version IS x.latest`).get(task.messageId)
     },
-    finish(id:string,state:'answered'|'unknown'|'failed',reply?:string,reason?:string) {
+    finish(id:string,state:Terminal,reply?:string,reason?:string) {
       return transaction(()=>saveFinish(id,state,reply,reason))
     },
     steps(id:string):Activity['steps'] {
@@ -225,6 +275,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
           saveFinish(origin.messageId,'failed',undefined,exchangeBlocked)
           return
         }
+        if (direct.hasPending(link.peerThreadId)) return 'waiting'
         let prompt:string
         try { prompt=peerQuestion(link,text) } catch (error) {
           if (!(error instanceof WorkbenchError)) throw error
@@ -250,7 +301,8 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
           saveFinish(origin.messageId,'failed',undefined,link?exchangeBlocked:exchangeExpired)
           return
         }
-        record(origin.projectId,origin.threadId,'message',answerLabel(answer))
+        const relayed=record(origin.projectId,origin.threadId,'message',answerLabel(answer))
+        exchange.relayed(origin.messageId,relayed)
         return {...origin,askPeer:undefined,resume:true,sessionId:link.sourceSessionId,text:peerContinuation(text,answer)}
       })
     },
@@ -261,10 +313,10 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
         } else saveFinish(task.messageId,'failed',undefined,exchangeExpired)
       })
     },
-    failQuestion({origin}:Question,peer:Task,state:'unknown'|'failed',reason?:string) {
+    failQuestion({origin}:Question,peer:Task,state:'unknown'|'failed'|'cancelled',reason?:string) {
       transaction(()=>{
         saveFinish(peer.messageId,state,undefined,reason)
-        saveFinish(origin.messageId,state,undefined,exchangeBlocked)
+        saveFinish(origin.messageId,state==='cancelled'?'failed':state,undefined,exchangeBlocked)
       })
     },
     // Codex and agy allocate identities after launch. Replace the provisional
@@ -286,6 +338,7 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
           if (db.prepare('SELECT 1 FROM deliveries WHERE session_id=? UNION SELECT 1 FROM coordinators WHERE session_id=? UNION SELECT 1 FROM managed_leads WHERE native_id=?').get(id,id,id)) throw Error('Duplicate session')
           db.prepare('UPDATE child_bindings SET session_id=? WHERE thread_id=?').run(id,task.threadId)
           db.prepare('UPDATE deliveries SET session_id=? WHERE message_id=?').run(id,task.messageId)
+          direct.identify(task.threadId,task.provider,task.sessionId,id)
           db.prepare('UPDATE cli_members SET confirmed=1 WHERE thread_id=?').run(task.threadId)
           bump()
         }
@@ -314,10 +367,18 @@ export function cliTasks(db:DatabaseSync, transaction:<T>(fn:()=>T)=>T,
 }
 
 export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,changed:()=>void,agy:RunAgy=runAgy,codex:RunAgy=codexRunner(undefined)) {
-  const active = new Map<string,{controller:AbortController;question?:Question}>()
+  const active = new Map<string,{controller:AbortController;question?:Question;cancelling:boolean}>()
   const waiting = new Map<string,Question>()
+  let closed=false
+  function drain() {
+    if (closed) return
+    const tasks=store.takeDirect()
+    for (const task of tasks) void execute({task})
+    if (tasks.length) changed()
+  }
   function deliverQuestions() {
     for (const [id,question] of waiting) {
+      if (store.isCancelling(id)) continue
       const peer=store.launchQuestion(question)
       if (peer==='waiting') continue
       waiting.delete(id)
@@ -326,7 +387,8 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
   }
   async function execute({task,question,continuation}:Turn) {
     const controller = new AbortController()
-    active.set(task.messageId,{controller,question})
+    const current={controller,question,cancelling:false}
+    active.set(task.messageId,current)
     const isCodex=task.provider==='codex-cli'
     const isAgy = task.provider==='agy-cli'
     const label=continuation?'收到成员答复，正在继续原任务':question?'正在投递成员提问'
@@ -334,9 +396,11 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     const steps=continuation ? store.steps(task.messageId).slice(0,96) : []
     steps.push({kind:'agent',text:label})
     let confirmed = false
+    let invoked=false,providerFinished=false,providerStopped=false
     let idle:NodeJS.Timeout|undefined
     let timer:NodeJS.Timeout|undefined
     let next:Task|undefined
+    const stopping=()=>current.cancelling || store.isCancelling(task.messageId)
     function flush() {
       clearTimeout(timer)
       timer = undefined
@@ -344,7 +408,7 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     }
     try {
       const progress:Parameters<RunClaude>[1]=(kind,text)=>{
-        if (!active.has(task.messageId)) return
+        if (!active.has(task.messageId) || current.cancelling) return
         if (kind==='agent' && !isAgy && !isCodex) confirmed = true
         idle?.refresh()
         const last = steps.at(-1)
@@ -359,18 +423,30 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       signal.throwIfAborted()
       if(write) idle=setTimeout(()=>controller.abort(),600_000)
       const job:ClaudeRun={...task,...(ws?{execution:'workspace',path:ws.path}:{}),
-        onUsage:u=>{if(active.has(task.messageId)) store.jobs.saveUsage(task.messageId,u)}}
-      const invoke=()=>isAgy||isCodex ? (isCodex?codex:agy)(job,progress,signal,nativeId=>{
-        if (!active.has(task.messageId)) throw Error('Inactive delivery')
-        store.identify({...task,resume:job.resume,sessionId:job.sessionId},nativeId)
-        job.sessionId=nativeId
-        confirmed=true
-        changed()
-      }) : run(job,progress,signal)
+        onUsage:u=>{if(active.has(task.messageId) && !stopping()) store.jobs.saveUsage(task.messageId,u)},
+        onStopped:()=>{providerStopped=true}}
+      async function invoke() {
+        signal.throwIfAborted()
+        if (stopping()) throw Error('Stop requested')
+        invoked=true
+        providerStopped=false
+        providerFinished=false
+        const answer=await (isAgy||isCodex ? (isCodex?codex:agy)(job,progress,signal,nativeId=>{
+          if (!active.has(task.messageId)) throw Error('Inactive delivery')
+          store.identify({...task,resume:job.resume,sessionId:job.sessionId},nativeId)
+          job.sessionId=nativeId
+          confirmed=true
+          changed()
+        }) : run(job,progress,signal))
+        if (active.has(task.messageId) && !stopping()) providerFinished=true
+        return answer
+      }
       let answer=await invoke()
       if (!active.has(task.messageId)) return
+      signal.throwIfAborted()
+      if (stopping()) throw Error('Stop requested')
       if (!confirmed) throw Error('Missing session confirmation')
-      if(ws) {
+      if(ws && !task.direct) {
         progress('tool','正在独立检查工作目录改动')
         const report=await store.jobs.verify(task.messageId,ws,signal)
         if(report.status==='failed' && report.digest && store.canRepair(task)) {
@@ -380,14 +456,20 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
             (report.candidate?.status==='pass'?report.project?.candidate.detail:report.candidate?.detail??report.project?.candidate.detail??report.reason)?.slice(-1400)
           answer=await invoke()
           if (!active.has(task.messageId)) return
+          signal.throwIfAborted()
+          if (stopping()) throw Error('Stop requested')
           await store.jobs.verify(task.messageId,ws,signal)
         }
       }
+      if (!active.has(task.messageId)) return
+      signal.throwIfAborted()
+      if (stopping()) throw Error('Stop requested')
       // The final answer has a dedicated bubble. Keep the operation summary only.
       if (steps.at(-1)?.kind==='commentary') steps.pop()
       const inquiry=task.askPeer ? memberQuestion(answer) : undefined
       if (inquiry && steps.length<100) steps.push({kind:'agent',text:'等待目标成员答复'})
       flush()
+      if (stopping()) throw Error('Stop requested')
       if (question) next=store.relayAnswer(question,task,answer)
       else if (continuation) {
         if (memberQuestion(answer)) store.finish(task.messageId,'failed',undefined,'原任务在收到答复后仍未完成。')
@@ -399,7 +481,8 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     } catch (err) {
       const failure = err instanceof WorkspaceIsolationFailure || err instanceof CodexFailure || err instanceof WorkbenchError || err instanceof ClaudeFailure || err instanceof AgyFailure ? err : undefined
       if (active.has(task.messageId)) {
-        const state=confirmed && !failure?'unknown':'failed'
+        const state=stopping()?(!invoked || providerFinished || providerStopped?'cancelled':'unknown')
+          : confirmed && !failure?'unknown':'failed'
         if (question) store.failQuestion(question,task,state,failure?.message)
         else store.finish(task.messageId,state,undefined,failure?.message ?? (!confirmed && store.jobs.isWorkspace(task.threadId)?'无法启动工作目录，请核对仓库、隔离条件与登录。':undefined))
       }
@@ -409,6 +492,7 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
       if (active.delete(task.messageId)) {
         if (next) void execute({task:next,continuation:true})
         deliverQuestions()
+        drain()
         changed()
       }
     }
@@ -423,18 +507,33 @@ export function createCliRunner(store:ReturnType<typeof cliTasks>,run:RunClaude,
     request(op:string,p:Params) {
       const {receipt,task} = store.request(op,p)
       if (task) void execute({task})
+      if (op==='resolve') drain()
       changed()
       return receipt
     },
     cancel(p:Params) {
       const messageId=readId(p.messageId,'派发')
-      store.jobs.read(p)
       const current=active.get(messageId)
-      if(!current) throw new WorkbenchError(409,'该任务未在执行。')
-      current.controller.abort()
+      const parked=waiting.has(messageId)
+      const defer=store.requestStop(p,!!current || parked)
+      function stop() {
+        if (closed || !store.isCancelling(messageId)) return
+        if (current && active.get(messageId)===current) {
+          current.cancelling=true
+          current.controller.abort()
+        } else if (parked && waiting.delete(messageId)) {
+          store.finish(messageId,'cancelled')
+          drain()
+        }
+        changed()
+      }
+      if (defer) queueMicrotask(stop)
+      else stop()
       return {messageId}
     },
+    drain,isCancelling:store.isCancelling,
     close() {
+      closed=true
       for (const [id,{controller,question}] of active) {
         active.delete(id)
         controller.abort()

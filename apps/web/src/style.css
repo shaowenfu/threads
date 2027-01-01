@@ -595,3 +595,38 @@ dialog .error { color: #df5955 }
   .project-sources svg { width: 14px }
   .project-dialog footer button { min-width: 58px }
 }
+
+.timeline-frame { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; position: relative }
+#center > .timeline-frame { width: min(100%, 860px); margin-inline: auto }
+#center.empty > .timeline-frame { display: none }
+#center .timeline-frame #timeline { width: 100% }
+.timeline-latest {
+  position: absolute; inset-block-end: 12px; inset-inline-end: 14px; z-index: 1;
+  width: 36px; height: 36px; border: 1px solid var(--edge); border-radius: 50%;
+  color: var(--accent); background: var(--paper); box-shadow: var(--shadow);
+}
+.timeline-latest[hidden] { display: none }
+.timeline-latest svg { width: 19px; height: 19px }
+.member-controls { display: contents }
+.edit-thread-binding[hidden], .cli-execution[hidden] { display: none }
+.thread-connection:not(:has(:is(.thread-session-status, .cli-execution, button):not([hidden]))) { display: none }
+
+.timeline > .exchange-entry { margin-block-end: 6px }
+.timeline > .exchange-entry:last-child { margin-block-end: 0 }
+.exchange-entry { min-width: 0; border: 1px solid var(--line); border-radius: 9px; background: var(--soft) }
+.exchange-row { display: flex; align-items: center; gap: 2px; min-width: 0; padding: 1px 5px }
+.exchange-toggle {
+  display: flex; flex: 1; gap: 6px; min-height: 31px; justify-content: flex-start;
+  padding: 0 5px; color: var(--ink); font-size: 12px; text-align: start;
+}
+.exchange-toggle > svg { width: 13px; height: 13px; color: var(--muted); transform: rotate(-90deg) }
+.exchange-toggle[aria-expanded=true] > svg { transform: none }
+.exchange-toggle time { margin-inline-start: auto; font-size: 11px }
+.exchange-status { max-width: 37%; padding: 1px 4px; color: var(--low); background: var(--paper); border-radius: 4px; font-size: 11px }
+.exchange-status:is([data-status=failed],[data-status=unknown],[data-status=blocked],[data-status=stale]) { color: var(--brief-alert) }
+.exchange-row .icon, .exchange-links .icon { width: 25px; height: 25px }
+.exchange-row .icon svg, .exchange-links svg { width: 14px; height: 14px }
+.exchange-body { border-top: 1px solid var(--line); padding: 8px 11px; background: var(--paper); border-radius: 0 0 8px 8px }
+.exchange-body .delivery-error { margin: 0 0 5px }
+.exchange-links { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-block-start: 7px; color: var(--low); font-size: 11px }
+.exchange-link { padding: 3px 5px; color: var(--accent); font-size: 12px }

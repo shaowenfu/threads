@@ -4,7 +4,7 @@ import {WorkbenchError,coordinatorUnbindHint,readText} from './workbench-store.t
 export type LifecycleState='idle'|'working'|'waiting_user'|'waiting_peer'|'blocked'|'archived'
 export type MemberLifecycle={lifecycle:LifecycleState;lifecycleReason?:string}
 type ManualState=Exclude<LifecycleState,'working'|'archived'>
-type ThreadRow={status:'open'|'done';projectId:string;owner:string|null;coordinator:string|null;
+type ThreadRow={status:'open'|'done';projectId:string;owner:string|null;coordinator:string|null;confirmed:number|null;
   session:string|null;provider:string|null;uniqueOwner:number}
 type DeliveryRow={delivery:string;verification:string|null}
 
@@ -27,7 +27,7 @@ export function installLifecycle(db:DatabaseSync):void {
 
 export function memberLifecycle(db:DatabaseSync) {
   const thread=db.prepare(`SELECT t.status,t.project_id AS projectId,m.coordinator_id AS owner,c.session_id AS coordinator,
-      b.session_id AS session,b.provider,NOT EXISTS(SELECT 1 FROM coordinators other
+      m.confirmed,b.session_id AS session,b.provider,NOT EXISTS(SELECT 1 FROM coordinators other
         WHERE other.session_id=c.session_id AND other.project_id<>t.project_id) AS uniqueOwner
     FROM threads t LEFT JOIN cli_members m ON m.thread_id=t.id
     LEFT JOIN coordinators c ON c.project_id=t.project_id LEFT JOIN child_bindings b ON b.thread_id=t.id
@@ -39,9 +39,12 @@ export function memberLifecycle(db:DatabaseSync) {
     JOIN messages m ON m.id=d.message_id LEFT JOIN coordinator_requests r ON r.message_id=d.message_id
     WHERE m.thread_id=? AND m.project_id=? AND d.session_id=? AND d.provider=?
       AND (r.coordinator_id IS NULL OR r.coordinator_id=?)
+      AND (d.source IS NOT 'member-chat' OR d.delivery NOT IN ('scheduled','withdrawn'))
     ORDER BY CASE WHEN d.delivery IN ('scheduled','waiting','steering','steered','sending','sent','queued','running')
       OR (d.delivery='native' AND activity.status='running') THEN 0
       WHEN d.delivery='held' THEN 1 ELSE 2 END,d.rowid DESC LIMIT 1`)
+  const queue=db.prepare(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+    WHERE m.thread_id=? AND d.session_id=? AND d.provider=? AND d.source='member-chat' AND d.delivery='scheduled' LIMIT 1`)
   const exchange=db.prepare(`SELECT a.thread_id AS source FROM team_exchanges e
     JOIN deliveries d ON d.message_id=e.message_id AND d.delivery='running'
     JOIN messages m ON m.id=d.message_id AND m.project_id=e.project_id
@@ -82,9 +85,10 @@ export function memberLifecycle(db:DatabaseSync) {
     const current=row.session && row.provider
       ? delivery.get(threadId,row.projectId,row.session,row.provider,row.coordinator) as DeliveryRow|undefined : undefined
     const managed=isOwner(row,row.coordinator)
+    const scheduled=managed && Boolean(queue.get(threadId,row.session,row.provider))
     const question=managed ? exchange.get(row.projectId,row.coordinator,threadId,threadId) as {source:string}|undefined : undefined
     const opinion=managed ? manual.get(threadId,row.coordinator,row.session,row.provider) as {lifecycle:ManualState;reason:string|null}|undefined : undefined
-    return {current,question,opinion,working:!!current && activeDeliveries.has(current.delivery)}
+    return {current,question,opinion,scheduled,working:!!current && activeDeliveries.has(current.delivery)}
   }
 
   return {
@@ -92,12 +96,13 @@ export function memberLifecycle(db:DatabaseSync) {
       const row=thread.get(threadId) as ThreadRow|undefined
       if (row?.status==='done') return {lifecycle:'archived'}
       if (!row || (row.owner && !isOwner(row,row.coordinator))) return {lifecycle:'idle'}
-      const {current,question,opinion,working}=observations(threadId,row)
+      const {current,question,opinion,working,scheduled}=observations(threadId,row)
       if (question?.source===threadId) return {lifecycle:'waiting_peer',lifecycleReason:'正在等待成员答复。'}
       if (working) return {lifecycle:'working'}
       if (current?.delivery==='held') return {lifecycle:'waiting_user',lifecycleReason:'请在原会话确认待处理操作。'}
       if (question) return {lifecycle:'waiting_peer',lifecycleReason:'有成员提问待答复。'}
       if (current?.delivery==='unknown') return {lifecycle:'blocked',lifecycleReason:'上次执行结果待核对。'}
+      if (scheduled && row.confirmed) return {lifecycle:'working'}
       if (opinion) return {lifecycle:opinion.lifecycle,...(opinion.reason?{lifecycleReason:opinion.reason}:{})}
       if (current?.verification==='failed') return {lifecycle:'blocked',lifecycleReason:'工作副本未通过检查，请查看文件变更。'}
       if (current?.delivery==='failed') return {lifecycle:'blocked',lifecycleReason:'上次执行失败，请查看派发结果。'}
@@ -109,8 +114,8 @@ export function memberLifecycle(db:DatabaseSync) {
       const note=next==='idle'?null:readText(reason,'成员状态原因',reasonLimit)
       const row=requireOwner(coordinatorId,threadId)
       if (row.status!=='open') throw new WorkbenchError(409,'请先恢复该成员。')
-      const {current,question,working}=observations(threadId,row)
-      if (working || question || current?.delivery==='held' || current?.delivery==='unknown') {
+      const {current,question,working,scheduled}=observations(threadId,row)
+      if (working || scheduled || question || current?.delivery==='held' || current?.delivery==='unknown') {
         throw new WorkbenchError(409,'请先确认进行中或待核对的派发。')
       }
       save.run(threadId,coordinatorId,row.session,row.provider,next,note)
@@ -119,9 +124,9 @@ export function memberLifecycle(db:DatabaseSync) {
     checkArchive(coordinatorId:string,threadId:string):void {
       const row=requireOwner(coordinatorId,threadId)
       if (row.status==='done') return
-      const {current,question,opinion,working}=observations(threadId,row)
+      const {current,question,opinion,working,scheduled}=observations(threadId,row)
       if (current?.delivery==='unknown') throw new WorkbenchError(409,'请先核对中断任务。')
-      if (working || question || current?.delivery==='held' || opinion?.lifecycle==='waiting_user' || opinion?.lifecycle==='waiting_peer') {
+      if (working || scheduled || question || current?.delivery==='held' || opinion?.lifecycle==='waiting_user' || opinion?.lifecycle==='waiting_peer') {
         throw new WorkbenchError(409,'成员仍有执行中或等待处理的任务。')
       }
     }

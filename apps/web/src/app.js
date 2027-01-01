@@ -42,7 +42,7 @@ const cliChoice = t => [!t.model || t.model === 'default' ? '默认模型' : t.m
   !t.effort || t.effort === 'default' ? '默认等级' : t.effort].join(' · ')
 const isCli = thread => Object.hasOwn(cliProviders, thread?.provider)
 const externalProvider = thread => isCli(thread) || Object.hasOwn(childProviders, thread?.provider) ? thread.provider : ''
-const externalSession = thread => externalProvider(thread) ? thread.sessionId : ''
+const externalSession = thread => externalProvider(thread) ? thread.sessionId || (isCli(thread) ? 'pending:' + thread.id : '') : ''
 const antigravityStatus = (connected, waiting = false) => childProviders.antigravity +
   (!connected ? ' 未连接' : waiting ? ' 处理中' : ' 已连接')
 const pendingDeliveries = new Set(['sending', 'queued', 'running'])
@@ -123,6 +123,7 @@ app.addEventListener('paste', e => {
   if (!files.length) return
   e.preventDefault()
   const form = e.target.form, key = form.dataset.draft
+  if (isCli({provider:form.dataset.externalProvider})) return notify('此成员仅接收文字，请在工作副本内引用文件。')
   if (sendingDrafts.has(key)) return notify('正在发送，请稍后再粘贴。')
   const images = draftImages.get(key) || []
   const all = [...images.map(i => i.file), ...files]
@@ -404,15 +405,15 @@ function activityStep(step) {
   }
   return row
 }
-function updateActivityEntry(entry, activity, before) {
+function updateActivityEntry(entry, activity, before, closedByDefault = false) {
   const {status, startedAt, completedAt, steps} = activity
   if (status !== before?.status) {
     entry.dataset.activityStatus = status
     const state = activityLabels[status]
     entry.querySelector('.activity-state').textContent = state
       ? state + (completedAt || status === 'running' ? ' · ' : '') : completedAt ? '' : '执行过程'
-    if (!before || status === 'running' || before.status === 'running') {
-      entry.querySelector('.activity-details').open = status === 'running'
+    if (!before || (!closedByDefault && (status === 'running' || before.status === 'running'))) {
+      entry.querySelector('.activity-details').open = !closedByDefault && status === 'running'
     }
   }
   entry.dataset.startedAt = startedAt
@@ -506,9 +507,81 @@ function updateMessageToggles(toggles) {
   toggles.forEach((toggle, i) => { toggle.hidden = hidden[i] })
 }
 const messageSizes = new ResizeObserver(entries => {
-  for (const {target} of entries) updateMessageToggles(target.querySelectorAll('.message-toggle'))
+  for (const {target} of entries) {
+    updateMessageToggles(target.querySelectorAll('.message-toggle'))
+    const view = timelineViews.get(target)
+    if (view && target.clientHeight) {
+      if (view.deferred) restoreTimelinePosition(target,view,view.deferred)
+      else if (view.following) target.scrollTop = target.scrollHeight
+      view.jump.hidden = timelineAtEnd(target)
+    }
+  }
 })
-function feedEntry(m) {
+const exchangeKinds = {assignment:'派单',report:'回报',peer:'成员往来',response:'回信',notice:'来信'}
+function exchangeEntry(m, childId) {
+  const x = m.exchange
+  const template = document.createElement('template')
+  const kind = exchangeKinds[x.kind] || '内信'
+  const state = m.cancelling ? 'stopping' : x.status || m.delivery || m.reportStatus
+  const label = m.stale ? '已过期' : m.cancelling ? '停止中' : taskLabels[state] || noticeLabels[state] || kind
+  const from = x.from || '成员', to = x.to || '成员'
+  const direction = from + ' → ' + to
+  const notice = !m.threadId && ['notice','response'].includes(x.kind)
+  const projected = Boolean(childId && notice)
+  const traceChild = projected ? '' : x.threadId
+  const trace = notice ? m.id :
+    project.messages.find(item => item.threadId === traceChild && item.id === x.messageId && (item.id !== m.id || !childId))?.id ||
+    project.messages.find(item => item.threadId === traceChild && item.id === x.runId && item.id !== m.id)?.id
+  const canTrace = projected || (project.threads.some(thread => thread.id === traceChild) && (!childId || trace))
+  const traceLabel = projected ? '在中栏定位原文' : trace ? '在子会话中定位' : '打开子会话'
+  const expandedKey = draftKey('exchange:' + m.id)
+  const expanded = sessionStorage.getItem(expandedKey) === '1'
+  const canCancel = !projected && m.kind === 'prompt' && m.id === x.messageId &&
+    (m.delivery === 'scheduled' || (!m.threadId && ['queued','waiting'].includes(m.delivery)))
+  template.innerHTML = `<article class="exchange-entry" data-entry="${esc(m.id)}">
+    <div class="exchange-row">
+      <button type="button" class="exchange-toggle" aria-expanded="${expanded}" title="${esc(direction + ' · ' + kind)}">
+        ${icon('down')}<span class="truncate">${esc(direction)}</span>
+        <span class="exchange-status truncate" data-status="${esc(m.stale ? 'stale' : state)}">${esc(label)}</span>${stamp(m.createdAt)}
+      </button>
+      ${canTrace ? `<button type="button" class="icon" data-action="result" data-id="${esc(projectId)}"
+        data-child="${esc(traceChild)}" data-entry="${esc(trace)}" ${projected ? 'data-keep-thread' : ''}
+        title="${traceLabel}" aria-label="${traceLabel}">${icon('thread')}</button>` : ''}
+      ${canCancel ? `<button type="button" class="exchange-link" data-action="cancel-coordinator" data-id="${esc(m.id)}">撤回</button>` : ''}
+    </div>
+    <div class="exchange-body" ${expanded ? '' : 'hidden'}>
+      ${m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
+      <div class="rich-message"></div>
+      <div class="exchange-links">
+        ${button('copy','copy','复制原文',m.id)}
+        ${x.taskId ? `<button type="button" class="exchange-link" data-action="brief-task" data-id="${esc(x.taskId)}">
+          ${icon('board')}查看任务与交付</button>` : ''}
+        ${x.version != null ? `<span>要求 v${esc(x.version)}</span>` : ''}
+        ${x.attempt != null ? `<span>第 ${esc(x.attempt)} 次派发</span>` : ''}
+      </div>
+    </div>
+  </article>`
+  const entry = template.content.firstElementChild
+  const body = entry.querySelector('.exchange-body')
+  const content = body.querySelector('.rich-message')
+  if (m.batchReply) {
+    renderBatchReply(content, m.batchReply)
+    const original = document.createElement('details')
+    const summary = document.createElement('summary')
+    summary.textContent = '查看原文'
+    original.append(summary,renderMessage(m))
+    content.append(original)
+  } else content.append(renderMessage(m))
+  entry.querySelector('.exchange-toggle').onclick = event => {
+    body.hidden = !body.hidden
+    event.currentTarget.setAttribute('aria-expanded', String(!body.hidden))
+    if (body.hidden) sessionStorage.removeItem(expandedKey)
+    else sessionStorage.setItem(expandedKey,'1')
+    timelineViews.get(entry.parentElement)?.remember()
+  }
+  return entry
+}
+function feedEntry(m, childId) {
   const template = document.createElement('template')
   if (m.kind === 'activity') {
     template.innerHTML = `<article class="activity-entry" data-entry="${esc(m.id)}">
@@ -517,8 +590,9 @@ function feedEntry(m) {
         <ol class="activity-steps" role="list"></ol>
       </details>
     </article>`
-    updateActivityEntry(template.content.firstElementChild, m.activity)
+    updateActivityEntry(template.content.firstElementChild, m.activity, undefined, Boolean(m.exchange && !m.threadId))
   } else if (isConversationEntry(m)) {
+    if (m.exchange) return exchangeEntry(m,childId)
     const prompt = m.kind === 'prompt'
     const reply = m.kind === 'reply' || m.kind === 'report'
     const desktop = m.source === 'desktop'
@@ -570,43 +644,116 @@ function feedEntry(m) {
   return template.content.firstElementChild
 }
 const feedEntries = new WeakMap()
+const timelineViews = new WeakMap()
+const timelineAtEnd = el => el.scrollHeight - el.scrollTop - el.clientHeight <= 3
+let reloadFocus = JSON.parse(sessionStorage.getItem('composer-focus'))
+sessionStorage.removeItem('composer-focus')
+window.addEventListener('pagehide',()=>{
+  const area = document.activeElement
+  if (area?.matches('.composer textarea') && area.form.dataset.draft) {
+    sessionStorage.setItem('composer-focus',JSON.stringify({
+      key:area.form.dataset.draft,start:area.selectionStart,end:area.selectionEnd,
+    }))
+  }
+})
+function positionInTimeline(el, remaining) {
+  const viewportTop = el.getBoundingClientRect().top
+  let low = 0, high = el.children.length
+  // Find the first visible message without measuring the entire history.
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (el.children[middle].getBoundingClientRect().bottom <= viewportTop) low = middle + 1
+    else high = middle
+  }
+  while (remaining && low < el.children.length && !remaining.has(el.children[low].dataset.entry)) low++
+  const anchor = el.children[low]
+  return {following:timelineAtEnd(el), top:el.scrollTop, id:anchor?.dataset.entry,
+    offset:anchor ? anchor.getBoundingClientRect().top - viewportTop : 0}
+}
+function timelineView(el) {
+  if (timelineViews.has(el)) return timelineViews.get(el)
+  const frame = document.createElement('div')
+  frame.className = 'timeline-frame'
+  const jump = document.createElement('button')
+  jump.type = 'button'
+  jump.className = 'timeline-latest'
+  jump.hidden = true
+  jump.title = jump.ariaLabel = '回到底部'
+  jump.innerHTML = icon('down')
+  el.before(frame)
+  frame.append(el,jump)
+  const view = {jump,following:true}
+  timelineViews.set(el,view)
+  view.remember = () => {
+    if (!view.key || !el.clientHeight || view.deferred) return
+    const position = positionInTimeline(el)
+    view.following = position.following
+    jump.hidden = position.following
+    sessionStorage.setItem(view.key,JSON.stringify(position))
+  }
+  el.addEventListener('scroll',view.remember,{passive:true})
+  jump.onclick = () => {
+    el.scrollTop = el.scrollHeight
+    view.remember()
+  }
+  return view
+}
+function restoreTimelinePosition(el, view, position, preserveScroll = false) {
+  view.following = position.following
+  if (!el.clientHeight) {
+    view.deferred = position
+    return
+  }
+  view.deferred = null
+  const anchor = feedEntries.get(el)?.get(position.id)?.node
+  if (position.following && !preserveScroll) el.scrollTop = el.scrollHeight
+  else if (anchor) el.scrollTop += anchor.getBoundingClientRect().top - el.getBoundingClientRect().top - position.offset
+  else el.scrollTop = position.top
+  view.jump.hidden = timelineAtEnd(el)
+}
 function needsUpdate(message, before) {
   return message.kind !== before.kind || message.reportStatus !== before.reportStatus || message.source !== before.source || message.sender !== before.sender ||
     message.senderTitle !== before.senderTitle || message.taskId !== before.taskId || message.taskVersion !== before.taskVersion || message.stale !== before.stale ||
     message.provider !== before.provider || message.createdAt !== before.createdAt ||
-    message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
+    message.cancelling !== before.cancelling || message.delivery !== before.delivery || message.error !== before.error || message.sessionName !== before.sessionName ||
     message.batchReply?.status !== before.batchReply?.status || message.batchReport !== before.batchReport ||
     message.text !== before.text || JSON.stringify(message.attachments) !== JSON.stringify(before.attachments) ||
-    JSON.stringify(message.media) !== JSON.stringify(before.media)
+    JSON.stringify(message.media) !== JSON.stringify(before.media) ||
+    JSON.stringify(message.exchange) !== JSON.stringify(before.exchange)
 }
-function feed(el, entries, preserveScroll = false) {
+function feed(el, entries, preserveScroll = false, childId = '') {
   if (!feedEntries.has(el)) messageSizes.observe(el)
-  const sameProject = el.dataset.project === projectId
-  const atEnd = !sameProject || (!preserveScroll && el.scrollHeight - el.scrollTop - el.clientHeight < 60)
-  const previous = sameProject ? feedEntries.get(el) || new Map() : new Map()
+  const view = timelineView(el)
+  const key = draftKey('timeline:' + childId)
+  const sameView = view.key === key
+  const previous = sameView ? feedEntries.get(el) || new Map() : new Map()
   const next = new Map()
   for (const message of entries) {
     if (!next.has(message.id)) next.set(message.id, message)
   }
 
-  const scrollTop = el.scrollTop
-  const viewport = el.getBoundingClientRect()
-  const anchor = atEnd ? null : Array.from(el.children).find(item =>
-    next.has(item.dataset.entry) && item.getBoundingClientRect().bottom > viewport.top)
-  const offset = anchor?.getBoundingClientRect().top
+  const position = (sameView && el.clientHeight ? positionInTimeline(el,next)
+    : JSON.parse(sessionStorage.getItem(key))) || {following:true,top:0}
+  view.key = key
+  view.following = position.following
   for (const item of Array.from(el.children)) {
-    if (!sameProject || !next.has(item.dataset.entry)) item.remove()
+    if (!sameView || !next.has(item.dataset.entry)) item.remove()
   }
   let cursor = el.firstElementChild
-  let nextAnchor
+  let focus
   const toggles = []
   for (const [id, message] of next) {
     const before = previous.get(id)
     let item = before?.node
     if (item && message.kind === 'activity' && before.message.kind === 'activity') {
-      updateActivityEntry(item, message.activity, before.message.activity)
+      updateActivityEntry(item, message.activity, before.message.activity, Boolean(message.exchange && !message.threadId))
     } else if (!item || needsUpdate(message, before.message)) {
-      const replacement = feedEntry(message)
+      const replacement = feedEntry(message,childId)
+      if (item?.contains(document.activeElement)) {
+        const action = document.activeElement.dataset.action
+        if (action) focus = replacement.querySelector(`[data-action="${CSS.escape(action)}"]`)
+        else if (document.activeElement.matches('.exchange-toggle')) focus = replacement.querySelector('.exchange-toggle')
+      }
       if (item === cursor) cursor = item.nextElementSibling
       item?.remove()
       item = replacement
@@ -615,14 +762,19 @@ function feed(el, entries, preserveScroll = false) {
     if (item !== before?.node) toggles.push(...item.querySelectorAll('.message-toggle'))
     cursor = item.nextElementSibling
     next.set(id, {message, node: item})
-    if (anchor?.dataset.entry === id) nextAnchor = item
   }
   updateMessageToggles(toggles)
-  el.dataset.project = projectId
   feedEntries.set(el, next)
-  if (atEnd) el.scrollTop = el.scrollHeight
-  else if (nextAnchor) el.scrollTop += nextAnchor.getBoundingClientRect().top - offset
-  else el.scrollTop = scrollTop
+  restoreTimelinePosition(el,view,position,preserveScroll)
+  focus?.focus({preventScroll:true})
+  if (reloadFocus && !sameView) {
+    const draft = el.parentElement.parentElement.querySelector('.composer textarea')
+    if (draft?.form.dataset.draft === reloadFocus.key && draft.getClientRects().length) {
+      draft.focus({preventScroll:true})
+      draft.setSelectionRange(reloadFocus.start,reloadFocus.end)
+      reloadFocus = null
+    }
+  }
 }
 function composer(el, id = '') {
   const dest = project.threads.find(t => t.id === target)
@@ -631,10 +783,11 @@ function composer(el, id = '') {
   const thread = main ? null : project.threads.find(t => t.id === id)
   const sessionId = externalSession(thread)
   const provider = externalProvider(thread)
-  const providerName = childProviders[provider]
+  const managed = isCli(thread)
+  const providerName = cliProviders[provider] || childProviders[provider]
   const key = main && project.coordinator
     ? draftKey(dest ? 'target:' + dest.id : 'coordinator:' + coordinator.id)
-    : draftKey(sessionId ? id + ':' + provider + ':' + sessionId : id)
+    : draftKey(managed ? id + ':' + provider : sessionId ? id + ':' + provider + ':' + sessionId : id)
   if (el.dataset.key !== key) {
     el.dataset.key = key
     el.innerHTML = `
@@ -645,6 +798,8 @@ function composer(el, id = '') {
         <div class="tools">
           ${main ? button('mention','at','指定子会话') + '<span class="rule"></span>' : ''}
           ${main ? `<button type="button" class="mode" data-action="coordinators" aria-haspopup="dialog"></button>`
+            : managed ? `<button type="button" class="mode" data-action="cli-settings" aria-label="设置成员模型" aria-haspopup="dialog"></button>
+               <button type="button" class="send-option member-stop" data-action="stop-member" hidden>停止</button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
           ${coordinator ? `<button class="send-option steer" type="submit" value="steer" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>
             <button class="send-option explicit-queue" type="submit" value="queue" title="按序排队，等当前轮结束再发送">排队</button>` : ''}
@@ -658,6 +813,7 @@ function composer(el, id = '') {
     ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
     : '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
+    : managed ? (thread.lastDelivery === 'running' ? '直接留言，当前轮结束后发送…' : thread.execution === 'workspace' ? '与成员对话，继续使用原工作副本…' : '直接发给这个成员，仅在此会话显示…')
     : sessionId ? `发给 ${providerName}，可粘贴图片…` : '写给这个子会话，可粘贴图片…'
   const form = area.form
   const newDraft = form.dataset.draft !== key
@@ -667,6 +823,16 @@ function composer(el, id = '') {
   form.dataset.externalSession = sessionId || ''
   form.dataset.externalProvider = provider
   const send = form.querySelector('.send')
+  if (managed) {
+    const busy = thread.lastDelivery === 'running'
+    send.firstElementChild.textContent = busy ? '排队' : '发送'
+    const stop = form.querySelector('.member-stop')
+    const current = project.messages.findLast(m => m.threadId === id && m.kind === 'prompt' && m.delivery === 'running')
+    stop.hidden = !current
+    stop.dataset.id = current?.id || ''
+    stop.textContent = current?.cancelling ? '停止中' : '停止'
+    stop.disabled = Boolean(current?.cancelling)
+  }
   const automatic = coordinator && projectMode(project) === 'create'
   if (coordinator) {
     const steer = form.querySelector('.steer')
@@ -680,11 +846,11 @@ function composer(el, id = '') {
   }
   const coordinatorLabel = coordinator?.managed ? 'Codex Coordinator' : 'Codex Desktop'
   send.setAttribute('aria-label', coordinator ? (automatic ? '发送给 ' : '排队发给 ') + coordinatorLabel
-    : sessionId ? '排队发给 ' + providerName : '保存消息')
+    : managed ? '直接发给 ' + providerName : sessionId ? '排队发给 ' + providerName : '保存消息')
   updateSendButton(area)
   const mode = form.querySelector('.mode')
   const label = coordinator ? coordinatorName(coordinator)
-    : sessionId ? providerName + ' · ' + (thread.sessionName || sessionId.slice(-8)) : '本地记录'
+    : managed ? providerName + ' · ' + cliChoice(thread) : sessionId ? providerName + ' · ' + (thread.sessionName || sessionId.slice(-8)) : '本地记录'
   if (mode.title !== label) {
     mode.title = label
     mode.innerHTML = `${icon('pc')}${text(label)}${icon('down')}`
@@ -699,8 +865,8 @@ function updateSendButton(area) {
   const status = sessionId ? childConnection(project.threads.find(t => t.id === thread)) : null
   const send = form.querySelector('.send')
   send.disabled = (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
-  form.querySelectorAll('.send-option').forEach(button => {button.disabled = send.disabled})
-  send.title = status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
+  form.querySelectorAll('.send-option[type=submit]').forEach(button => {button.disabled = send.disabled})
+  send.title = isCli({provider}) ? '直接对话，忙时按序排队。设置在下一轮生效。' : status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
     : send.value === 'auto' ? 'Enter 优先插话，当前轮无法接收时排队。Ctrl + Enter 只插话，Shift + Enter 换行'
       : coordinator || sessionId ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
 }
@@ -755,6 +921,7 @@ function rows(threads, group, latestTasks) {
     const progress = runningChildren.get(t.id)
     const candidate = batchReplies.get(latest?.id)
     const preview = progress ? (progress.steps.at(-1)?.text || '执行中…')
+      : latest?.exchange ? (latest.exchange.kind==='report'?'成员已回报，展开查看原文':'成员往来 · 展开查看')
       : candidate ? batchResultLabel(candidate) : latest && isConversationEntry(latest)
         ? (latest.text || (latest.attachments?.length ? '[图片]' : '')) : ''
     const summary = t.lifecycleReason || preview
@@ -819,7 +986,7 @@ function renderWorkers(preserveScroll = false) {
     if (scrollTop) pane.querySelector('.thread-list').scrollTop = scrollTop
     return
   }
-  const key = JSON.stringify([projectId, active.id, active.status, active.provider, active.model, active.effort, active.lastDelivery, active.execution])
+  const key = JSON.stringify([projectId, active.id])
   const done = active.status === 'done'
   const managed = isCli(active)
   const execution = active.execution || (managed && active.provider !== 'codex-cli' ? 'review' : '')
@@ -830,27 +997,38 @@ function renderWorkers(preserveScroll = false) {
     pane.innerHTML = `<header class="topbar">
       ${button('list','back','返回子会话列表')}<strong>子会话</strong><div class="spacer"></div>
       <span class="desktop">${button('expand','expand','展开或还原')}</span>${button('dismiss','x','关闭详情')}
-      </header><div class="detail-head"><h2>${esc(active.title)}</h2>
-      <div class="line"><span class="member-state"></span>
-        ${managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
-          title="${esc(cliChoice(active))}" ${done?'disabled':''}>
-          ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>` :
-          `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`}
-      </div>
+      </header><div class="detail-head"><h2></h2>
+      <div class="line"><span class="member-state"></span><span class="member-controls"></span></div>
       <p class="member-reason" hidden></p>
       <div class="thread-connection">
         <span class="thread-session-status" role="status" hidden></span>
-        ${managed && Object.hasOwn(cliExecutionLabels, execution) ? `<span class="cli-execution">${cliExecutionLabels[execution]}</span>` : ''}
-        ${done && !managed ? `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(active.id)}" aria-haspopup="dialog">更改接入</button>` : ''}
+        <span class="cli-execution" hidden></span>
+        <button type="button" class="mode edit-thread-binding" data-action="thread-sessions" data-id="${esc(active.id)}"
+          aria-haspopup="dialog" hidden>更改接入</button>
       </div>
-      ${managed ? '<div class="managed-details"></div>' : ''}
+      <div class="managed-details"></div>
       <div class="thread-task" hidden>
         <button type="button" data-action="brief-task" aria-haspopup="dialog">${icon('board')}<span class="truncate"></span><span class="brief-status"></span></button>
         <p class="thread-task-result"></p>
       </div></div><section class="timeline" aria-label="子会话记录" aria-live="polite"></section>
-      <div class="child-write">${managed ? `<p class="cli-note">${done ? '归档记录，由 Coordinator 恢复'
-        : '由 Coordinator 分派和追问'}</p>` : ''}</div>`
+      <div class="child-write"></div>`
   }
+  briefText(pane,'.detail-head h2',active.title)
+  const controls = pane.querySelector('.member-controls')
+  const controlsKey = JSON.stringify([active.status,active.provider,active.model,active.effort,active.lastDelivery === 'running'])
+  if (controls.dataset.key !== controlsKey) {
+    const focused = controls.contains(document.activeElement)
+    controls.dataset.key = controlsKey
+    controls.innerHTML = managed ? `<button class="secondary cli-choice" data-action="cli-settings" data-provider="${active.provider}"
+      title="${esc(cliChoice(active))}" ${done?'disabled':''}>
+      ${text((active.lastDelivery === 'running' ? '下轮 · ' : '') + cliChoice(active))}</button>`
+      : `<button class="secondary" data-action="status">${icon(done ? 'history' : 'check')}${done ? '重新打开' : '标记完成'}</button>`
+    if (focused) controls.querySelector('button').focus({preventScroll:true})
+  }
+  const executionLabel = pane.querySelector('.cli-execution')
+  executionLabel.hidden = !managed || !Object.hasOwn(cliExecutionLabels, execution)
+  if (!executionLabel.hidden) briefText(pane,'.cli-execution',cliExecutionLabels[execution])
+  pane.querySelector('.edit-thread-binding').hidden = !done || managed
   const lifecycle = memberState(active)
   const member = pane.querySelector('.member-state')
   if (member.dataset.state !== lifecycle) {
@@ -860,8 +1038,22 @@ function renderWorkers(preserveScroll = false) {
   const reason = pane.querySelector('.member-reason')
   reason.hidden = !active.lifecycleReason
   if (reason.textContent !== (active.lifecycleReason || '')) reason.textContent = active.lifecycleReason || ''
-  if (!done && !managed) composer(pane.querySelector('.child-write'), active.id)
-  if (managed) renderManagedDetails(pane.querySelector('.managed-details'), active)
+  const write = pane.querySelector('.child-write')
+  if (!done) composer(write, active.id)
+  else {
+    if (write.dataset.key) {
+      write.replaceChildren()
+      delete write.dataset.key
+    }
+    if (managed && !write.firstElementChild) write.innerHTML = '<p class="cli-note"></p>'
+    if (managed) briefText(write,'.cli-note','归档记录，由 Coordinator 恢复')
+  }
+  const details = pane.querySelector('.managed-details')
+  if (managed) renderManagedDetails(details, active)
+  else if (details.firstElementChild) {
+    details.replaceChildren()
+    managedDetails.delete(details)
+  }
   const binding = pane.querySelector('.thread-session-status')
   const sessionId = externalSession(active)
   const connection = childConnection(active)
@@ -887,12 +1079,13 @@ function renderWorkers(preserveScroll = false) {
     briefText(taskPanel, '.truncate', task.title)
     briefText(taskPanel, '.brief-status', Object.hasOwn(taskLabels, task.status) ? taskLabels[task.status] : '状态未知')
     briefText(taskPanel, '.thread-task-result', batchTask(task) ? batchResultLabel(currentBatchReplies.get(task.id))
-      : task.status === 'stale' ? '' : task.summary || '')
+      : task.status !== 'stale' && task.summary ? '展开往来查看原文' : '')
   }
-  const notes = project.messages.filter(m => m.threadId === active.id && (isConversationEntry(m) || m.kind === 'activity'))
+  const notes = project.messages.filter(m => (m.threadId === active.id && (isConversationEntry(m) || m.kind === 'activity')) ||
+    (!m.threadId && m.exchange?.threadId===active.id && ['notice','response'].includes(m.exchange.kind) && m.kind!=='activity'))
     .map(m => batchReplies.has(m.id) ? {...m, batchReply:batchReplies.get(m.id)} : m)
   const log = pane.querySelector('.timeline')
-  feed(log, notes, preserveScroll)
+  feed(log, notes, preserveScroll, active.id)
   log.classList.toggle('no-messages', !notes.length)
 }
 
@@ -1477,10 +1670,18 @@ async function handle(action, el) {
       }
       break
     }
+    case 'stop-member':
+      if (id) {
+        el.disabled = true
+        try { await change('cancelMember',{messageId:id}) }
+        catch (error) { el.disabled = false; notify(error.message) }
+      }
+      break
     case 'cancel-coordinator':
       el.disabled = true
       try {
-        await change('cancelCoordinator', {messageId: id})
+        const sent = project.messages.find(m => m.id===id)
+        await change(sent?.source==='member-chat' ? 'withdrawMemberChat' : 'cancelCoordinator', {messageId: id})
       } catch (error) {
         notify(error.message)
       } finally {
@@ -1529,8 +1730,11 @@ async function handle(action, el) {
         notify('项目已删除。')
         break
       }
-      select(id, child || null)
-      const item = entry && app.querySelector(`[data-entry="${CSS.escape(entry)}"]`)
+      if (el.hasAttribute('data-keep-thread') && id === projectId) {
+        if (modal.open) modal.close()
+      } else select(id, child || null)
+      const log = $(child ? '#workers .timeline' : '#timeline')
+      const item = entry && log?.querySelector(`:scope > [data-entry="${CSS.escape(entry)}"]`)
       if (item) {
         item.scrollIntoView({block:'center'})
         item.classList.remove('highlight')
@@ -1686,6 +1890,9 @@ app.addEventListener('submit', async e => {
   updateComposer(area)
   try {
     if (coordinator) await change('sendCoordinator', {sessionId: coordinator, text: value, mode})
+    else if (rightThread && isCli(childThread)) {
+      await change('sendMemberChat', {threadId:rightThread,sessionId,text:value}, savedProject)
+    }
     else {
       const pictures = images?.length ? await Promise.all(images.map(encodeImage)) : undefined
       const details = {threadId: child, text: value, pictures}
@@ -1709,8 +1916,6 @@ app.addEventListener('submit', async e => {
       sessionStorage.removeItem('target:' + projectId)
       select(projectId, child)
     }
-    const log = $(child ? '#workers .timeline' : '#timeline')
-    if (log) log.scrollTop = log.scrollHeight
   } catch (error) {
     notify((coordinator || sessionId) && error.status === 409 ? `${error.message}。草稿已保留。` : error.message)
   } finally {

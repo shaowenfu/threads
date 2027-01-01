@@ -81,7 +81,10 @@ export const runAgy: RunAgy = (job, progress, signal, identify) => {
 }
 
 export async function executeAgy(binary: string, job: ClaudeRun, progress: Progress, signal: AbortSignal, identify: (nativeId: string) => void) {
-  if (signal.aborted) throw unconfirmed()
+  if (signal.aborted) {
+    job.onStopped?.()
+    throw unconfirmed()
+  }
   if (job.resume && !isValidAgyConversationId(job.sessionId)) throw new AgyFailure('configuration')
   const workspace = job.execution === 'workspace'
   let settings = reviewSettings
@@ -97,7 +100,15 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     if (process.env[name] !== undefined) env[name] = process.env[name]
   }
 
-  const launch = workspace ? await nativeWorkspaceLaunch(binary, job.path, {kind: 'agy', settings}, signal) : undefined
+  const launch = workspace ? await nativeWorkspaceLaunch(binary, job.path, {kind: 'agy', settings}, signal).catch(error=>{
+    if (signal.aborted) job.onStopped?.()
+    throw error
+  }) : undefined
+  if (signal.aborted) {
+    launch?.cleanup()
+    job.onStopped?.()
+    throw unconfirmed()
+  }
   const detached = process.platform !== 'win32'
   const proc = spawn(launch?.binary ?? binary, [...(launch?.args ?? []), ...args],
     {cwd: launch?.cwd ?? job.path, env: launch?.env ?? env, detached, stdio: ['pipe', 'pipe', 'pipe']})
@@ -107,10 +118,10 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     proc.once('close', resolve)
   })
   function stop() {
+    let signalled=false
     if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
       try {
-        if (detached) process.kill(-proc.pid, 'SIGKILL')
-        else proc.kill('SIGKILL')
+        signalled=detached ? process.kill(-proc.pid,'SIGKILL') : proc.kill('SIGKILL')
       } catch {
         // The process can exit between checking its status and sending the signal.
       }
@@ -118,8 +129,11 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     proc.stdin.destroy()
     proc.stdout.destroy()
     proc.stderr.destroy()
+    return signalled
   }
-  signal.addEventListener('abort', stop, {once: true})
+  let interrupted=false
+  const cancel=()=>{interrupted=stop()}
+  signal.addEventListener('abort',cancel,{once:true})
 
   let diagnostic = '', inputError = false
   proc.stderr.setEncoding('utf8').on('data', (text: string) => {
@@ -194,9 +208,13 @@ export async function executeAgy(binary: string, job: ClaudeRun, progress: Progr
     if (!signal.aborted && (error instanceof AgyFailure || error instanceof WorkspaceIsolationFailure)) throw error
     throw unconfirmed()
   } finally {
-    signal.removeEventListener('abort', stop)
+    signal.removeEventListener('abort',cancel)
     stop()
     await exited
-    launch?.cleanup()
+    try { launch?.cleanup() }
+    finally {
+      if ((interrupted && proc.signalCode==='SIGKILL') ||
+          (confirmed && !parser.mismatchedConversation && result?.status==='cancelled')) job.onStopped?.()
+    }
   }
 }

@@ -43,7 +43,10 @@ export function execution(db:DatabaseSync,home:string) {
   const evidence=db.prepare('SELECT usage,verification FROM run_evidence WHERE message_id=?')
   const save=db.prepare(`INSERT INTO run_evidence VALUES (?,?,?) ON CONFLICT(message_id) DO UPDATE SET
     usage=coalesce(excluded.usage,usage), verification=coalesce(excluded.verification,verification)`)
-  const last=db.prepare(`SELECT m.id,d.delivery FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE thread_id=? ORDER BY m.rowid DESC LIMIT 1`)
+  const last=db.prepare(`SELECT m.id FROM messages m JOIN deliveries d ON d.message_id=m.id WHERE m.thread_id=?
+    AND d.delivery NOT IN ('scheduled','withdrawn') ORDER BY coalesce(d.dispatched_at,m.created_at) DESC,m.rowid DESC LIMIT 1`)
+  const lastAssignment=db.prepare(`SELECT m.id,d.delivery FROM messages m JOIN deliveries d ON d.message_id=m.id
+    JOIN coordinator_requests c ON c.message_id=m.id WHERE m.thread_id=? ORDER BY m.rowid DESC LIMIT 1`)
   function report(id:string) {
     const row=evidence.get(id)
     return {usage:row?.usage?JSON.parse(String(row.usage)) as Usage:undefined,
@@ -94,11 +97,13 @@ export function execution(db:DatabaseSync,home:string) {
     },
     summary(thread:string) {
       const latest=last.get(thread)
-      const messageId=String(latest?.id)
-      const {usage,workspace}=report(messageId)
+      const {usage}=report(String(latest?.id))
       const write=!!work.get(thread)
+      const assignment=write ? lastAssignment.get(thread) : undefined
+      const messageId=String(assignment?.id)
+      const {workspace}=report(messageId)
       return {execution:write?'workspace':'review',usage,workspace:write?(workspace?
-        {paths:workspace.paths,status:workspace.status,reason:workspace.reason,messageId}:{paths:[],status:latest?.delivery==='running'?'pending':'unverified'}):undefined}
+        {paths:workspace.paths,status:workspace.status,reason:workspace.reason,messageId}:{paths:[],status:assignment?.delivery==='running'?'pending':'unverified'}):undefined}
     },
     async patch(message:string) {
       const id=readId(message,'派发')

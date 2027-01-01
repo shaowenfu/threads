@@ -225,7 +225,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     const result = await act({type:'sendThread',...target,threadId,text:params.text,requestId:params.requestId},coordinatorId,retrySpec(params),contextRef(params.context))
     if (result.changed) changed()
     return {messageId:result.id}
-  },changed,()=>{ store.cli.recover(); store.recoverSteers(); changed() })
+  },changed,()=>{ store.cli.recover(); store.recoverSteers(); cli.drain(); changed() })
   let checking = false
   const inFlight = new Set<string>()
   async function submitCoordinator(rpc:Call, d:Delivery, text:string,notice=false) {
@@ -281,7 +281,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
   function drainChildren() {
     const seen = new Set<string>()
     for (const d of store.pending()) {
-      if (!d.threadId || seen.has(d.sessionId)) continue
+      if (!d.threadId || isCliProvider(d.provider) || seen.has(d.sessionId)) continue
       seen.add(d.sessionId)
       if (d.delivery === 'scheduled') void drainChild(d).catch(()=>{})
     }
@@ -441,6 +441,17 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       const d = store.pending().find(d=>d.messageId === result.id)!
       await dispatchChild(d,coordinatorId ? 'coordinator' : 'user',claudeSession)
       return result
+    }
+    if (action.type==='sendMemberChat' || action.type==='withdrawMemberChat') {
+      const receipt=store.action(request)
+      cli.drain()
+      return receipt
+    }
+    if (action.type==='cancelMember') {
+      const owner=store.coordinatorFor(action.projectId)
+      if (!owner) throw new WorkbenchError(409,'原 Coordinator 已改变。')
+      return store.action(request,{path:store.location(action.projectId),session:owner,
+        stopMember:()=>cli.cancel({coordinatorId:owner.id,messageId:action.messageId})})
     }
     if (action.type === 'cancelCoordinator') {
       const d = store.pending().find(row => row.messageId === action.messageId && row.projectId === action.projectId)

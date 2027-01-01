@@ -136,39 +136,62 @@ export function codexRunner(socket:string|undefined) {
         if(total) usageId=JSON.stringify(total)
         if (usage) job.onUsage?.({model,input:usage.inputTokens,output:usage.outputTokens,cached:usage.cachedInputTokens,reasoning:usage.reasoningOutputTokens})
       } else if (method==='turn/completed') {
+        if (signal.aborted) {
+          if (turn?.status==='interrupted' || turn?.status==='cancelled' || turn?.status==='canceled') job.onStopped?.()
+          finish()
+          return
+        }
         if (turn?.status==='failed') done.reject(new CodexFailure('Codex 执行失败，请检查模型权限、登录或额度。'))
         finish(turn?.status==='completed'?answer:undefined)
       }
     }
     return connectDesktop(socket,async rpc=>{
-      signal.throwIfAborted()
+      function beforeTurn() {
+        if (signal.aborted) {
+          job.onStopped?.()
+          signal.throwIfAborted()
+        }
+      }
+      beforeTurn()
       capabilities=recent && Date.now()-recent.asOf<15_000?recent:await codexCapabilities(rpc).catch(()=>undefined)
       recent=capabilities?.available===true?capabilities:undefined
       if(capabilities?.available===false) throw new CodexFailure('当前 Codex 额度不可用。')
-      signal.throwIfAborted()
+      beforeTurn()
       const args={...startOptions(job.path,kind),...(job.model==='default'?{}:{model:job.model})}
       const native=await (job.resume?rpc<Native>('thread/resume',{...args,threadId:job.sessionId}):rpc<Native>('thread/start',hooks.delegate?{...args,dynamicTools:[delegateTool,memberTool]}:args))
       if(native.sandbox?.type!==(kind==='workspace'?'workspaceWrite':'readOnly') || native.sandbox.networkAccess===true) {
         throw new CodexFailure('Codex 未确认任务权限，已停止。')
       }
       threadId=validate(native,job.path,job.resume?job.sessionId:undefined)
-      signal.throwIfAborted()
+      beforeTurn()
       identify(threadId)
       model=native.model??''
       if (model) job.onUsage?.({model})
       progress('agent',job.resume?'已恢复 Codex 会话':'Codex CLI 已接单')
+      beforeTurn()
       const started=await rpc<{turn:{id:string}}>('turn/start',{threadId,cwd:job.path,approvalPolicy:'never',
         ...(job.effort!=='default'?{effort:job.effort}:{}),input:[{type:'text',text:job.text,text_elements:[]}]})
       turnId=started.turn?.id
       if (!turnId) throw nativeError()
       hooks.started?.(turnId,rpc)
-      const cancel=()=>{void rpc('turn/interrupt',{threadId,turnId}).catch(()=>{});finish()}
+      let stopDeadline:NodeJS.Timeout|undefined
+      const cancel=()=>{
+        if (complete) return
+        void rpc('turn/interrupt',{threadId,turnId}).catch(()=>finish())
+        // A successful interrupt RPC only acknowledges the request. Leave
+        // time for the matching terminal notification before reporting doubt.
+        if (job.onStopped) stopDeadline=setTimeout(()=>finish(),2_000)
+        else finish()
+      }
       signal.addEventListener('abort',cancel,{once:true})
       try {
         if(signal.aborted) cancel()
         for(const entry of early) event(entry.frame,entry.reply)
         return await done.promise
-      } finally { signal.removeEventListener('abort',cancel) }
+      } finally {
+        clearTimeout(stopDeadline)
+        signal.removeEventListener('abort',cancel)
+      }
     },{frame:event,close:()=>finish()})
   }
 }

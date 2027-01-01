@@ -65,7 +65,7 @@ try {
           return json({error:'项目已绑定 Coordinator'},409)
         }
         if (project.id === 'new') {
-          project.threads.push({id:'child',title:'实现',provider:'codex-cli',status:'open',createdAt:Date.now(),
+          project.threads.push({id:'child',title:'实现',provider:'codex-cli',sessionId:'native-child',confirmed:true,status:'open',createdAt:Date.now(),
             model:'default',effort:'default',execution:'workspace',lastDelivery:'answered',usage:{model:'gpt-demo',input:1234,output:45,cached:0},
             workspace:{paths:['src/a.js','test/b.js'],status:'passed'}})
         }
@@ -75,6 +75,12 @@ try {
           return json({error:'项目的 Coordinator 绑定已变化，请关闭选择器后重新选择。'},409)
         }
         project.coordinator = action.sessionId ? {id:action.sessionId,name:'Desktop fixture'} : undefined
+      }
+      else if (action.type === 'sendMemberChat') {
+        assert.equal(action.sessionId,'native-child')
+        assert.equal(action.threadId,'child')
+        project.messages.push({id:'direct-'+state.version,kind:'prompt',threadId:action.threadId,provider:'codex-cli',
+          source:'member-chat',delivery:'scheduled',createdAt:Date.now(),text:action.text})
       }
       else if (action.type === 'cliSettings') Object.assign(project.threads[0],{model:action.model,effort:action.effort})
       else if (action.type === 'message' || action.type === 'sendCoordinator') {
@@ -122,7 +128,13 @@ try {
   await managed.getByText(/输入 1,234 · 输出 45 · 缓存输入 0/).waitFor()
   await managed.getByText('文件变更').click()
   await managed.getByText('src/a.js').waitFor()
-  assert.equal(await managed.locator('textarea').count(),0)
+  const direct=managed.getByRole('textbox',{name:'子会话消息'})
+  await direct.fill('仅在这个子会话中提问')
+  await direct.press('Enter')
+  await managed.locator('.message-plain').getByText('仅在这个子会话中提问').waitFor()
+  assert.equal(calls.at(-1).type,'sendMemberChat')
+  assert.equal(await page.locator('#timeline').getByText('仅在这个子会话中提问').count(),0)
+  await direct.fill('跨轮草稿')
   await managed.getByRole('button',{name:'默认模型 · 默认等级'}).click()
   await page.getByRole('dialog').getByRole('status').getByText('额度已用 17%').waitFor()
   await page.getByLabel('模型',{exact:true}).fill('gpt-review')
@@ -143,7 +155,7 @@ try {
   await composer.fill('跟进')
   await composer.press('Enter')
   await page.locator('#timeline .message-plain').getByText('跟进').waitFor()
-  assert.equal(await managed.locator('textarea').count(),0)
+  assert.equal(await direct.inputValue(),'跨轮草稿')
   const thread = state.projects.find(p=>p.id==='new').threads[0]
   thread.status = 'done'
   state.version++

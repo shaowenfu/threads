@@ -1,4 +1,5 @@
 import {installExecution,execution} from './execution.ts'
+import {exchangeIndex,type Exchange} from './exchange-index.ts'
 import {installLifecycle} from './member-lifecycle.ts'
 import {cliTasks,settings,type CliProvider} from './cli-tasks.ts'
 import {formatShared,type ContextRef} from './shared-context.ts'
@@ -21,7 +22,7 @@ type ThreadStatus = 'open' | 'done'
 type MessageKind = 'message' | 'created' | 'done' | 'reopened' | 'prompt' | 'reply' | 'activity' | 'report'
 type Coordinator = {id:string; name:string;managed?:boolean}
 type CoordinatorOwner = {projectId:string; id:string; name:string; nativeId:string|null}
-type Check = {path:string; session:Coordinator; coordinatorId?:string; steerTurn?:string}
+type Check = {path:string; session:Coordinator; coordinatorId?:string; steerTurn?:string; stopMember?:()=>void}
 export type Delivery = {
   messageId:string; projectId:string; threadId:string|null; sessionId:string; createdAt:number
   provider?:ChildProvider|CliProvider; delivery:'withdrawn'|'scheduled'|'steering'|'steered'|'native'|'held'|'sent'|'waiting'|'sending'|'queued'|'running'|'answered'|'cancelled'|'failed'|'unknown'
@@ -34,14 +35,18 @@ export type DeliveryUpdate = {
 type Thread = {id: string; title: string; status: ThreadStatus; createdAt: number;
   provider?:ChildProvider|CliProvider; sessionId?:string; sessionName?:string; sessionStatus?:string}
 export type Message = {
+  exchange?:Exchange; cancelling?:boolean; delivery?:string
   id:string; threadId:string|null; kind:MessageKind; text:string; createdAt:number
   taskId?:string; taskVersion?:number; assignmentMessageId?:string|null; stale?:boolean
-  source?:'desktop'; provider?:ChildProvider|CliProvider; reportStatus?:string; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
+  source?:'desktop'|'member-chat'|'team-exchange'; provider?:ChildProvider|CliProvider; reportStatus?:string; sessionName?:string; images?:Attachment[]; pictures?:string[]; activity?:Activity
 }
 type Project = {id: string; name: string; path: string; environment: string}
 type ProjectDetails = Omit<Project, 'id'>
 type Reporter = {threadId:string; sessionId:string; provider?:ChildProvider}
 type Action = {type:'cliSettings';projectId:string;threadId:string;model:string;effort:string}
+  | {type:'sendMemberChat';projectId:string;threadId:string;sessionId:string;text:string}
+  | {type:'withdrawMemberChat';projectId:string;messageId:string}
+  | {type:'cancelMember';projectId:string;messageId:string}
   | {type: 'createProject'; project: ProjectDetails; repository?:string}
   | {type: 'deleteProject'; projectId: string; name: string}
   | {type:'setMode';projectId:string;mode:'create'|'work'}
@@ -131,6 +136,13 @@ function readAction(input: Record<string, unknown>): Action {
   if (mode !== undefined && mode !== 'queue' && !((mode === 'steer'||mode==='auto') && type === 'sendCoordinator')) {
     throw new WorkbenchError(400,'此会话不支持这种发送方式。')
   }
+  if (type==='sendMemberChat') {
+    const threadId=readId(input.threadId,'子会话编号')
+    const sessionId=input.sessionId==='pending:'+threadId ? String(input.sessionId) : readId(input.sessionId,'会话编号')
+    return {type,projectId:readId(input.projectId,'项目编号'),threadId,sessionId,text:readText(input.text,'消息',32_000)}
+  }
+  if (type==='withdrawMemberChat' || type==='cancelMember') return {type,projectId:readId(input.projectId,'项目编号'),
+    messageId:readId(input.messageId,'消息编号')}
   if (type === 'cliSettings') return {type,projectId:readId(input.projectId,'项目编号'),
     threadId:readId(input.threadId,'会话编号'),model:readText(input.model,'模型',128),effort:readText(input.effort,'推理等级',16)}
   if (type==='deleteProject') {
@@ -570,6 +582,7 @@ export function openWorkbench(home: string) {
   }
 
   const cli = cliTasks(db,transaction,createThread,record,brief,home)
+  const exchanges=exchangeIndex(db)
   const projectMessages = 'SELECT id FROM messages WHERE project_id=$project'
   const projectThreads = 'SELECT id FROM threads WHERE project_id=$project'
   const projectTasks = 'SELECT id FROM project_tasks WHERE project_id=$project'
@@ -648,6 +661,25 @@ export function openWorkbench(home: string) {
       return {id:projectId,changed:true}
     }
     if (action.type==='setMode') return {id:projectId,changed:brief.plans.set(projectId,action.mode,requestId)}
+    if (action.type==='sendMemberChat') return cli.direct.send(action,requestId)
+    if (action.type==='withdrawMemberChat') return cli.direct.withdraw(projectId,action.messageId)
+    if (action.type==='cancelMember') {
+      const owner=coordinatorFor(projectId)
+      if (!owner || !checked?.stopMember || checked.session.id!==owner.id)
+        throw new WorkbenchError(409,'请通过执行中的工作台停止。')
+      requireUniqueCoordinator(owner.id)
+      if (!db.prepare(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+        JOIN cli_members x ON x.thread_id=m.thread_id WHERE m.project_id=? AND m.id=? AND x.coordinator_id=?`)
+        .get(projectId,action.messageId,owner.id)) throw new WorkbenchError(403,'这次执行不属于当前项目。')
+      checked.stopMember()
+      return {id:action.messageId,changed:true}
+    }
+    if ((action.type==='bindCoordinator' && action.sessionId!==coordinatorFor(projectId)?.id ||
+         action.type==='editProject' && action.project.path!==pathNow) &&
+        db.prepare(`SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id WHERE m.project_id=?
+          AND d.source='member-chat' AND d.delivery IN ('scheduled','running')`).get(projectId)) {
+      throw new WorkbenchError(409,'成员仍有对话运行或排队。请先停止或撤回。')
+    }
     if ('threadId' in action && action.threadId && db.prepare('SELECT 1 FROM cli_members WHERE thread_id=?').get(action.threadId)) {
       const thread = requireThread(projectId,action.threadId)
       if (action.type!=='cliSettings' || thread.status!=='open') throw new WorkbenchError(403,'CLI 子会话由 Coordinator 管理。')
@@ -1074,7 +1106,8 @@ export function openWorkbench(home: string) {
           SELECT t.id, t.project_id AS projectId, t.title, t.status, t.created_at AS createdAt,
             b.provider,b.session_id AS sessionId, b.session_name AS sessionName,
             x.model,x.effort,x.confirmed,
-            CASE WHEN x.thread_id IS NOT NULL THEN (SELECT delivery FROM deliveries WHERE session_id=b.session_id ORDER BY rowid DESC LIMIT 1) END AS lastDelivery
+            CASE WHEN x.thread_id IS NOT NULL THEN (SELECT delivery FROM deliveries WHERE session_id=b.session_id
+              AND delivery NOT IN ('scheduled','withdrawn') ORDER BY rowid DESC LIMIT 1) END AS lastDelivery
           FROM threads t LEFT JOIN child_bindings b ON b.thread_id=t.id LEFT JOIN cli_members x ON x.thread_id=t.id ORDER BY t.rowid
         `).all() as (Thread & {projectId: string;model:string;effort:string;confirmed:number;lastDelivery:string})[]
         const messages = db.prepare(`
@@ -1097,7 +1130,7 @@ export function openWorkbench(home: string) {
             SELECT 1 FROM child_bindings b WHERE b.thread_id=m.thread_id AND b.provider='claude'
               AND b.session_id=coalesce(d.session_id,r.session_id))
           ORDER BY m.rowid
-        `).all() as (Omit<Message,'images'|'activity'|'pictures'|'stale'> & {projectId:string;stale:number|null})[]
+        `).all() as (Omit<Message,'images'|'activity'|'pictures'|'stale'|'exchange'|'cancelling'> & {projectId:string;stale:number|null})[]
         for (const {projectId,provider,sessionId,sessionName,model,effort,confirmed,lastDelivery,...thread} of threads) {
           byId.get(projectId)?.threads.push(sessionId ? {...thread,...cli.lifecycle.read(thread.id),provider,sessionId:(provider==='agy-cli'||provider==='codex-cli') && !confirmed?undefined:sessionId,sessionName,...(model?{model,effort,confirmed:!!confirmed,lastDelivery,...runs.summary(thread.id)}:{})} : thread)
         }
@@ -1142,12 +1175,16 @@ export function openWorkbench(home: string) {
           activity.set(row.message_id as string,{status:row.status as Activity['status'],startedAt:row.started_at as number,
             completedAt:row.completed_at as number|null,steps:JSON.parse(row.steps as string)})
         }
+        const internal=exchanges()
         for (const project of projects) {
           project.messages.sort((a,b) => a.createdAt-b.createdAt)
           project.messages = project.messages.flatMap((m):Message[] => {
+            const exchange=internal.get(m.id)
+            if (exchange) m.exchange=exchange
+            if (m.delivery==='running' && cli.isCancelling(m.id)) m.cancelling=true
             const detail = activity.get(m.id)
             return detail ? [m,{id:'activity-'+m.id,threadId:m.threadId,kind:'activity',text:'执行过程',
-              source:'desktop',createdAt:m.createdAt,activity:detail}] : [m]
+              source:'desktop',createdAt:m.createdAt,activity:detail,exchange}] : [m]
           })
         }
         return {version, projects}

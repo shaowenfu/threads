@@ -84,6 +84,11 @@ export function teamExchange(db:DatabaseSync) {
         AND (peer_thread_id=OLD.thread_id OR message_id IN (SELECT id FROM messages WHERE thread_id=OLD.thread_id));
     END;
   `)
+  // Keep the exact copy on the asker's timeline. Never infer authorship from
+  // a question/answer prefix, including on older databases without this link.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('team_exchanges') WHERE name='answer_id'").get()) {
+    db.exec('ALTER TABLE team_exchanges ADD COLUMN answer_id TEXT REFERENCES messages(id)')
+  }
   const overlap = db.prepare(`SELECT 1 FROM team_exchanges e JOIN deliveries d ON d.message_id=e.message_id
     JOIN messages m ON m.id=e.message_id WHERE e.project_id=? AND e.invalidated=0 AND d.delivery='running'
     AND (e.peer_thread_id IN (?,?) OR m.thread_id IN (?,?))`)
@@ -123,5 +128,6 @@ export function teamExchange(db:DatabaseSync) {
     current: (id:string) => current.get(id) as LinkedQuestion|undefined,
     note: (id:string,questionId:string) => note.run(questionId,id),
     sent: (id:string,peerMessageId:string) => sent.run(peerMessageId,id),
+    relayed: (id:string,answerId:string) => db.prepare('UPDATE team_exchanges SET answer_id=? WHERE message_id=? AND answer_id IS NULL').run(answerId,id),
   }
 }
