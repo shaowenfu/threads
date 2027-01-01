@@ -1297,7 +1297,10 @@ test('CLI policy concurrent SQLite claim has one winner and restart preserves th
   const contenders=[]
   for(let i=0;i<2;i++) {
     const worker=new Worker(new URL('data:text/javascript,'+encodeURIComponent(source)),
-      {workerData:{home:f.home,projectId:f.projectId}})
+      {workerData:{home:f.home,projectId:f.projectId},
+        // As in coordinator-binding, keep both writers inside the real
+        // workspace runner's 4 GiB virtual-memory budget.
+        resourceLimits:{codeRangeSizeMb:32,maxOldGenerationSizeMb:128,maxYoungGenerationSizeMb:8}})
     t.after(()=>worker.terminate())
     assert.deepEqual(await once(worker,'message'),['ready'])
     contenders.push(worker)

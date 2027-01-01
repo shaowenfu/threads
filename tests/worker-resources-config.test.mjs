@@ -65,7 +65,7 @@ console.log('Verified the synthetic MiniMax gateway launch settings.')
   // An empty child environment except for these fixture-owned inputs ensures
   // the demonstration subprocess cannot inherit any provider credentials.
   const {stdout}=await run(process.execPath,[driver,binary,folder],{
-    cwd:folder,env:{THREADS_CLAUDE_SETTINGS:profile,PATH:dirname(process.execPath)},timeout:8000,
+    cwd:folder,env:{HOME:folder,THREADS_CLAUDE_SETTINGS:profile,PATH:dirname(process.execPath)},timeout:8000,
   })
   assert.match(stdout,/Verified the synthetic MiniMax gateway launch settings/)
 })
