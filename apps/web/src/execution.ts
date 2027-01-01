@@ -102,8 +102,13 @@ export function execution(db:DatabaseSync,home:string) {
       const assignment=write ? lastAssignment.get(thread) : undefined
       const messageId=String(assignment?.id)
       const {workspace}=report(messageId)
+      // Only expose the pinned baseline and verdicts. Console output, test
+      // parameters and the private paths of the copies stay in local evidence.
+      const check=workspace?.project
+      const project=check?{baseline:{status:check.baseline.status},candidate:{status:check.candidate.status}}:undefined
       return {execution:write?'workspace':'review',usage,workspace:write?(workspace?
-        {paths:workspace.paths,status:workspace.status,reason:workspace.reason,messageId}:{paths:[],status:assignment?.delivery==='running'?'pending':'unverified'}):undefined}
+        {paths:workspace.paths,status:workspace.status,reason:workspace.reason,messageId,base:workspace.base,project}:
+          {paths:[],status:assignment?.delivery==='running'?'pending':'unverified'}):undefined}
     },
     async patch(message:string) {
       const id=readId(message,'派发')

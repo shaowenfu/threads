@@ -16,23 +16,59 @@ const job=(key,agent,extra={})=>({
   deliverable:'A short note.',acceptance:'Include one observable result.',...extra,
 })
 
+// Reproduce with Node 24: node --test --test-isolation=none tests/lead-load.test.mjs
+// Use the midpoint median and nearest-rank p95. Latencies include the real
+// SQLite transactions and scheduler work, but never a live model or browser.
+const round=n=>Number(n.toFixed(2))
+function distribution(values) {
+  assert.ok(values.length && values.every(n=>Number.isFinite(n) && n>=0))
+  const sorted=values.toSorted((a,b)=>a-b)
+  const n=sorted.length
+  return {n,min:round(sorted[0]),median:round((sorted[Math.floor((n-1)/2)]+sorted[Math.floor(n/2)])/2),
+    p95:round(sorted[Math.ceil(.95*n)-1]),max:round(sorted.at(-1))}
+}
+
+// Observe successful commits without changing the queue or using its wall
+// clock timestamps. execute commits one batch; take claims one eligible order.
+function observeOrders(t,orders) {
+  const queued=new Map(),claimed=new Map()
+  const {execute,take}=orders
+  t.mock.method(orders,'execute',(...args)=>{
+    const results=execute(...args)
+    const at=performance.now()
+    for(const row of results) if(row.status==='queued' && !queued.has(row.id)) queued.set(row.id,at)
+    return results
+  })
+  t.mock.method(orders,'take',(...args)=>{
+    const result=take(...args)
+    if(result.job) claimed.set(result.job.id,performance.now())
+    return result
+  })
+  return {queued,claimed,visible:new Map(),events:new Map(),reported:new Map()}
+}
+
 // The workbench, SQLite transactions, scheduler and Coordinator loop are real.
 // Only model turns and CLI processes are replaced. Gates, not sleeps, determine
 // when a member completes so slow and fast machines see the same workload.
 async function fixture(t) {
   const home=mkdtempSync(join(tmpdir(),'threads-lead-load-'))
   const store=openWorkbench(home)
+  const marks=observeOrders(t,store.lead.orders)
   const projectId=store.state().projects[0].id
   const profileId=randomUUID()
   const launches=[],running=new Set(),peak={project:0,agent:0,model:0,session:0,lead:0}
-  const batches=new Map(),gates=new Map(),users=[],reports=[],sizes=[]
+  const batches=new Map(),gates=new Map(),users=[],reports=[],sizes=[],lookup={}
   let runtime,leadCalls=0
   const changed=()=>runtime?.kick()
   const simulate=agent=>(task,progress,signal,identify)=>{
+    const startedAt=performance.now()
     if(identify) identify(task.resume?task.sessionId:randomUUID())
     progress('agent','Synthetic member ready')
     const gate=Promise.withResolvers()
-    const run={agent,task,release:()=>gate.resolve('Evidence for '+task.messageId)}
+    const run={agent,task,startedAt,release:()=>{
+      run.releasedAt??=performance.now()
+      gate.resolve('Evidence for '+task.messageId)
+    }}
     launches.push(run)
     running.add(run)
     const active=[...running]
@@ -48,6 +84,7 @@ async function fixture(t) {
     id:provider,
     async listModels(){return [{id:model,label:model}]},
     async *streamTurn(turn) {
+      const receivedAt=performance.now()
       peak.lead=Math.max(peak.lead,++leadCalls)
       try {
         sizes.push(JSON.stringify(turn.messages).length)
@@ -58,14 +95,24 @@ async function fixture(t) {
           users.push(label)
           if(gates.has(label)) await gates.get(label).promise
           if(label.startsWith('history-')) text='s'.repeat(40000)
+          if(label==='find-oldest') {
+            lookup.snapshot=turn.messages.at(-2).text
+            lookup.callId=randomUUID()
+          }
           jobs=batches.get(label)??[]
         } else if(last.role==='assistant') {
           const events=JSON.parse(last.text.slice(last.text.indexOf('[',1)))
+          for(const event of events) marks.reported.set(event.messageId,receivedAt)
           reports.push({events,tools:turn.tools.map(tool=>tool.name)})
+        } else if(last.type==='tool_result' && last.callId===lookup.callId) {
+          lookup.result=JSON.parse(last.output)
         }
         const toolCalls=jobs.map(spec=>({name:'dispatch',callId:randomUUID(),arguments:JSON.stringify(spec)}))
+        if(last.role==='user' && last.text==='find-oldest') {
+          toolCalls.push({name:'inspect',callId:lookup.callId,arguments:JSON.stringify({key:'review-0'})})
+        }
         yield {type:'completed',responseId:randomUUID(),actualModel:model,continuation:{},toolCalls,
-          text:jobs.length?'':text,opaqueCharacters:JSON.stringify(toolCalls).length}
+          text:toolCalls.length?'':text,opaqueCharacters:JSON.stringify(toolCalls).length}
       } finally {leadCalls--}
     },
   }
@@ -84,7 +131,20 @@ async function fixture(t) {
   runtime.start()
   await runtime.action({type:'configure',requestId:randomUUID(),projectId,expectedOwner:null,version:0,consent:true,
     config:{provider,profileId,model,effort:'default',policy:'auto',maxParallel:24,agents,shareReports:true,shareMembers:true}})
-  const view=()=>store.lead.view(projectId)
+  // Sample the review receipt and its corresponding report event separately.
+  // The 5 ms polling interval and view construction are included, so these
+  // are upper bounds on local visibility. No network or browser is involved.
+  function view() {
+    const state=runtime.view(projectId).coordination
+    const at=performance.now()
+    for(const row of state.orders) {
+      if(row.status==='review' && !marks.visible.has(row.messageId)) marks.visible.set(row.messageId,at)
+    }
+    for(const turn of state.turns) for(const {messageId} of turn.events) {
+      if(!marks.events.has(messageId)) marks.events.set(messageId,at)
+    }
+    return state
+  }
   const send=(text,requestId=randomUUID())=>runtime.action({type:'send',projectId,version:1,requestId,text})
   async function until(label,condition) {
     const limit=performance.now()+10000
@@ -99,7 +159,37 @@ async function fixture(t) {
       await wait(5)
     }
   }
-  return {runtime,projectId,send,until,view,launches,running,peak,batches,gates,users,reports,sizes}
+  const inspect=(scope,before)=>store.lead.orders.inspect(store.lead.get(projectId),undefined,undefined,scope,before)
+  return {runtime,projectId,send,until,view,launches,running,peak,batches,gates,users,reports,sizes,marks,lookup,inspect}
+}
+
+function metrics(f,orders,waiting) {
+  const {queued,claimed,visible,events,reported}=f.marks
+  const runs=new Map(f.launches.map(r=>[r.task.messageId,r]))
+  for(const entries of [queued,claimed,runs,visible,events,reported]) assert.equal(entries.size,orders.length)
+  const rows=orders.map(({id,messageId})=>{
+    const {startedAt,releasedAt}=runs.get(messageId)
+    const queuedAt=queued.get(id),claimedAt=claimed.get(id)
+    const visibleAt=visible.get(messageId),eventAt=events.get(messageId),reportedAt=reported.get(messageId)
+    // The explicit hold keeps the Coordinator busy until all 36 deliveries
+    // are visible. Only the subsequent model calls consume these events.
+    assert.ok(queuedAt<=claimedAt && claimedAt<=startedAt && startedAt<=releasedAt &&
+      releasedAt<=visibleAt && visibleAt<=eventAt && eventAt<=reportedAt)
+    return {queuedAt,startedAt,delayed:waiting.has(id),wait:claimedAt-queuedAt,
+      launch:startedAt-claimedAt,view:visibleAt-releasedAt,event:eventAt-releasedAt,model:reportedAt-releasedAt}
+  })
+  const initial=rows.filter(r=>!r.delayed),delayed=rows.filter(r=>r.delayed)
+  assert.equal(initial.length,24)
+  assert.equal(delayed.length,12)
+  const firstQueued=Math.min(...rows.map(r=>r.queuedAt))
+  // Dispatch rate runs from first batch commit to final runner entry. The
+  // full 36 include the intentional hold of the first 24 capacity slots.
+  const rate=group=>round(group.length*1000/(Math.max(...group.map(r=>r.startedAt))-firstQueued))
+  return {queueWaitMs:distribution(rows.map(r=>r.wait)),initial24WaitMs:distribution(initial.map(r=>r.wait)),
+    delayed12WaitMs:distribution(delayed.map(r=>r.wait)),claimToRunnerMs:distribution(rows.map(r=>r.launch)),
+    finishToProjectViewMs:distribution(rows.map(r=>r.view)),finishToEventViewMs:distribution(rows.map(r=>r.event)),
+    finishToModelMs:distribution(rows.map(r=>r.model)),
+    dispatchPerSecond:{initial24:rate(initial),all36:rate(rows)}}
 }
 
 test('36 auto reviews enforce project, agent and model limits and group ordered reports exactly once',
@@ -175,10 +265,41 @@ test('36 auto reviews enforce project, agent and model limits and group ordered 
   assert.ok(sent.every(e=>e.kind==='answered' && e.excerpt==='Evidence for '+e.messageId))
   assert.ok(f.reports.every(r=>r.events.length===6 && r.tools.join()==='inspect'))
   assert.ok(Math.max(...f.sizes)<108000)
+  const timing=metrics(f,orders,new Set(queued.map(o=>o.id)))
   t.diagnostic(JSON.stringify({historyCharacters:stored,maxMessageJsonCharacters:Math.max(...f.sizes),
     maxAfterHistoryCharacters:Math.max(...f.sizes.slice(before)),
     peak:f.peak,reviews:orders.length,reports:events.length,reportTurns:f.reports.length,
-    first24Ms:Math.round(admitted-started),betweenSubmitMs:+enqueueMs.toFixed(2),dispatchThroughDrainMs:Math.round(elapsed)}))
+    first24Ms:Math.round(admitted-started),betweenSubmitMs:round(enqueueMs),dispatchThroughDrainMs:Math.round(elapsed),
+    ...timing}))
+
+  // The bounded snapshot no longer lists the earliest key. Exercise the
+  // actual model tool loop after timing to check retrieval by its stable key.
+  const query=await f.send('find-oldest')
+  await f.until('oldest delivery lookup',({turns})=>turns.find(t=>t.id===query.id)?.status==='completed')
+  assert.ok(!f.lookup.snapshot.includes('review-0'))
+  assert.equal(f.lookup.result.key,'review-0')
+  assert.equal(f.lookup.result.excerpt,'Evidence for '+orders.find(o=>o.key==='review-0').messageId)
+  const snapshot=JSON.parse(f.lookup.snapshot.slice(f.lookup.snapshot.indexOf('{')))
+  assert.equal(snapshot.lastCompletedUserRequest.excerpt,'after')
+  assert.equal(snapshot.counts.review,36)
+  for(const scope of ['tasks','members']) {
+    const seen=new Set()
+    let cursor
+    do {
+      const page=f.inspect(scope,cursor)
+      assert.equal(page.total,36)
+      assert.ok(page[scope].length>0 && page[scope].length<=12)
+      assert.ok(JSON.stringify(page).length<=6000)
+      for(const item of page[scope]) {
+        assert.ok(!seen.has(item.id))
+        seen.add(item.id)
+      }
+      cursor=page.nextBefore
+    } while(cursor)
+    assert.equal(seen.size,36)
+    assert.deepEqual(f.inspect(scope,randomUUID()),{status:'missing'})
+  }
+  assert.equal(f.launches.length,36)
 })
 
 test('two queued assignments for a busy member resume the same session in order', {timeout:30000},async t=>{

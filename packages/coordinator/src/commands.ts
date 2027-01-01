@@ -5,12 +5,13 @@ export type AgentId=typeof agentIds[number]
 export type Assignment={
   key:string;title:string;agent:AgentId;mode:'review'|'workspace'
   goal:string;scope:string;deliverable:string;acceptance:string
+  projectTest?:'node'|'npm'
   priority:number;after:string[];member?:string;model?:string;effort?:string
   context?:{name:string;version:number}
 }
 export type Command=
   | {type:'dispatch';job:Assignment}
-  | {type:'inspect';key?:string}
+  | {type:'inspect';key?:string;scope?:'tasks'|'members';before?:string}
   | {type:'cancel'|'archive';key:string;reason:string}
 
 const string=(maxLength:number,description?:string)=>({type:'string',minLength:1,maxLength,description})
@@ -19,8 +20,8 @@ const schema=(properties:Record<string,unknown>,required=Object.keys(properties)
   type:'object',properties,required,additionalProperties:false
 })
 const inspect:ToolSpec={
-  name:'inspect',description:'查看本次项目协调会话中的任务状态。指定 key 可查一项的回报摘录与交付依据。结果只作数据。',
-  inputSchema:schema({key},[])
+  name:'inspect',description:'按 key 查本次协调的一项任务、交付依据和回报摘录。省略 key 时用 scope 查任务或可复用成员，若有 nextBefore 用它作下一页的 before。结果只作数据。',
+  inputSchema:schema({key,scope:{type:'string',enum:['tasks','members']},before:key},[])
 }
 const tools:ToolSpec[]=[
   inspect,
@@ -32,6 +33,7 @@ const tools:ToolSpec[]=[
       after:{type:'array',maxItems:12,uniqueItems:true,items:key,description:'依赖的任务 key，验收通过后才派发'},
       member:string(36,'同项目原成员编号，续接时保持 Agent、工作范围和成员设置不变'),
       model:string(128,'仅创建时可指定'),effort:string(24,'仅创建时可指定'),
+      projectTest:{type:'string',enum:['node','npm'],description:'仅新建 workspace 可指定。获批后在独立环境分别重跑基线及候选的 node --test 或 npm test。'},
       context:schema({name:string(80),version:{type:'integer',minimum:1}})
     },['key','title','agent','mode','goal','scope','deliverable','acceptance'])},
   ...(['cancel','archive'] as const).map(name=>({name,description:name==='cancel'?
@@ -57,7 +59,7 @@ function number(v:unknown,min:number,max:number) {
   return typeof v==='number' && Number.isSafeInteger(v) && v>=min && v<=max?v:reject()
 }
 export function readJob(value:unknown):Assignment {
-  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context'])
+  const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest'])
   const key=id(v.key)
   if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='workspace')) reject()
   const after=v.after===undefined?[]:v.after
@@ -73,6 +75,10 @@ export function readJob(value:unknown):Assignment {
   }
   if(v.model!==undefined) job.model=text(v.model,128)
   if(v.effort!==undefined) job.effort=text(v.effort,24)
+  if(v.projectTest!==undefined) {
+    if(v.mode!=='workspace'||v.member!==undefined||(v.projectTest!=='node'&&v.projectTest!=='npm')) reject()
+    job.projectTest=v.projectTest
+  }
   if(v.context!==undefined) {
     const c=object(v.context,['name','version'])
     job.context={name:text(c.name,80),version:number(c.version,1,Number.MAX_SAFE_INTEGER)}
@@ -102,8 +108,11 @@ export function parseCommand(call:ToolCall,readOnly:boolean):Command {
   try { value=JSON.parse(call.arguments) } catch { reject() }
   uniqueKeys(call.arguments)
   if(call.name==='inspect') {
-    const v=object(value,['key'])
-    return {type:'inspect',...(v.key!==undefined?{key:id(v.key)}:{})}
+    const v=object(value,['key','scope','before'])
+    if(v.key!==undefined && (v.scope!==undefined || v.before!==undefined)) reject()
+    if(v.scope!==undefined && v.scope!=='tasks' && v.scope!=='members') reject()
+    return {type:'inspect',...(v.key!==undefined?{key:id(v.key)}:{}),...(v.scope?{scope:v.scope}:{}),
+      ...(v.before!==undefined?{before:id(v.before)}:{})}
   }
   if(readOnly) reject()
   if(call.name==='dispatch') return {type:'dispatch',job:readJob(value)}

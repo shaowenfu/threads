@@ -240,11 +240,18 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
         WHERE lead_calls.turn_id=excluded.turn_id`).run(value.requestId,id,JSON.stringify(value))
     },
     context(lead:Lead,row:LeadTurn) {
-      const history=db.prepare(`SELECT input,output FROM lead_turns WHERE conversation=? AND seq<? AND status='completed'
-        ORDER BY seq DESC LIMIT 12`).all(lead.conversation,row.seq).reverse().flatMap(item=>[
+      // A burst of member summaries must not evict all user decisions. These
+      // are prior completed turns in this account's conversation only.
+      const recent=db.prepare(`SELECT id,seq,input,output FROM lead_turns WHERE conversation=? AND seq<?
+        AND status='completed' AND origin=? ORDER BY seq DESC LIMIT ?`)
+      const users=recent.all(lead.conversation,row.seq,'user',8)
+      const summaries=recent.all(lead.conversation,row.seq,'reports',4)
+      const history=[...users,...summaries].sort((a,b)=>Number(a.seq)-Number(b.seq)).flatMap(item=>[
           ...(item.input?[{role:'user' as const,text:String(item.input)}]:[]),{role:'assistant' as const,text:String(item.output)}])
       const input=row.origin==='user'?{origin:'user' as const,text:row.input}:{origin:'reports' as const,reports:reports(lead,row.id)}
-      return {history,input,snapshot:orders.snapshot(lead)}
+      const lastRequest=users[0]
+      const focus=lastRequest?{turn:lastRequest.id,excerpt:String(lastRequest.input).slice(0,250)}:undefined
+      return {history,input,snapshot:{...orders.snapshot(lead),lastCompletedUserRequest:focus}}
     },
     view(projectId:string) {
       const lead=get(projectId)

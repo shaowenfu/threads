@@ -1,4 +1,5 @@
-// Run with Node 24 and an installed Chromium/Playwright. Only --live-members starts Claude.
+// Run with Node 24 and an installed Chromium/Playwright. Add --project-test to run repository tests.
+// Only --live-members starts Claude.
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
@@ -12,9 +13,11 @@ import {createWorkbenchServer} from '../apps/web/src/index.ts'
 import {createModelAccounts} from '../apps/web/src/model-accounts.ts'
 import {runWorkspaceTest} from '../apps/web/src/task-workspace-test.ts'
 import {runClaude} from '../packages/adapters/src/claude-cli.ts'
+import {callBridgeRpc} from '../packages/adapters/src/antigravity-session.ts'
 
-const {values}=parseArgs({options:{'live-members':{type:'boolean'}}})
+const {values}=parseArgs({options:{'live-members':{type:'boolean'},'project-test':{type:'boolean'}}})
 const live=values['live-members']===true
+const projectTest=values['project-test']===true
 const screenshots=process.env.THREADS_UI_SCREENSHOTS
 const capture=async label=>{
   if(screenshots) await page.screenshot({path:join(screenshots,(live?'delivery-live-':'delivery-offline-')+label+'.png')})
@@ -24,6 +27,7 @@ const tmp=await mkdtemp(join(tmpdir(),'threads-lead-delivery-'))
 const model='fixture/lead-delivery'
 const key='sk-or-delivery-fixture-only'
 const implementationPath='src/stock.mjs'
+const projectTestPath='test/stock.test.mjs'
 const original='export function countStock(lines) { return {} }\n'
 const syntheticImplementation=`export function countStock(lines) {
   const quantities = new Map()
@@ -59,6 +63,16 @@ test('skips malformed rows and nonpositive or fractional quantities', () => {
 
 test('preserves API shape for empty input', () => assert.deepEqual(countStock([]),{}))
 `
+const projectTestSource=`import assert from 'node:assert/strict'
+import test from 'node:test'
+import {countStock} from '../src/stock.mjs'
+
+test('empty inventory keeps the exported object API', () => assert.deepEqual(countStock([]), {}))
+
+test('invalid inventory rows do not add stock', () => {
+  assert.deepEqual(countStock([null, {code:'?',quantity:3}, {code:'a',quantity:0}]), {})
+})
+`
 const goal='按项目 README 实现库存汇总，并交付可独立复核的补丁。'
 const afterRestart='工作台已恢复，请确认先前派单的当前状态。'
 const follow='请检查当前工作副本中的实现，指出一个已覆盖的输入边界。不要改动任何文件。'
@@ -67,7 +81,8 @@ const assignment={key:'stock',title:'实现库存汇总',agent:'claude-cli',mode
   goal:'按 README 实现 countStock，并保持导出接口。',
   scope:'仅修改 src/stock.mjs。只使用本合成工作副本，不得联网、读取凭据、访问其他项目、改动 Git 或启动其他 Agent。',
   deliverable:'交付工作副本中的候选改动，简述改动及实际做过的核对。',
-  acceptance:'符合 README 中的归一化、累计、排序、无效项跳过和不修改输入要求。'}
+  acceptance:'符合 README 中的归一化、累计、排序、无效项跳过和不修改输入要求。',
+  ...(projectTest?{projectTest:'node'}:{})}
 const launches=[],turns=[],reports=[],errors=[],outside=[]
 const gitEnvironment={PATH:'/usr/bin:/bin',LANG:'C',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
   GIT_ALLOW_PROTOCOL:'',GIT_TERMINAL_PROMPT:'0',GIT_AUTHOR_NAME:'Synthetic fixture',GIT_AUTHOR_EMAIL:'fixture@example.invalid',
@@ -125,6 +140,10 @@ Use entries with a string code and a positive safe-integer quantity. Trim and up
 followed by ASCII letters, digits or hyphens. Skip invalid entries, sum duplicates, and return an object with keys inserted in ASCII ascending order.
 Return an empty object for an empty array. Do not modify input, add dependencies, or edit any other path.
 `)
+  if(projectTest) {
+    await mkdir(join(source,'test'))
+    await writeFile(join(source,projectTestPath),projectTestSource)
+  }
   await writeFile(acceptance,acceptanceSource)
   git(source,'init','--quiet','--template=','--initial-branch=main')
   git(source,'add','--all')
@@ -141,6 +160,12 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   await writeFile(join(replay,'.threads-acceptance.mjs'),'')
   const baseline=await runWorkspaceTest(replay,'acceptance',acceptance)
   assert.equal(baseline.status,'assertion','fixed acceptance must fail against the clean baseline: '+baseline.detail)
+  function assertProjectPassed(result,label) {
+    assert.equal(result?.status,'pass',label+' must pass: '+result?.detail)
+    assert.match(result.detail,/^# tests 2$/mu)
+    assert.match(result.detail,/^# pass 2$/mu)
+  }
+  if(projectTest) assertProjectPassed(await runWorkspaceTest(replay,'node'),'baseline repository tests')
 
   async function worker(task,progress,signal) {
     const current=await realpath(task.path)
@@ -152,7 +177,8 @@ Return an empty object for an empty array. Do not modify input, add dependencies
       assert.equal(await readFile(join(current,implementationPath),'utf8'),original)
       assert.ok(task.text.includes(assignment.goal))
     } else assert.equal(task.text,follow)
-    assert.ok(!task.text.includes(acceptanceSource) && !task.text.includes(syntheticImplementation))
+    assert.ok(!task.text.includes(acceptance) && !task.text.includes('counts normalized categories') &&
+      !task.text.includes(syntheticImplementation))
     if (live) return runClaude(task,progress,signal)
     signal.throwIfAborted()
     progress('agent','正在核对合成库存样例。')
@@ -238,11 +264,13 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   await send(goal)
   const proposed=await until('workspace suggested',p=>record(p)?.status==='suggested' && turn(p,goal)?.status==='completed')
   const {id:orderId}=record(proposed)
+  assert.equal(record(proposed).job.projectTest,projectTest?'node':undefined)
   assert.equal(launches.length,0)
   await taskCard(orderId).locator('[data-action=lead-approve]').click()
   const permission=page.getByRole('dialog',{name:'确认派发'})
   await permission.getByText(/隔离副本写文件/u).waitFor()
   await permission.getByText(assignment.title,{exact:true}).waitFor()
+  if(projectTest) await permission.getByText(/node --test/u).first().waitFor()
   await capture('approval')
   assert.equal(launches.length,0)
   await permission.getByRole('button',{name:'确认派发',exact:true}).click()
@@ -255,11 +283,31 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.deepEqual(member.workspace?.paths,[implementationPath])
   assert.equal(member.workspace?.messageId,order.messageId)
   assert.equal(member.workspace?.status,'unverified')
+  const readDelivery=()=>callBridgeRpc(app.antigravitySocketPath,'threads/evidence',{
+    coordinatorId:delivered.coordinator.id,messageId:order.messageId,
+  })
+  let projectEvidence
+  if(projectTest) {
+    const {workspace}=await readDelivery()
+    assertProjectPassed(workspace.project?.baseline,'recorded project baseline')
+    assertProjectPassed(workspace.project?.candidate,'recorded project candidate')
+    assert.deepEqual(member.workspace.project,{baseline:{status:'pass'},candidate:{status:'pass'}})
+    assert.equal(member.workspace.base,base)
+    assert.equal(workspace.baseline,undefined)
+    assert.equal(workspace.candidate,undefined)
+    assert.equal(workspace.passed,false)
+    assert.equal(workspace.base,base)
+    projectEvidence=workspace.project
+  }
   assert.equal(reports.filter(event=>event.messageId===order.messageId && event.kind==='answered').length,1)
   await page.locator('#timeline .lead-trace[data-child="'+order.threadId+'"]').click()
   const details=page.locator('#workers .managed-details')
   await details.locator('summary').click()
   await details.getByText(implementationPath,{exact:true}).waitFor()
+  if(projectTest) {
+    await details.getByText('项目测试 · 基线通过 · 候选通过',{exact:true}).waitFor()
+    assert.equal(await details.locator('code[title="'+base+'"]').textContent(),base.slice(0,12))
+  }
   const downloadLink=details.getByRole('link',{name:'下载变更补丁'})
   await capture('evidence')
   assert.equal(await downloadLink.getAttribute('href'),'/api/workspace.patch?message='+order.messageId)
@@ -273,6 +321,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.deepEqual(git(replay,'diff','--name-only').split('\n'),[implementationPath])
   const candidate=await runWorkspaceTest(replay,'acceptance',acceptance)
   assert.equal(candidate.status,'pass','fixed acceptance must pass on the downloaded candidate: '+candidate.detail)
+  if(projectTest) assertProjectPassed(await runWorkspaceTest(replay,'node'),'replayed candidate repository tests')
   await assertSource()
 
   // Restart before review. The original task survives and an offline prompt
@@ -311,6 +360,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   const patchResponse=await fetch(origin+'/api/workspace.patch?message='+order.messageId)
   assert.ok(patchResponse.ok)
   assert.deepEqual(Buffer.from(await patchResponse.arrayBuffer()),originalPatch)
+  if(projectTest) assert.deepEqual((await readDelivery()).workspace.project,projectEvidence)
   await capture('recovered')
 
   await taskCard(orderId).locator('[data-action=lead-review]').click()
@@ -333,6 +383,7 @@ Return an empty object for an empty array. Do not modify input, add dependencies
   assert.deepEqual(outside,[])
   console.log(JSON.stringify({liveMembers:live,changes:[implementationPath],baseline:baseline.status,
     downloadedCandidate:candidate.status,workspaceCertificate:member.workspace.status,
+    ...(projectEvidence?{projectTests:{baseline:projectEvidence.baseline.status,candidate:projectEvidence.candidate.status}}:{}),
     recovered:true,originalSessionResumed:true,review:record(accepted).status,sourceUnchanged:true}))
 } catch(error) {
   if(page && !page.isClosed()) console.error(JSON.stringify({errors,

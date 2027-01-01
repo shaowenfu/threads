@@ -71,6 +71,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
   }
   const memberRows=db.prepare(`SELECT t.id,t.title,t.status,b.provider AS agent,x.model,x.effort,x.confirmed,
       CASE WHEN w.thread_id IS NULL THEN 'review' ELSE 'workspace' END AS mode,
+      json_extract(w.options,'$.projectTest') AS projectTest,
       (SELECT d.delivery FROM deliveries d WHERE d.session_id=b.session_id AND d.delivery NOT IN ('scheduled','withdrawn')
          ORDER BY d.rowid DESC LIMIT 1) AS last,
       EXISTS(SELECT 1 FROM deliveries q WHERE q.session_id=b.session_id AND q.delivery IN ('running','scheduled')) AS busy,
@@ -112,17 +113,32 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       if(!contexts(lead).some(c=>c.name===ref.name && c.version===ref.version)) invalid()
     }
   }
-  function inspect(lead:Lead,key?:string,expectedId?:string) {
-    if(!key) return {tasks:latestOrders.all(lead.conversation).slice(0,24).map(row=>summary(unpack(row)))}
+  const poolFor=(lead:Lead)=>members(lead).filter(r=>r.status==='open' && lead.agents.includes(r.agent as AgentId))
+  function inspect(lead:Lead,key?:string,expectedId?:string,scope:'tasks'|'members'='tasks',before?:string) {
+    if(!key) {
+      const rows=scope==='tasks'?latestOrders.all(lead.conversation).map(r=>summary(unpack(r))):poolFor(lead)
+      const cursor=(row:Record<string,unknown>)=>String(scope==='tasks'?row.key:row.id)
+      const start=before?rows.findIndex(r=>cursor(r)===before)+1:0
+      if(before && !start) return {status:'missing'}
+      // Keep the cursor outside the excerpt. Complete records are more useful
+      // than an arbitrarily truncated string, especially when finding old work.
+      const page=rows.slice(start,start+12)
+      while(page.length>1 && JSON.stringify(page).length>5700) page.pop()
+      return {[scope]:page,total:rows.length,nextBefore:start+page.length<rows.length?cursor(page.at(-1)!):undefined}
+    }
     const row=byKey(lead,key)
     if(!row) return {key,status:'missing'}
     if(expectedId && row.id!==expectedId) return {key,status:'superseded'}
-    if(!row.messageId || row.stale) return summary(row)
+    const details=expectedId?{}:{goal:row.job.goal.slice(0,480),acceptance:row.job.acceptance.slice(0,300),
+      context:row.job.context,projectTest:row.job.projectTest}
+    if(!row.messageId || row.stale) return {...summary(row),...details}
     const data=db.prepare(`SELECT substr(m.text,1,1500) AS excerpt,
-        json_extract(e.verification,'$.status') AS verification, json_extract(e.usage,'$.model') AS model
+        json_extract(e.verification,'$.status') AS verification, json_extract(e.usage,'$.model') AS model,
+        json_extract(e.verification,'$.project.baseline.status') AS baselineTest,
+        json_extract(e.verification,'$.project.candidate.status') AS candidateTest
         FROM deliveries d LEFT JOIN messages m ON m.id=d.reply_id LEFT JOIN run_evidence e ON e.message_id=d.message_id
         WHERE d.message_id=?`).get(row.messageId)
-    return {...summary(row),...data}
+    return {...summary(row),...details,...data}
   }
   function execute(lead:Lead,turn:string,batch:ToolBatch) {
     return tx(()=>{
@@ -150,7 +166,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       }
       for(const key of pending.keys()) visit(key,new Set())
       const result=batch.map(({command:c})=>{
-        if(c.type==='inspect') return inspect(lead,c.key)
+        if(c.type==='inspect') return inspect(lead,c.key,undefined,c.scope,c.before)
         if(c.type==='dispatch') {
           const job=c.job
           const row=byKey(lead,job.key)??create(lead,turn,job,lead.policy==='auto' && job.mode==='review' && !job.context)
@@ -167,15 +183,25 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
   }
   function snapshot(lead:Lead) {
     const tasks=latestOrders.all(lead.conversation).map(unpack)
-    const pool=members(lead).filter(r=>r.status==='open' && lead.agents.includes(r.agent as AgentId))
-    return {
+    const pool=poolFor(lead)
+    const counts:Record<string,number>={}
+    for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
+    const result={
       dispatch:lead.policy==='auto'?'文本自动，资料及工作区须确认':'等待逐项或一键确认',
       agents:lead.agents,limits:{maxParallel:lead.maxParallel,capacity:96},
       capabilities:'CLI 支持独立会话，文本评审与工作副本分开。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
-      shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,
+      shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
+      query:'此页只列近期条目。用 inspect 分页查看全部现有任务和成员，用 key 复核原要求与交付。',
       tasks:tasks.slice(0,32).map(r=>({key:r.key,title:r.job.title.slice(0,80),status:status(r),member:r.threadId,after:r.job.after})),
       members:pool.slice(0,32).map(m=>({...m,title:String(m.title).slice(0,64)}))
     }
+    // Preserve valid JSON, field names, totals and permission boundaries when
+    // long titles, model names or a wide dependency graph exhaust the budget.
+    while(JSON.stringify(result).length>15800 && (result.members.length || result.tasks.length)) {
+      if(result.members.length>result.tasks.length) result.members.pop()
+      else result.tasks.pop()
+    }
+    return result
   }
   function approve(lead:Lead,ids:string[]) {
     if(!ids.length || ids.length>96) return conflict('请检查待确认任务。')
@@ -250,6 +276,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
         }
         const params={requestId:row.id,coordinatorId:lead.owner,
           ...(member?{threadId:spec.member}:{title:spec.title,execution:spec.mode,provider:spec.agent,...launch}),
+          ...(!member && spec.projectTest?{projectTest:spec.projectTest}:{}),
           ...(spec.context?{context:spec.context}:{}),
           ...(row.retry?.taskId?{taskId:row.retry.taskId,version:row.retry.version}:{}),
           text:row.retry?.taskId?row.retry.text:assignmentText(spec)+(row.retry?'\n\n补充说明\n'+row.retry.text:'')}

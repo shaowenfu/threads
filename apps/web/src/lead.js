@@ -7,6 +7,8 @@ const stateOf=r=>states[r.status]||'待核对'
 const html=value=>String(value??'').replace(/[&<>"']/gu,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])
 const control=(cmd,title,id='',primary=false)=>`<button type="button" class="lead-command${primary?' focus':''}" data-action="lead-${cmd}" data-id="${html(id)}">${html(title)}</button>`
 const providerName=id=>id==='openrouter'?'OpenRouter':'ChatGPT 订阅'
+const projectCheck=job=>job.projectTest==='node'?'node --test':job.projectTest==='npm'?'npm test':
+  job.mode==='workspace' && job.member?'沿用原工作副本的测试设置':''
 
 export function setupProject(project,onSaved) {openLeadSetup({project,onSaved})}
 export const leadName=lead=>providerName(lead.provider)+' · '+lead.model+(lead.effort==='default'?'':' · '+lead.effort)
@@ -61,7 +63,7 @@ function details(r) {
   const items=[['目标',j.goal],['边界',j.scope],['交付',j.deliverable],['验收',j.acceptance],
     ['依赖',j.after.join(' · ')],['资料',j.context && j.context.name+' v'+j.context.version],['补充说明',r.supplement],
     ['成员设置',j.member?'沿用原会话设置':(j.model || (j.agent==='claude-cli'?'sonnet':'默认模型'))+' · '+(j.effort || (j.agent==='claude-cli'?'medium':'默认等级'))],
-    ['启动设置',r.launchedModel && r.launchedModel+' · '+r.launchedEffort],
+    ['启动设置',r.launchedModel && r.launchedModel+' · '+r.launchedEffort],['项目回放',projectCheck(j)],
     ['本次派发',r.messageId],['任务编号',r.taskId],['回执',r.id]]
   return `<dl>${items.filter(([,v])=>v).map(([k,v])=>`<dt>${k}</dt><dd>${html(v)}</dd>`).join('')}</dl>`
 }
@@ -191,7 +193,13 @@ export function handleLead(action,id,project,{dialog,send,setup,history}) {
     if(!rows.length) throw Error('建议已经更新。')
     const launch=()=>send('approve',{ids:rows.map(v=>v.id)})
     if(rows.some(o=>o.job.mode==='workspace'||o.job.context)) {
-      return dialog('确认派发',`<p>以下成员将按各自的权限接收任务，可能使用模型额度。开发任务可读取提交快照，在隔离副本写文件、执行测试，合并仍需人工核对。</p>${rows.map(o=>`<p><strong>${html(o.job.title)}</strong> · ${html(agents[o.job.agent])} · ${o.job.mode==='workspace'?'开发':'文本评审'}${o.job.context?' · '+html(o.job.context.name)+' v'+o.job.context.version:''}</p>`).join('')}`,'确认派发',launch)
+      const items=rows.map(({job})=>{
+        const check=projectCheck(job)
+        return `<p><strong>${html(job.title)}</strong> · ${html(agents[job.agent])} · ${job.mode==='workspace'?'开发':'文本评审'}
+          ${job.context?' · '+html(job.context.name)+' v'+job.context.version:''}
+          ${check?'<br>项目回放 · '+html(check):''}</p>`
+      })
+      return dialog('确认派发',`<p>以下成员将按各自的权限接收任务，可能使用模型额度。开发任务可读取提交快照，在隔离副本写文件、执行测试，合并仍需人工核对。</p>${items.join('')}`,'确认派发',launch)
     }
     return launch()
   }

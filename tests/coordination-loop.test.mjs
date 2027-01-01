@@ -137,6 +137,10 @@ test('one invalid tool request invalidates the whole batch without a retry',asyn
     ['truncated tool JSON',stream(complete('response-1',[dispatch,call('bad','inspect','{"key":')])),'invalid_tool'],
     ['unknown trust field',stream(complete('response-1',[dispatch,call('bad','dispatch',{...job,approved:true})])),'invalid_tool'],
     ['self dependency',stream(complete('response-1',[dispatch,call('bad','dispatch',{...job,after:[job.key]})])),'invalid_tool'],
+    ['test outside workspace',stream(complete('response-1',[call('bad','dispatch',{...job,projectTest:'node'})])),'invalid_tool'],
+    ['arbitrary test command',stream(complete('response-1',[call('bad','dispatch',{...job,mode:'workspace',projectTest:'other'})])),'invalid_tool'],
+    ['model chooses local script path',stream(complete('response-1',[call('bad','dispatch',{...job,mode:'workspace',acceptanceScript:'local.js'})])),'invalid_tool'],
+    ['ambiguous inspection page',stream(complete('response-1',[call('bad','inspect',{key:job.key,scope:'members'})])),'invalid_tool'],
     ['too many tools in one batch',stream(complete('response-1',
       Array.from({length:13},(_,i)=>call('inspect-'+i,'inspect',{})))),'budget_exhausted'],
   ]

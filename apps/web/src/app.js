@@ -998,11 +998,14 @@ function renderManagedDetails(el, thread) {
     .map(([label,count]) => label + ' ' + tokenCount.format(count))
   const usageText = counts?.length ? counts.join(' · ') + ' tokens' : ''
   const check = workspace && (Object.hasOwn(workspaceLabels, workspace.status) ? workspaceLabels[workspace.status] : '')
+  const verdict=status=>({pass:'通过',assertion:'断言失败',fail:'执行失败',unavailable:'环境不可用'})[status]||'未测'
   const detailsOpen = el.querySelector('details')?.open
   const usageLine = usage?.model || usageText ? `<p>最近一轮${usage?.model ? ' · ' + esc(usage.model) : ''}
       ${usageText ? `<span>${usageText}</span>` : ''}</p>` : ''
   const workspaceCheck = check ? `<details ${detailsOpen ? 'open' : ''}>
       <summary>文件变更 <span data-check="${esc(workspace.status)}">${check}</span></summary>
+      ${workspace.base?`<p>提交基线 <code title="${esc(workspace.base)}">${esc(workspace.base.slice(0,12))}</code></p>`:''}
+      ${workspace.project?`<p>项目测试 · 基线${verdict(workspace.project.baseline?.status)} · 候选${verdict(workspace.project.candidate?.status)}</p>`:''}
       ${workspace.paths?.length ? `<ul>${workspace.paths.map(path => `<li><code>${esc(path)}</code></li>`).join('')}</ul>` : ''}
       ${workspace.messageId && workspace.paths?.length ? `<a href="/api/workspace.patch?message=${encodeURIComponent(workspace.messageId)}" download="threads.patch">下载变更补丁</a>` : ''}
       ${workspace.reason ? `<p>${esc(workspace.reason)}</p>` : ''}
