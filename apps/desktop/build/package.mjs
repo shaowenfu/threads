@@ -7,9 +7,10 @@ import {flipFuses, FuseVersion, FuseV1Options as fuse} from '@electron/fuses'
 const root = resolve(import.meta.dirname, '../../..')
 const desktop = join(root, 'apps/desktop')
 const platform = process.argv[2] ?? process.platform
+const [major, minor] = process.versions.node.split('.').map(Number)
 if (process.arch !== 'x64' || !['win32', 'linux'].includes(platform) ||
-    (platform === 'linux' && process.platform !== 'linux') || !process.versions.node.startsWith('24.')) {
-  throw Error('Use Node 24 x64. Linux bundles require a Linux host.')
+    (platform === 'linux' && process.platform !== 'linux') || major !== 24 || minor < 2) {
+  throw Error('Use the latest Node.js 24 x64 patch release (minimum 24.2.0). Linux bundles require a Linux host.')
 }
 
 const version = process.env.THREADS_DESKTOP_VERSION ?? '0.6.0'

@@ -1,91 +1,59 @@
-# How a turn runs · v0.2 development
+# Threads workbench architecture
 
-[English overview](../README.md) · [中文使用说明](../README.zh-CN.md) · [Research](claude-projects.md) · [Acceptance scenarios](v0.2.md) · [Tracker](https://github.com/shaowenfu/threads/issues/1)
+[English README](../README.md) · [简体中文](../README.zh-CN.md) · [Contributing](../CONTRIBUTING.md) · [Prototype history](architecture-legacy.md)
 
-A project owns its conversations, notes and delivery receipts. The coordinator is thread 0. Each thread has its own queue and at most one active turn. A user can address a worker directly while the coordinator is busy.
+Threads is a local workbench for coordinating independent coding sessions. One Node.js process serves the browser, owns the delivery queues and publishes state changes to open tabs. Each project can have one active Coordinator. Members retain their own conversations and can work in parallel.
 
 ```mermaid
-flowchart TD
-    U["User"] --> C["Coordinator"]
-    U -->|Direct follow-up| A["Worker A"]
-    C -->|Delegate| A
-    C -->|Delegate| B["Worker B"]
-    A -->|Question ID| B
-    B -->|Linked answer| A
-    A -->|Report and link| C
-    B -->|Report and link| C
+flowchart LR
+    U["Browser or bound Coordinator"] -->|"Send or dispatch"| W["Local workbench"]
+    W <-->|"State and receipts"| S[("SQLite")]
+    W -->|"Turn or report summary"| C["Built-in Coordinator model"]
+    C -->|"Proposed action"| W
+    W -->|"Authorized delivery"| M["CLI member or desktop session"]
+    M -->|"Matched reply"| W
 ```
 
-## Code map
+中文概要　Threads 在本机工作台统一记录项目、会话绑定、派单回执和验收。自建主会话负责协调，各成员保留自己的原生会话。用户可直接跟进成员，按需分享项目资料，并核对工作副本、测试和回报。启动、配置和操作流程见[中文使用指南](guide.zh-CN.md)。
 
-| File | Responsibility |
+## Start here
+
+| Entry point | Read it to understand |
 | --- | --- |
-| [index.html](../index.html) | Shows status, draft text per thread, direct controls, links to turns and the handoff preview. |
-| [server.mjs](../server.mjs) | Serves the local UI and routes `/act` and `/state` by the tab’s explicit project ID. Omitting the ID selects the original project. |
-| [projects.mjs](../projects.mjs) | Opens one engine per project. Keeps the original `project.json`, generates IDs for new files under `projects/` and replaces each file through a temporary file. Unknown IDs fail. |
-| [engine.mjs](../engine.mjs) | Admits and queues requests, builds context, handles replies, checks versions and coordinates executor switches. |
-| [notes.mjs](../notes.mjs) | Stores project notes and resolves the exact versions selected for a task. |
-| [handoff.mjs](../handoff.mjs) | Validates checkpoint text, source IDs and versions before use. |
-| [adapters.mjs](../adapters.mjs) | Runs one turn through the demo, role-specific Codex CLI or a Chat Completions endpoint. |
+| [Workbench server](../apps/web/src/index.ts) and [browser client](../apps/web/src/app.js) | HTTP actions, state snapshots, live refresh and the three workbench panes. |
+| [Desktop client](../apps/desktop/src/main.mjs) and [Linux terminal launcher](../apps/desktop/src/threads-workbench) | Protocol checks, client isolation, service startup and shutdown. |
+| [Workbench store](../apps/web/src/workbench-store.ts) | Projects, bindings, messages, durable delivery receipts and transaction boundaries. |
+| [Coordinator client](../apps/client/src/team.ts) and [local bridge](../apps/web/src/antigravity-bridge.ts) | Commands issued from a bound native Coordinator, including `brief`, `start`, `follow` and `review`. |
+| [Coordinator runtime](../apps/web/src/lead-runtime.ts), [turn store](../apps/web/src/lead-store.ts) and [order scheduler](../apps/web/src/lead-orders.ts) | Built-in Coordinator queues, report batches, dispatch permissions and dependencies. |
+| [Coordinator tool protocol](../packages/coordinator/src/commands.ts) and [model accounts](../apps/web/src/model-accounts.ts) | Model-visible commands and the workbench's own authenticated model connection. |
+| [CLI runner](../apps/web/src/cli-tasks.ts) and [direct member chat](../apps/web/src/member-chat.ts) | Starting, identifying, resuming and talking to managed members. |
+| [Codex Desktop](../apps/web/src/codex-desktop.ts), [Claude Desktop](../apps/web/src/claude-desktop.ts) and [Antigravity](../packages/adapters/src/antigravity-session.ts) | Integration-specific session discovery, delivery and reply handling. |
+| [Project brief](../apps/web/src/project-brief.ts), [shared context](../apps/web/src/shared-context.ts) and [workspace verification](../apps/web/src/task-workspace.ts) | Task requirements and attempts, versioned material, work copies and evidence. |
 
-## Delivery and replies
+## Coordinator and members
 
-A request ID identifies one delivery. A message ID identifies a specific entry in a thread. Repeating a request ID with the same payload returns the existing receipt. Reusing that ID with different content fails. The engine saves accepted work before calling the adapter. A full queue (12 waiting requests) or invalid destination produces a rejection. A manual retry is a new request.
+The **built-in Coordinator** sends a bounded turn to its configured OpenRouter or ChatGPT account. The workbench validates model tool calls against current permissions and translates approved orders into deliveries. Report batches can start a read-only model turn for summarization. The same scheduler manages the workbench's pending orders.
 
-Direct follow-ups enter the target queue without a coordinator model call. The sidebar shows progress and outstanding questions. Reports link to their original turn. Selecting Stop cancels that thread's pending work and signals its active executor. Work interrupted by a server restart stays in the log for manual retry.
+A **bound Codex Coordinator** runs in its native Codex conversation. Its messages and local `team.ts` commands refer to that binding. The bridge resolves the Coordinator's project before using the same workbench records and delivery machinery. The original client owns model execution.
 
-`run(engine, context, signal)` returns a required `reply` and optional routing fields. For example, worker A can ask B for a detail.
+**Managed CLI members** run through provider-specific adapters. The CLI runner records the native session identity before allowing follow-ups to reuse it. Direct member chat has its own queue and uses the existing session. Those direct turns stay in the member conversation. **Bound desktop members** keep execution and context in their original client. Threads targets the exact project and native session ID and uses the delivery methods each integration supports.
 
-```json
-{
-  "reply": "I need to verify how the export handles zero.",
-  "summary": "Checking the export format.",
-  "actions": [{"type": "ask", "to": 2, "text": "Does the CSV preserve zero?"}]
-}
-```
+## State and permissions
 
-When B receives the question, a separate `answer` field can release an answer to A. Without one, the UI offers a manual reply. Only the addressed thread can answer the open question. Stopping the asker or changing its executor withdraws its outstanding questions, including those still queued elsewhere. An accepted answer queues one continuation on A with the original question and linked answer. Further automatic routing stops there.
+The browser submits actions to `/api/action`, `/api/send` or `/api/lead`. Its live connection is a refresh signal. After a change, the browser reads `/api/state` again. SQLite in `THREADS_HOME/workbench.sqlite` is the workbench record for bindings, messages, receipts, requirements, attempts and review decisions. Production startup binds the HTTP port, checks for a legacy bridge and locks the data directory before opening the workbench database. See [upgrades and rollback](desktop.md#before-upgrading-or-rolling-back). The running queue owner handles recovery on startup. A repeated request ID with the same action returns its prior receipt. Interrupted sends with uncertain outcomes stay available for review.
 
-The coordinator can suggest up to three actions. Only it can create workers automatically. A worker can suggest one action, subject to the two-hop limit. Reports enter the main conversation without invoking its model. A regular worker report uses an explicit summary capped at 360 characters or a generic status if none was provided. Raw worker replies and exception details stay in the original thread by default.
+The service listens on loopback, checks request Host and Origin, and uses a same-user local bridge. Project ownership, native session identity and current grants are checked at the workbench boundary. A task's shared material is explicit and versioned. Model output and member messages are treated as data. A model request includes the current turn and the bounded history, background and task evidence permitted for that account. The built-in Coordinator keeps live model credentials in memory. Native clients manage their own sign-in.
 
-## Context boundary
+## Worker selection and receipts
 
-The engine builds the outgoing context **when a turn starts**. Lengths below are JavaScript string units, not model tokens.
+[Project-scoped resources](../apps/web/src/lead-resources.ts) summarize up to 64 recent dispatches per enabled CLI. Reading Codex models and account usage requires a second grant. Findings stay in a short-lived local cache. The main model receives a bounded summary on regular user turns. [Routing](../apps/web/src/worker-routing.ts) selects only permitted new CLI members. Existing members, fixed choices and previous dispatch IDs keep their assigned executor. An unspecified model or reasoning level leaves the corresponding CLI argument unset.
 
-| Scope | Included material |
-| --- | --- |
-| Project | Project name, shared rules and version, up to 40 recent thread IDs with generic labels and busy flags. Display titles stay local. |
-| Task | Goal, acceptance criteria and up to 20 pinned note IDs and versions. Selected titles and bodies share a 6,000-character budget. The engine skips whole notes that are missing, deleted, changed or too large and records warnings on the input. |
-| History | A worker's first eligible input, up to 3,000 characters, and up to 24 recent eligible messages. Recent history has a 4,000-character cap per message and 12,000 overall. Cancelled, failed, interrupted, pending and explicitly stale messages are excluded. |
-| Current turn | Request, sender, routing permission and any linked question or answer. |
-| Checkpoint | Reviewed text and source IDs from this thread, subject to version checks. |
+[Automatic assessment](../apps/web/src/automatic-review.ts) is a separate opt-in. A qualifying report can propose a verdict for its own delivery ID. Commit checks run with the same transaction as the completed summary, matching the original order, current grants, evidence, upstream runs and requirements. The process discards proposals after cancellation, account revocation or a stale report. An approved text or supported research result may release previously authorized work. Code changes remain subject to human review.
 
-The coordinator can delegate only note references loaded in its own turn. Saving unchanged rules leaves their version intact. A rule change advances the project version. A brief change or an edit to a referenced note advances the affected thread's brief version. A result that arrives after either version changed stays locally visible as stale and cannot dispatch new work.
+## Repository work and acceptance
 
-These checks limit automatic context assembly. The local UI can read the entire project. Shared summaries, task briefs, forwarded text and answers can contain sensitive material. Changing a note cannot retract text already shared.
+Repository tasks run against a committed snapshot. Research members use a restricted read-only copy. Development members use a separate work copy. A valid follow-up reuses the member's original copy and snapshot. Workspace verification records a candidate patch and the results of any authorized checks, with independent acceptance checks and project tests identified separately.
 
-## Handoff and recovery
+A report links to the delivery that produced it. The project brief uses the current task version and attempt when presenting evidence for review. Dependencies wait for acceptance of the required version. A dependency orders execution and carries an approval reference. Each member still receives the files or excerpts specifically supplied to its own task. Accepting or returning a delivery records a decision in Threads. A person reviews the patch and decides whether to merge it.
 
-1. The user saves the goal, decisions, progress, open questions and next step. Each field holds up to 2,000 characters, with 6,000 total. Up to 16 source message IDs link to eligible completed messages in this thread. Source bodies are omitted from the handoff history. A stale or invalid checkpoint stays available locally for review.
-2. An idle thread previews the context for a target executor. The user can edit the checkpoint or exclude pre-switch history. That history cutoff persists on later turns. The confirmation token binds the preview to its thread, executor and context. A changed preview requires confirmation again.
-3. Confirming a switch preserves the logical thread and starts no model request. Only the first turn on the confirmed switch has rollback protection. If it fails, the prior executor and history cutoff are restored, and queued follow-ups are cancelled without replay. A successful first reply ends that protection.
-
-A handoff carries reviewed text and references. Provider processes, caches and tool state stay outside the project. The v0.2 scope excludes [long-result excerpt references](https://github.com/shaowenfu/threads/issues/11) and [a second native coding executor](https://github.com/shaowenfu/threads/issues/12).
-
-The [cross-app Coordinator study](coordinator-apps.md) explores how Codex and Antigravity App could exchange selected task updates. Its [offline probe](coordinator-probe.mjs) exercises the existing engine with simulated roles.
-
-The [Threads Realtime experiment](realtime.md) was retired. The [current workbench](../README.md#continue-a-codex-desktop-conversation) connects directly to Codex Desktop. It does not require the legacy MCP server.
-
-Run `node --test test.mjs *.test.mjs` with Node.js 24. The tests use synthetic data, simulated adapters and local HTTP fixtures. They do not verify live model behavior.
-
-## Codex execution roles
-
-The caller passes the checkout and permissions separately from the prompt. Ordinary turns and the Coordinator use read-only CLI processes. An implementation turn requires a positive worker ID, an explicit checkout and a server-side write grant. It uses `workspace-write`, with ten minutes for edits and local tests. A separate review call stays read-only and returns only a verdict and explanation. A reply cannot turn on a permission or grant itself a commit. Cancellation signals the CLI process group on Unix or uses taskkill on Windows. Local commands, temporary files and account access still depend on the installed CLI and OS.
-
-## Development and acceptance
-
-[repository.mjs](../repository.mjs) validates a local Git root. [worktrees.mjs](../worktrees.mjs) creates a linked checkout at the source HEAD and validates its registration, owner record, branch and ancestry on reuse. A server-side project setting authorizes writes. The engine passes the source ID and routing depth separately from the prompt. Direct tasks and coordinator assignments can write. Relays from peers, questions and linked continuations stay read-only.
-
-[verification.mjs](../verification.mjs) receives explicit UI actions outside the model routing protocol. The user first previews a patch, then requests local tests and a separate read-only Codex review. Test files run directly under the server account. Only run trusted code. A worker under review declines new work while the Coordinator and other workers remain available. A restart interrupts pending verification. A changed task, rules, history cutoff or Git snapshot invalidates approval.
-
-[changes.mjs](../changes.mjs) uses a temporary index to preview new files without staging them in the working index. The approval token covers the checkout, branch, HEAD, status and patch. On confirmation the server checks the snapshot and repository hooks before updating only the worker ref conditional on its expected HEAD. No remote push or integration runs from the web UI.
+For local verification, use the latest Node.js 24 patch release (minimum 24.2.0) and `npm run check`. Tests use temporary workbench directories and simulated clients. The [contribution guide](../CONTRIBUTING.md) has a smaller smoke test and reporting instructions.
