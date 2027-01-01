@@ -1,9 +1,15 @@
 import {ProviderError,type ToolCall,type ToolSpec} from '../../adapters/src/model-provider.ts'
 
-export const agentIds=['codex-cli','claude-cli','agy-cli'] as const
+export const cliAgentIds=['codex-cli','claude-cli','agy-cli'] as const
+export const residentAgentIds=['codex-desktop','antigravity'] as const
+export const agentIds=[...cliAgentIds,...residentAgentIds] as const
 export type AgentId=typeof agentIds[number]
+export type ResidentAgentId=typeof residentAgentIds[number]
+export function isResidentAgent(agent:unknown):agent is ResidentAgentId {
+  return agent==='codex-desktop'||agent==='antigravity'
+}
 export type Assignment={
-  key:string;title:string;agent:AgentId;mode:'review'|'workspace'
+  key:string;title:string;agent:AgentId;mode:'review'|'workspace'|'desktop'
   goal:string;scope:string;deliverable:string;acceptance:string
   projectTest?:'node'|'npm';requireApproval?:boolean
   priority:number;after:string[];member?:string;model?:string;effort?:string
@@ -44,16 +50,19 @@ const tools:ToolSpec[]=[
     '提交停止或撤回指定任务的建议，用户确认后执行。':'建议归档任务对应的空闲成员，须用户确认。平时保留以便复用。',
     inputSchema:schema({key,reason:string(300)})}))
 ]
-export function coordinatorTools(readOnly:boolean,agents:readonly AgentId[]=agentIds):ToolSpec[] {
+export function coordinatorTools(readOnly:boolean,agents:readonly AgentId[]=cliAgentIds):ToolSpec[] {
   if(readOnly) return [inspect]
   // The advertised choices must match this project's grant. Never mutate the
   // shared schema while other projects are running.
   return tools.flatMap(tool=>{
     if(tool.name!=='dispatch') return [tool]
     if(!agents.length) return []
+    const modes=agents.some(a=>!isResidentAgent(a))?['review','workspace']:[]
+    if(agents.some(isResidentAgent)) modes.push('desktop')
     const inputSchema=tool.inputSchema
     return [{...tool,inputSchema:{...inputSchema,properties:{
-      ...inputSchema.properties as Record<string,unknown>,agent:{type:'string',enum:[...agents]}
+      ...inputSchema.properties as Record<string,unknown>,agent:{type:'string',enum:[...agents]},
+      mode:{type:'string',enum:modes}
     }}}]
   })
 }
@@ -77,7 +86,9 @@ function number(v:unknown,min:number,max:number) {
 export function readJob(value:unknown):Assignment {
   const v=object(value,['key','title','agent','mode','goal','scope','deliverable','acceptance','priority','after','member','model','effort','context','projectTest','requireApproval'])
   const key=id(v.key)
-  if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='workspace')) reject()
+  if (!agentIds.includes(v.agent as AgentId) || (v.mode!=='review' && v.mode!=='workspace' && v.mode!=='desktop')) reject()
+  if ((v.mode==='desktop')!==isResidentAgent(v.agent)) reject()
+  if (v.mode==='desktop' && (!v.member || v.context!==undefined)) reject()
   const after=v.after===undefined?[]:v.after
   if (!Array.isArray(after) || after.length>12) reject()
   const deps=after.map(id)

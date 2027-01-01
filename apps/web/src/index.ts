@@ -335,7 +335,8 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     try {
       const text = store.outgoing(d.messageId)
       if (d.provider==='codex-desktop') {
-        const queueId=await connectDesktop(socketPath,rpc=>submit(rpc,d.sessionId,d.messageId,text))
+        const note=sender==='coordinator'?'[Threads · Coordinator 派单，非用户新消息]\n':''
+        const queueId=await connectDesktop(socketPath,rpc=>submit(rpc,d.sessionId,d.messageId,note+text))
         if (!closed) store.update(d,{delivery:'queued',queueId})
         return
       }
@@ -369,15 +370,15 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       if (d.provider==='codex-desktop') {
         const path=store.location(d.projectId)
         if (!await connectDesktop(socketPath,rpc=>coordinatorIdle(rpc,path,d.sessionId)) || closed) return
-        const claimed=store.claim(d)
-        if (claimed) await dispatchChild(claimed,'user')
+        const claimed=store.claim(d,runtime.readyToDispatch)
+        if (claimed) await dispatchChild(claimed,claimed.assigned?'coordinator':'user')
         return
       }
       const peer = d.provider === 'claude' ? claude.session(store.location(d.projectId),d.sessionId) : undefined
       const session = d.provider === 'claude' ? peer : await antigravity.session(d.sessionId).catch(()=>null)
       if (closed || session?.id !== d.sessionId || session.status !== 'idle') return
-      const claimed = store.claim(d)
-      if (claimed) await dispatchChild(claimed,'user',peer)
+      const claimed = store.claim(d,runtime.readyToDispatch)
+      if (claimed) await dispatchChild(claimed,claimed.assigned?'coordinator':'user',peer)
     } finally { polling.delete(d.sessionId) }
   }
   function drainChildren() {
@@ -734,7 +735,7 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
         }
         const visible=media.present(state)
         sendJson(response, 200, {...visible,leadRevision:runtime.revision()+accountRevision,
-          projects:visible.projects.map(p=>({...p,...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
+          projects:visible.projects.map(p=>({...p,residentDispatch:true,...runtime.view(p.id)})),antigravityConnected:antigravity.connected()})
         return
       }
       if (request.method === 'GET' && /^\/api\/media\/[0-9a-f]{64}$/u.test(path)) {

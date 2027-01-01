@@ -160,7 +160,9 @@ export function projectDialog(project, {dialog, modal, change, select, icon, esc
   form.querySelectorAll('button[data-source]').forEach(button=>{button.onclick=()=>source(button.dataset.source)})
   source(edit?'local':'empty')
   if (edit) {
-    residentMembers(form,project,{change,select,modal,esc,notify})
+    // A long-running workbench can serve newer static assets before its
+    // backend has been restarted. Never offer a binding it cannot store.
+    if(project.residentDispatch) residentMembers(form,project,{change,select,modal,esc,notify})
     const remove=document.createElement('button')
     remove.type='button'
     remove.className='delete-link'

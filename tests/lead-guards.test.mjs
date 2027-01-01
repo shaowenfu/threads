@@ -124,12 +124,177 @@ function fixture(t,options={}) {
   const accept=row=>action('review',{...ids(row),verdict:'accept',text:'Finding verified.'})
   configure()
   return {action,configure,direct,send,settle,delivered,accept,workers,calls,profileId,other,view,
+    get store(){return store},get projectId(){return projectId},
+    claim(d){return store.claim(d,runtime.readyToDispatch)},
     lead:()=>runtime.view(projectId).lead,
     restart(){close();open()},
     catalog(value){models=value;runtime.kick()},
     connect(value){online=value;runtime.kick()},
     hold(text){const gate=Promise.withResolvers();gates.set(text,gate);return gate.resolve}}
 }
+
+function resident(f,provider='antigravity',sessionId=randomUUID()) {
+  const path=f.store.location(f.projectId)
+  const id=f.store.action(readRequest({type:'inviteMember',requestId:randomUUID(),projectId:f.projectId,provider,sessionId}),
+    {path,session:{id:sessionId,name:'Original member'}}).id
+  const grant={threadId:id,provider,sessionId}
+  return {grant,sessionId,
+    job:key=>({...job(key,id),agent:provider,mode:'desktop'}),
+    unbind:()=>f.direct('bindThread',{threadId:id,expectedSessionId:sessionId,expectedProvider:provider,sessionId:null}),
+    pending:()=>f.store.pending().find(d=>d.sessionId===sessionId),
+    chat:text=>f.direct('sendThread',{...grant,text,mode:'queue'})}
+}
+
+async function scheduleResident(f,member,key='task') {
+  f.send(key,[member.job(key)])
+  const suggestion=(await f.settle()).orders.at(-1)
+  assert.equal(suggestion.status,'suggested')
+  f.action('approve',{ids:[suggestion.id]})
+  const r=(await f.settle()).orders.at(-1)
+  assert.equal(r.status,'scheduled')
+  assert.equal(f.store.outgoing(r.messageId),suggestion.dispatchText)
+  return r
+}
+
+test('desktop grants are per binding and reject implicit scope, CLI privileges and duplicate targets',async t=>{
+  const f=fixture(t),m=resident(f),foreign=resident(f,'codex-desktop')
+  const other={...m.grant,sessionId:foreign.sessionId}
+  conflict(()=>f.configure({residents:[other]}))
+  conflict(()=>f.configure({residents:[{...m.grant,provider:'codex-desktop'}]}))
+  assert.throws(()=>f.configure({agents:['antigravity']}),{status:400})
+  assert.throws(()=>f.configure({residents:[m.grant,m.grant]}),{status:400})
+  f.configure({residents:[m.grant],shareMembers:true})
+  const base=m.job('bad')
+  for(const edit of [{mode:'review'},{mode:'workspace'},{agent:'codex-cli'},{member:undefined},
+    {member:foreign.grant.threadId},{context:{name:'unselected',version:1}},{projectTest:'node'},
+    {model:'other'},{effort:'high'},{targetSession:m.sessionId}]){
+    f.send('deny '+JSON.stringify(Object.keys(edit)),[{...base,...edit}])
+    const state=await f.settle()
+    assert.equal(state.turns.at(-1).error.code,'invalid_tool')
+    assert.equal(state.orders.length,0)
+  }
+  assert.equal(f.workers.length,0)
+  assert.equal(m.pending(),undefined)
+  const wire=JSON.stringify(f.calls)
+  assert.ok(!wire.includes(m.sessionId)&&!wire.includes(foreign.sessionId)&&!wire.includes(foreign.grant.threadId))
+})
+
+test('revoking a queued resident order preserves user chat and never resurrects the old grant',async t=>{
+  const f=fixture(t),m=resident(f)
+  f.configure({residents:[m.grant]})
+  const order=await scheduleResident(f,m)
+  const old=m.pending()
+  const direct=m.chat('user question')
+  f.configure()
+  assert.equal(f.view().orders.at(-1).status,'withdrawn')
+  assert.equal(f.claim(old),undefined)
+  assert.equal(m.pending().messageId,direct.id)
+  assert.equal(f.claim(m.pending()).assigned,false)
+  f.restart()
+  assert.equal(f.view().orders.find(o=>o.id===order.id).status,'withdrawn')
+  assert.deepEqual(f.lead().residents??[],[])
+  conflict(()=>f.action('approve',{ids:[order.id]}))
+  assert.equal(f.view().turns.filter(t=>t.origin==='reports').length,0)
+})
+
+test('disconnect, restart, a late answer and review route only the original approved dispatch',async t=>{
+  const f=fixture(t),m=resident(f,'codex-desktop')
+  f.configure({residents:[m.grant]})
+  const o=await scheduleResident(f,m)
+  f.restart()
+  assert.equal(m.pending().messageId,o.messageId)
+  const claimed=f.claim(m.pending())
+  assert.ok(claimed.assigned)
+  conflict(()=>f.action('cancel',{...ids(o),confirm:true}))
+  conflict(()=>f.action('archive',{...ids(o),confirm:true}))
+  conflict(()=>f.configure({profileId:f.other}))
+  conflict(()=>f.direct('setMode',{mode:'work'}))
+  f.restart()
+  const pending=m.pending()
+  assert.equal(pending.delivery,'sending')
+  assert.equal(f.claim(pending),undefined)
+  const answer={delivery:'answered',reply:'verified synthetic delivery'}
+  assert.equal(f.store.update(pending,answer),true)
+  assert.equal(f.store.update(pending,answer),false)
+  const state=await f.settle()
+  const events=state.turns.flatMap(t=>t.events)
+  assert.equal(events.length,1)
+  assert.equal(events[0].messageId,o.messageId)
+  assert.equal(events[0].taskId,o.taskId)
+  assert.equal(state.orders.at(-1).status,'review')
+  assert.ok(JSON.stringify(f.calls.at(-1).messages).includes(answer.reply))
+  assert.ok(!JSON.stringify(f.calls).includes(m.sessionId))
+  f.accept(o)
+  conflict(()=>f.action('archive',{...ids(o),confirm:true}))
+  assert.equal(f.view().orders.at(-1).status,'accepted')
+})
+
+test('changing an invited target invalidates the saved grant and retracts earlier proposals',async t=>{
+  const f=fixture(t),m=resident(f)
+  f.configure({residents:[m.grant]})
+  f.send('two proposals',[m.job('a'),m.job('b')])
+  const [a,b]=(await f.settle()).orders
+  f.action('approve',{ids:[a.id]})
+  await f.settle()
+  const old=m.pending(),version=f.lead().version
+  m.unbind()
+  assert.ok(f.lead().version>version)
+  assert.deepEqual(f.lead().residents,[])
+  assert.equal(f.claim(old),undefined)
+  assert.equal(f.view().orders.find(o=>o.id===b.id).status,'withdrawn')
+  conflict(()=>f.action('approve',{ids:[b.id]}))
+  const sessionId=randomUUID()
+  const request=readRequest({type:'bindThread',requestId:randomUUID(),projectId:f.projectId,
+    ...m.grant,sessionId,expectedSessionId:null})
+  f.store.action(request,{path:f.store.location(f.projectId),session:{id:sessionId,name:'Original member'}})
+  conflict(()=>f.configure({residents:[m.grant]}))
+  f.configure({residents:[{...m.grant,sessionId}]})
+  conflict(()=>f.action('retry',{id:b.id,confirm:true,text:'wrong binding'}))
+  assert.deepEqual(f.store.pending(),[])
+})
+
+test('scheduled desktop work uses capacity only on delivery and checks late revocation again',async t=>{
+  const f=fixture(t),a=resident(f),b=resident(f,'codex-desktop')
+  f.configure({residents:[a.grant,b.grant],maxParallel:1})
+  const one=await scheduleResident(f,a,'first')
+  const two=await scheduleResident(f,b,'second')
+  const claimed=f.claim(a.pending())
+  assert.ok(claimed.assigned)
+  assert.equal(f.claim(b.pending()),undefined)
+  f.action('cancel',{...ids(two),confirm:true})
+  assert.equal(b.pending(),undefined)
+  f.configure({residents:[]})
+  f.store.update(claimed,{delivery:'answered',reply:'private late reply'})
+  const state=await f.settle()
+  assert.ok(!JSON.stringify(f.calls).includes('private late reply'))
+  assert.equal(state.orders.find(o=>o.id===one.id).status,'review')
+  assert.equal(state.orders.find(o=>o.id===two.id).status,'withdrawn')
+  assert.ok(f.store.state().projects[0].messages.some(m=>m.text==='private late reply'))
+})
+
+test('returning desktop work produces a separate consent card with the full revised prompt',async t=>{
+  const f=fixture(t),m=resident(f)
+  f.configure({residents:[m.grant]})
+  const original=await scheduleResident(f,m)
+  const claimed=f.claim(m.pending())
+  f.store.update(claimed,{delivery:'answered',reply:'incomplete'})
+  await f.settle()
+  f.action('review',{...ids(original),text:'Need another check',verdict:'return'})
+  f.action('revise',{...ids(original),text:'Revised full requirement'})
+  const r=f.view().orders.at(-1)
+  f.action('retry',{...ids(r),taskVersion:r.currentVersion,confirm:true,text:'Include totals'})
+  const proposal=(await f.settle()).orders.at(-1)
+  assert.equal(proposal.status,'suggested')
+  assert.match(proposal.dispatchText,/Revised full requirement/u)
+  assert.match(proposal.dispatchText,/Include totals/u)
+  assert.equal(m.pending(),undefined)
+  f.action('approve',{ids:[proposal.id]})
+  const next=(await f.settle()).orders.at(-1)
+  assert.equal(next.status,'scheduled')
+  assert.equal(f.store.outgoing(next.messageId),proposal.dispatchText)
+  assert.equal(next.taskId,original.taskId)
+  assert.equal(next.attempt,2)
+})
 
 test('a bounded historical request survives restart without carrying old grants to another account',async t=>{
   const f=fixture(t)
@@ -437,4 +602,96 @@ test('queued workers wait for the original identity after a disconnected restart
   assert.equal(f.workers.length,2)
   assert.match(f.workers[1].task.text,/Review two/u)
   assert.ok(f.calls.every(c=>c.profileId===f.profileId))
+})
+
+test('reopened desktop approval waits for the original model account and lets direct chat continue',async t=>{
+  const f=fixture(t),m=resident(f),n=resident(f,'codex-desktop')
+  f.configure({residents:[m.grant]})
+  const row=await scheduleResident(f,m)
+  f.connect(false)
+  f.restart()
+  await f.settle()
+  assert.equal(f.lead().connected,false)
+  assert.equal(f.claim(m.pending()),undefined)
+  n.chat('This direct question is independent')
+  assert.equal(f.claim(n.pending()).assigned,false)
+  f.connect(true)
+  assert.equal(f.store.claim(m.pending()),undefined)
+  assert.equal(f.claim(m.pending()).messageId,row.messageId)
+})
+
+test('an uncertain private chat cannot freeze the team or create a model report',async t=>{
+  const f=fixture(t),m=resident(f)
+  f.configure({residents:[m.grant]})
+  m.chat('Private question with missing receipt')
+  f.store.update(f.claim(m.pending()),{delivery:'unknown',error:'Private receipt'})
+  const r=await scheduleResident(f,m)
+  const sent=f.claim(m.pending())
+  assert.equal(sent.messageId,r.messageId)
+  f.store.update(sent,{delivery:'unknown',error:'Uncertain assignment'})
+  await f.settle()
+  assert.equal(f.view().turns.filter(t=>t.origin==='reports').length,1)
+  assert.ok(!JSON.stringify(f.calls).includes('Private'))
+  const next=m.job('next')
+  f.send('new job',[next])
+  const proposal=(await f.settle()).orders.at(-1)
+  f.action('approve',{ids:[proposal.id]})
+  assert.equal((await f.settle()).orders.at(-1).status,'queued')
+  f.action('resolve',{...ids(r),confirm:true})
+  const state=await f.settle()
+  assert.equal(state.turns.filter(t=>t.origin==='reports').length,1)
+  assert.equal(state.orders.at(-1).status,'scheduled')
+})
+
+test('revision retracts an offline approval before retry, without hiding or resending the first order',async t=>{
+  const f=fixture(t),m=resident(f)
+  f.configure({residents:[m.grant]})
+  const row=await scheduleResident(f,m)
+  const old=m.pending()
+  m.chat('Keep this direct question')
+  f.action('revise',{...ids(row),text:'Replacement requirement'})
+  assert.equal(f.claim(old),undefined)
+  const r=f.view().orders.at(-1)
+  assert.equal(r.delivery,'withdrawn')
+  assert.equal(r.status,'stale')
+  const chat=f.claim(m.pending())
+  assert.equal(chat.assigned,false)
+  f.store.update(chat,{delivery:'answered',reply:'direct answer'})
+  f.action('retry',{...ids(r),taskVersion:r.currentVersion,text:'With evidence',confirm:true})
+  const suggestion=(await f.settle()).orders.at(-1)
+  assert.match(suggestion.dispatchText,/Replacement requirement/u)
+  assert.equal(m.pending(),undefined)
+  f.action('approve',{ids:[suggestion.id]})
+  const retried=(await f.settle()).orders.at(-1)
+  assert.equal(retried.status,'scheduled')
+  assert.equal(retried.attempt,2)
+  assert.notEqual(retried.messageId,row.messageId)
+})
+
+test('approved downstream desktop work is retracted when an accepted upstream task changes',async t=>{
+  const f=fixture(t),m=resident(f)
+  f.configure({residents:[m.grant]})
+  const parent=await f.delivered('base')
+  f.accept(parent)
+  f.send('dependent',[{...m.job('downstream'),after:['base']}])
+  const proposal=(await f.settle()).orders.at(-1)
+  f.action('approve',{ids:[proposal.id]})
+  assert.equal((await f.settle()).orders.at(-1).status,'scheduled')
+  const old=m.pending()
+  f.action('revise',{...ids(parent),text:'New upstream requirement'})
+  assert.equal(f.claim(old),undefined)
+  assert.equal(m.pending(),undefined)
+  assert.equal(f.view().orders.at(-1).status,'withdrawn')
+  f.restart()
+  assert.equal((await f.settle()).orders.at(-1).status,'withdrawn')
+})
+
+test('the full retry text must fit before a new approval card is created',async t=>{
+  const f=fixture(t),m=resident(f)
+  f.configure({residents:[m.grant]})
+  const r=await scheduleResident(f,m)
+  f.action('revise',{...ids(r),text:'a'.repeat(30000)})
+  assert.throws(()=>f.action('retry',{...ids(r),taskVersion:2,text:'b'.repeat(4000),confirm:true}),{status:400})
+  assert.equal(f.view().orders.length,1)
+  assert.equal(m.pending(),undefined)
 })

@@ -35,6 +35,12 @@
 .lead-setup :is(.lead-queue-conflict,.lead-model-unavailable) { color: var(--brief-alert) }
 .lead-setup :is(.lead-checkbox,.lead-agents label) { display: flex; gap: 8px; align-items: flex-start; cursor: pointer }
 .lead-setup .lead-agents label { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px }
+.lead-resident-list { display: grid; gap: 5px; margin-top: 6px }
+.lead-setup .lead-resident-list .lead-checkbox {
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; padding: 5px 8px;
+  border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere;
+}
+.lead-resident-list small { color: var(--low); font-size: 11px; align-self: center }
 .lead-setup input[type=checkbox] { flex: none; width: 15px; height: 15px; padding: 0; margin: 2px 0 0; accent-color: var(--blue) }
 .lead-setup .lead-consent { margin-top: 3px; padding: 9px; background: var(--soft); border-radius: 8px; font-weight: 570 }
 .lead-setup .lead-error { margin-bottom: 14px }
@@ -43,4 +49,6 @@
   .lead-setup header, .lead-setup footer { padding-block: 10px }
   .lead-setup section { padding-block: 11px }
   .lead-grid { column-gap: 7px }
+  .lead-setup .lead-resident-list .lead-checkbox { grid-template-columns: auto minmax(0,1fr); row-gap: 1px }
+  .lead-resident-list small { grid-column: 2 }
 }

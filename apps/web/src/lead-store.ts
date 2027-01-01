@@ -2,7 +2,8 @@ import {randomUUID,createHash} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
 import {mkdirSync,mkdtempSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
-import {agentIds,type AgentId} from '../../../packages/coordinator/src/commands.ts'
+import {cliAgentIds,type AgentId} from '../../../packages/coordinator/src/commands.ts'
+import {readResidents,residentPermissions,sameGrant,type ResidentGrant} from './lead-residents.ts'
 import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
 import {errorMessages,validModelId,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
 import {WorkbenchError,readId,readText} from './workbench-store.ts'
@@ -12,6 +13,7 @@ import type {projectBrief} from './project-brief.ts'
 export type LeadConfig={
   provider:ProviderId;profileId:string;model:string;effort:string
   policy:'confirm'|'auto';maxParallel:number;agents:AgentId[];shareReports:boolean;shareMembers:boolean;shareDetails:boolean
+  residents?:ResidentGrant[]
 }
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
@@ -29,13 +31,14 @@ export function readConfig(input:unknown):LeadConfig {
   const {provider,profileId,model,effort,policy,maxParallel,agents,shareReports,shareMembers,shareDetails=false}=input as Input
   if ((provider!=='codex-subscription' && provider!=='openrouter') ||
     (policy!=='confirm' && policy!=='auto') || !Number.isSafeInteger(maxParallel) || Number(maxParallel)<1 || Number(maxParallel)>24 ||
-    !Array.isArray(agents) || agents.some(a=>!agentIds.includes(a)) || new Set(agents).size!==agents.length ||
+    !Array.isArray(agents) || agents.some(a=>!cliAgentIds.includes(a)) || new Set(agents).size!==agents.length ||
     typeof shareReports!=='boolean' || typeof shareMembers!=='boolean' || typeof shareDetails!=='boolean' ||
     !validModelId(model) ||
     typeof effort!=='string' || !/^[a-z]{1,20}$/u.test(effort)) {
     throw new WorkbenchError(400,'请核对模型、成员授权与并行上限。')
   }
-  return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,
+  const residents=readResidents((input as Input).residents)
+  return {provider,profileId:readId(profileId,'账号标识'),model,effort,policy,...(residents.length?{residents}:{}),
     maxParallel:Number(maxParallel),agents,shareReports,shareMembers,shareDetails}
 }
 
@@ -79,6 +82,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
       local:!!row.local,conversation:String(row.conversation),active:row.mode!=='work'}
   }
   const orders=leadOrders(db,tx)
+  const grants=residentPermissions(db)
   const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
   const completed=` FROM lead_turns WHERE project_id=? AND conversation=? AND seq<?
     AND status='completed' AND origin=? ORDER BY seq`
@@ -130,11 +134,14 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
       return conflict('此主会话仍绑定其他项目，无法使用。')
     }
     const fresh=!old || old.provider!==config.provider || old.profileId!==config.profileId
+    grants.check(project,config)
+    const removed=(old?.residents??[]).filter(g=>!config.residents?.some(r=>sameGrant(g,r)))
     if((fresh && (busy(project) || old && orders.unreviewed(old))) || nativePending.get(project)) {
       return conflict('请先处理未结消息、派发和待验收的交付，再更换账号或启用创造模式。')
     }
     const pending=!fresh && !!(backlog(project) || unclaimed.get(project))
-    if(pending && (old.shareReports!==config.shareReports ||
+    if(pending && (removed.length || (old.residents?.length??0)!==(config.residents?.length??0) ||
+       old.shareReports!==config.shareReports ||
        old.shareMembers!==config.shareMembers || old.shareDetails!==config.shareDetails || old.policy!==config.policy ||
        old.agents.length!==config.agents.length || old.agents.some(agent=>!config.agents.includes(agent)))) {
       return conflict('主会话有未结消息，请先处理队列再更换授权。')
@@ -160,11 +167,12 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     const local=!row.session_id || old?.local
     const conversation=fresh?randomUUID():old.conversation
     if(!fresh && old.policy==='auto' && config.policy==='confirm') orders.confirmQueued(old)
+    if(old) for(const grant of removed) grants.revoke(old,grant)
     if(fresh) db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
     // Replies may quote a previous report or a privileged tool result.
     // After a reduction in scope, retain the local timeline and the user's
     // own requests, but don't replay old assistant text to the model.
-    const reduced=!fresh && (old.shareReports && !config.shareReports || old.shareMembers && !config.shareMembers ||
+    const reduced=!fresh && (removed.length || old.shareReports && !config.shareReports || old.shareMembers && !config.shareMembers ||
       old.shareDetails && !config.shareDetails || old.agents.some(agent=>!config.agents.includes(agent)))
     const assistantSince=fresh?undefined:reduced?version:old.assistantSince
     db.prepare('INSERT OR REPLACE INTO lead_settings VALUES (?,?,?,?,?,?)')
@@ -263,7 +271,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     })
   }
   return {
-    get,list,busy,orders,current,receive,enqueue,retryReports,configure,queueChange,finish,
+    get,list,busy,orders,current,receive,enqueue,retryReports,configure,queueChange,finish,detachResident:grants.detach,
     pause:(conversation:string)=>db.prepare('SELECT reason FROM lead_pauses WHERE conversation=?').get(conversation)?.reason as string|undefined,
     resume:(conversation:string)=>db.prepare('DELETE FROM lead_pauses WHERE conversation=?').run(conversation),
     transact(requestId:string,raw:Input,fn:()=>object) {

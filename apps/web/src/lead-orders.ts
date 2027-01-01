@@ -1,30 +1,33 @@
 import {randomUUID} from 'node:crypto'
 import type {DatabaseSync} from 'node:sqlite'
-import {assignmentText,type AgentId,type Assignment,type InspectField} from '../../../packages/coordinator/src/commands.ts'
+import {assignmentText,isResidentAgent,type AgentId,type Assignment,type InspectField} from '../../../packages/coordinator/src/commands.ts'
 import type {ToolBatch} from '../../../packages/coordinator/src/index.ts'
 import {ProviderError} from '../../../packages/adapters/src/model-provider.ts'
 import {settings} from './cli-tasks.ts'
 import {contextRef} from './shared-context.ts'
-import {WorkbenchError} from './workbench-store.ts'
+import {retryInstructions} from './project-brief.ts'
+import {readText,WorkbenchError} from './workbench-store.ts'
 import {bump,conflict,type Input,type Lead,type Tx} from './lead-store.ts'
 
 type Order={
   id:string;key:string;turnId:string;conversation:string;projectId:string;owner:string;revision:number
   job:Assignment;state:string;priority:number;reason:string|null;created:number;updated:number
-  messageId:string|null;threadId:string|null;taskId:string|null;attempt:number|null;version:number|null
+  messageId:string|null;threadId:string|null;taskId:string|null;attempt:number|null;version:number|null;replyId:string|null
+  targetSession?:string;targetName?:string
   delivery:string|null;verdict:string|null;stale:number;archived:number;confirmed:number;cancelling:number;error:string|null
   currentVersion:number|null;currentAttempt:number|null;launchedModel:string|null;launchedEffort:string|null
   retry:{taskId?:string;version?:number;text:string}|null
 }
-export type Dispatch={id:string;projectId:string;method:'start'|'follow';params:Input}
+export type Dispatch={id:string;projectId:string;method:'start'|'follow'|'desktop';params:Input}
 const invalid=():never=>{throw new ProviderError('invalid_tool')}
 
 // The canonical run and verdict live in the existing dispatch tables. A
 // receipt joins the durable intent to its real run even across a process exit.
 const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o.revision,o.spec,o.state,o.priority,
-    o.reason,o.created,o.updated,o.retry,t.project_id AS projectId,t.owner,d.delivery,d.error,d.message_id AS messageId,
+    o.reason,o.created,o.updated,o.retry,t.project_id AS projectId,t.owner,d.delivery,d.error,d.message_id AS messageId,d.reply_id AS replyId,
     a.task_id AS taskId,a.attempt,a.version,a.verdict,p.version AS currentVersion,p.attempt AS currentAttempt,
-    ml.model AS launchedModel,ml.effort AS launchedEffort,m.thread_id AS threadId,cm.confirmed,th.status='done' AS archived,
+    ml.model AS launchedModel,ml.effort AS launchedEffort,m.thread_id AS threadId,
+    coalesce(cm.confirmed,d.session_id IS NOT NULL AND d.session_id=b.session_id AND d.provider=b.provider) AS confirmed,th.status='done' AS archived,
     EXISTS(SELECT 1 FROM cli_cancellations stop WHERE stop.message_id=d.message_id) AS cancelling,
     (a.attempt<>p.attempt OR a.version<>p.version OR ctx.latest IS NOT ctx.version
       OR b.session_id IS NOT d.session_id OR b.provider IS NOT d.provider) AS stale
@@ -41,12 +44,15 @@ const select=`SELECT o.id,o.task_key AS key,o.turn_id AS turnId,o.conversation,o
 const latest=`o.revision=(SELECT max(z.revision) FROM lead_orders z WHERE z.conversation=o.conversation AND z.task_key=o.task_key)`
 function unpack(row:Record<string,unknown>) {
   const {spec,retry,...fields}=row
-  return {...fields,job:JSON.parse(String(spec)),retry:retry?JSON.parse(String(retry)):null} as Order
+  // The binding is local metadata, never a model-authored job field.
+  const {targetSession,targetName,...job}=JSON.parse(String(spec))
+  return {...fields,job,...(targetSession?{targetSession,targetName}:{}),retry:retry?JSON.parse(String(retry)):null} as Order
 }
 function status(row:Order) {
   if(row.stale) return 'stale'
   if(row.cancelling) return 'cancelling'
   if(row.verdict) return row.verdict
+  if(row.job.mode==='desktop' && row.delivery==='queued') return 'native-queued'
   return row.delivery==='answered'?'review':row.delivery??row.state
 }
 function summary(row:Order) {
@@ -55,6 +61,7 @@ function summary(row:Order) {
     taskId:row.taskId,version:row.version,attempt:row.attempt,status:status(row),reason:row.reason??row.error}
 }
 function modelFor(job:Assignment) {
+  if(isResidentAgent(job.agent)) return invalid()
   const claude=job.agent==='claude-cli'
   return settings(job.model??(claude?'sonnet':'default'),job.effort??(claude?'medium':'default'),job.agent)
 }
@@ -81,7 +88,30 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     WHERE t.project_id=? AND x.coordinator_id=? AND (? OR EXISTS(
       SELECT 1 FROM lead_orders o JOIN receipts r ON r.request_id=o.id JOIN messages m ON m.id=r.result_id
       WHERE o.conversation=? AND m.thread_id=t.id)) ORDER BY t.rowid DESC`)
-  const members=(lead:Lead)=>memberRows.all(lead.projectId,lead.owner,lead.shareMembers?1:0,lead.conversation)
+  const residents=db.prepare(`SELECT t.id,
+      CASE WHEN instr(lower(b.session_name),lower(b.session_id))=0 AND trim(b.session_name)<>''
+        THEN b.session_name ELSE '桌面成员' END AS title,t.status,b.provider AS agent,
+      'desktop' AS mode,1 AS confirmed, 'default' AS model, 'default' AS effort,
+      (SELECT d.delivery FROM deliveries d JOIN messages m ON m.id=d.message_id
+        JOIN coordinator_requests c ON c.message_id=d.message_id
+        JOIN receipts r ON r.result_id=d.message_id JOIN lead_orders o ON o.id=r.request_id
+        WHERE d.session_id=b.session_id AND d.provider=b.provider AND d.delivery<>'withdrawn'
+          AND m.thread_id=t.id AND m.project_id=t.project_id AND o.conversation=?
+        ORDER BY d.delivery='unknown' DESC,d.rowid DESC LIMIT 1) AS last,
+      EXISTS(SELECT 1 FROM deliveries d WHERE d.session_id=b.session_id AND d.provider=b.provider AND
+        d.delivery IN ('running','scheduled','sending','queued')) AS busy
+    FROM json_each(?) g JOIN threads t ON t.id=json_extract(g.value,'$.threadId') AND t.project_id=?
+    JOIN child_bindings b ON b.thread_id=t.id AND b.provider=json_extract(g.value,'$.provider')
+      AND b.session_id=json_extract(g.value,'$.sessionId')
+    WHERE t.status='open' AND b.provider IN ('codex-desktop','antigravity')`)
+  const members=(lead:Lead)=>[
+    ...memberRows.all(lead.projectId,lead.owner,lead.shareMembers?1:0,lead.conversation),
+    ...(lead.residents?.length?residents.all(lead.conversation,JSON.stringify(lead.residents),lead.projectId):[])
+  ]
+  const agents=(lead:Lead)=>[...new Set([...lead.agents,...(lead.residents??[]).map(r=>r.provider)])]
+  const grant=(lead:Lead,job:Assignment)=>lead.residents?.find(g=>g.threadId===job.member && g.provider===job.agent)
+  const allowed=(lead:Lead,job:Assignment,sessionId?:string)=>job.mode==='desktop'
+    ? !!sessionId && grant(lead,job)?.sessionId===sessionId : lead.agents.includes(job.agent)
   const contexts=(lead:Lead)=>lead.shareMembers?db.prepare(`SELECT name,max(version) AS version FROM shared_context
     WHERE project_id=? AND coordinator_id=? GROUP BY name ORDER BY max(id) DESC LIMIT 20`).all(lead.projectId,lead.owner):[]
   const latestOrders=db.prepare(select+' WHERE o.conversation=? AND '+latest+' ORDER BY o.rowid DESC')
@@ -98,12 +128,21 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     // requirements version, and use only the latest explicitly approved note.
     const target=prior?.taskId?{taskId:prior.taskId,version:prior.currentVersion}:prior?.retry
     const retry=note?JSON.stringify({...(replace?{}:target),text:note}):null
-    add.run(id,turnId,lead.conversation,job.key,(prior?.revision??0)+1,JSON.stringify(job),prior?.priority??job.priority,
-      auto?'queued':'suggested',retry,now,now)
+    let spec=job
+    if(job.mode==='desktop') {
+      const binding=grant(lead,job)
+      const member=members(lead).find(m=>m.id===job.member && m.agent===job.agent)
+      if(!binding || !member || (prior && binding.sessionId!==prior.targetSession)) return invalid()
+      spec=Object.assign({},job,{targetSession:binding.sessionId,targetName:member.title})
+    }
+    add.run(id,turnId,lead.conversation,job.key,(prior?.revision??0)+1,JSON.stringify(spec),prior?.priority??job.priority,
+      auto && job.mode!=='desktop'?'queued':'suggested',retry,now,now)
     return byId(id)!
   }
-  function validate(lead:Lead,job:Assignment) {
-    if(!lead.agents.includes(job.agent)) invalid()
+  function validate(lead:Lead,job:Assignment,sessionId?:string) {
+    if(job.mode==='desktop') {
+      if(!job.member || job.context || !grant(lead,job) || (sessionId && !allowed(lead,job,sessionId))) invalid()
+    } else if(!lead.agents.includes(job.agent)) invalid()
     if(job.member) {
       const member=members(lead).find(m=>m.id===job.member)
       if(!member || !member.confirmed || member.agent!==job.agent || member.mode!==job.mode || member.status!=='open') invalid()
@@ -113,7 +152,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
       if(!contexts(lead).some(c=>c.name===ref.name && c.version===ref.version)) invalid()
     }
   }
-  const poolFor=(lead:Lead)=>members(lead).filter(r=>r.status==='open' && lead.agents.includes(r.agent as AgentId))
+  const poolFor=(lead:Lead)=>members(lead).filter(r=>r.status==='open' && (r.mode==='desktop'||lead.agents.includes(r.agent as AgentId)))
   function inspect(lead:Lead,key?:string,expectedId?:string,scope:'tasks'|'members'='tasks',before?:string,
       field?:InspectField,offset=0) {
     if(!key) {
@@ -131,7 +170,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     if(!row || row.projectId!==lead.projectId || row.owner!==lead.owner) return {key,status:'missing'}
     if(expectedId && row.id!==expectedId) return {key,status:'superseded'}
     if(row.stale) return field?{key,status:'stale'}:summary(row)
-    if(!lead.agents.includes(row.job.agent) || (row.job.context && !lead.shareMembers)) {
+    if(!allowed(lead,row.job,row.targetSession) || (row.job.context && !lead.shareMembers)) {
       return field?{key,status:'withheld'}:summary(row)
     }
     if(field && (!lead.shareDetails || !lead.active || !row.confirmed || !row.messageId || !db.prepare(`SELECT 1 FROM lead_settings s
@@ -202,7 +241,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
   function execute(lead:Lead,turn:string,batch:ToolBatch) {
     return tx(()=>{
       const state=db.prepare(`SELECT t.origin FROM lead_turns t JOIN lead_settings s ON s.project_id=t.project_id
-        AND t.conversation=s.conversation AND t.owner=s.owner WHERE t.id=? AND t.status='running' AND t.conversation=?`).get(turn,lead.conversation)
+        AND t.conversation=s.conversation AND t.owner=s.owner WHERE t.id=? AND t.status='running' AND t.conversation=?
+        AND s.version=?`).get(turn,lead.conversation,lead.version)
       if(!state || (state.origin!=='user' && batch.some(c=>c.command.type!=='inspect'))) invalid()
       const pending=new Map<string,Assignment>()
       for(const {command:c} of batch) if(c.type==='dispatch') {
@@ -233,6 +273,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
           return summary(row)
         }
         const row=byKey(lead,c.key)??invalid()
+        if(row.job.mode==='desktop' && (c.type==='archive' ||
+            !['suggested','queued','scheduled'].includes(status(row)))) return invalid()
         db.prepare(`INSERT OR IGNORE INTO lead_proposals(id,turn_id,order_id,action,reason) VALUES (?,?,?,?,?)`)
           .run(randomUUID(),turn,row.id,c.type,c.reason)
         return {key:c.key,action:c.type,status:'suggested'}
@@ -248,7 +290,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     for(const row of tasks) counts[status(row)]=(counts[status(row)]??0)+1
     const result={
       dispatch:lead.policy==='auto'?'文本自动，资料及工作区须确认':'等待逐项或一键确认',
-      agents:lead.agents,limits:{maxParallel:lead.maxParallel,capacity:96},
+      agents:agents(lead),limits:{maxParallel:lead.maxParallel,capacity:96},
       capabilities:'CLI 支持独立会话，文本评审与工作副本分开。claude-cli 可用别名 haiku / sonnet / opus，推理 low / medium / high。agy-cli 和 codex-cli 默认使用原配置。实际在线、额度和模型可用性以执行回执为准。',
       shared:contexts(lead),totalMembers:pool.length,totalTasks:tasks.length,counts,
       query:'此页只列近期条目。用 inspect 分页查看任务和成员，用 key 核对要求和交付摘录。'+
@@ -269,7 +311,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     for(const id of ids) {
       const row=expecting(lead,id)
       if(row.state!=='suggested') return conflict('建议已更新，请刷新。')
-      try {validate(lead,row.job)} catch {return conflict('成员范围、模型或资料版本已变化，请重新核对。')}
+      if(row.job.mode==='desktop' && !preview(row)) return conflict('派发依据已变化，请重新核对。')
+      try {validate(lead,row.job,row.targetSession)} catch {return conflict('成员范围、模型或资料版本已变化，请重新核对。')}
       mark(id,'queued')
     }
     return {id:ids[0]}
@@ -279,20 +322,67 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     if(row.messageId && (messageId!==row.messageId || version!==row.currentVersion || row.currentAttempt!==row.attempt)) {
       return conflict('要求或派发已经更新，请先核对。')
     }
-    const revised=row.stale && row.currentVersion!==row.version && row.delivery!=='running' && row.delivery!=='unknown'
+    const revised=row.stale && row.currentVersion!==row.version &&
+      ['answered','failed','cancelled','withdrawn'].includes(String(row.delivery))
     if(!revised && !['returned','failed','cancelled','withdrawn'].includes(status(row))) return conflict('需先退回或核对本次结果。')
     if(replace && (!row.threadId || row.confirmed || row.job.member || row.stale || !['failed','cancelled'].includes(status(row)))) {
       return conflict('只能为尚未确认身份且已结束的首次派发显式新建成员。')
     }
     if(row.threadId && !row.confirmed && !replace) return conflict('原生会话身份尚未确认，不能自动切换到新会话。')
     const job=row.threadId && !replace?{...row.job,member:row.threadId,model:undefined,effort:undefined}:row.job
-    try {validate(lead,job)} catch {return conflict('请核对原会话的状态、权限和资料版本。')}
-    return {id:create(lead,row.turnId,job,true,row,note,replace).id}
+    try {validate(lead,job,row.targetSession)} catch {return conflict('请核对原会话的状态、权限和资料版本。')}
+    const next=create(lead,row.turnId,job,true,row,note,replace)
+    // Preview and delivery use the same composed text. Roll back the card
+    // before asking for approval if the full retry would exceed the limit.
+    readText(preview(next),'当前要求和补充说明合计',32000)
+    return {id:next.id}
   }
-  const activeUsage=db.prepare(`SELECT m.project_id AS project,b.provider AS agent,coalesce(l.model,x.model) AS model,count(*) AS n
-     FROM deliveries d JOIN messages m ON m.id=d.message_id JOIN cli_members x ON x.thread_id=m.thread_id
+  function instructions(row:Order) {
+    return row.retry?.taskId?row.retry.text:assignmentText(row.job)+(row.retry?'\n\n补充说明\n'+row.retry.text:'')
+  }
+  function preview(row:Order) {
+    if(row.messageId) return db.prepare('SELECT text FROM messages WHERE id=?').get(row.messageId)?.text
+    if(!row.retry?.taskId) return instructions(row)
+    const req=db.prepare(`SELECT q.text FROM task_requirements q JOIN project_tasks p ON p.id=q.task_id AND p.version=q.version
+      WHERE p.id=? AND p.version=? AND p.project_id=? AND p.thread_id=?`)
+      .get(row.retry.taskId,row.retry.version!,row.projectId,row.job.member!)
+    return req?retryInstructions(row.retry.version!,String(req.text),row.retry.text):undefined
+  }
+  const activeUsage=db.prepare(`SELECT m.project_id AS project,b.provider AS agent,coalesce(l.model,x.model,'default') AS model,count(*) AS n
+     FROM deliveries d JOIN messages m ON m.id=d.message_id LEFT JOIN cli_members x ON x.thread_id=m.thread_id
      JOIN child_bindings b ON b.thread_id=m.thread_id LEFT JOIN member_launch l ON l.message_id=d.message_id
-     WHERE d.delivery='running' GROUP BY m.project_id,b.provider,coalesce(l.model,x.model)`)
+     WHERE (x.thread_id IS NOT NULL AND d.delivery='running') OR
+       (b.provider IN ('codex-desktop','antigravity') AND d.delivery IN ('sending','queued','running')
+         AND EXISTS(SELECT 1 FROM coordinator_requests c WHERE c.message_id=d.message_id))
+     GROUP BY m.project_id,b.provider,coalesce(l.model,x.model,'default')`)
+  function capacity() {
+    const usage=activeUsage.all()
+    const used=(filter:(x:typeof usage[number])=>boolean)=>usage.filter(filter).reduce((n,x)=>n+Number(x.n),0)
+    return (lead:Lead,agent:string,model:unknown)=>used(()=>true)<32 &&
+      used(x=>x.project===lead.projectId)<Math.max(1,Math.min(24,lead.maxParallel)) &&
+      used(x=>x.agent===agent)<16 && used(x=>x.agent===agent && x.model===model)<12
+  }
+  const scheduled=db.prepare(`SELECT o.id FROM lead_orders o JOIN receipts r ON r.request_id=o.id WHERE r.result_id=?`)
+  function waitingOn(lead:Lead,spec:Assignment) {
+    const pending=[...spec.after],seen=new Set<string>()
+    for(const key of pending) {
+      if(seen.has(key)) continue
+      seen.add(key)
+      const dep=byKey(lead,key)
+      if(!dep || dep.verdict!=='accepted' || dep.stale) return key
+      pending.push(...dep.job.after)
+    }
+  }
+  function canDeliver(lead:Lead|undefined,messageId:string,online?:(lead:Lead)=>boolean) {
+    const id=scheduled.get(messageId)?.id
+    if(!id) return true
+    const row=byId(String(id))
+    return !!(lead?.active && online?.(lead) && row && row.conversation===lead.conversation && row.owner===lead.owner &&
+      row.delivery==='scheduled' && !row.stale && allowed(lead,row.job,row.targetSession) &&
+      !waitingOn(lead,row.job) &&
+      !db.prepare('SELECT 1 FROM lead_pauses WHERE conversation=?').get(lead.conversation) &&
+      capacity()(lead,row.job.agent,'default'))
+  }
   function failed(row:Order,reason:string) {
     mark(row.id,'failed',reason)
     db.prepare(`INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,order_id,created)
@@ -302,9 +392,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
   function take(leads:Lead[]):{job?:Dispatch;changed:boolean} {
     if(!db.prepare("SELECT 1 FROM lead_orders WHERE state='queued'").get()) return {changed:false}
     return tx(()=>{
-      const usage=activeUsage.all()
-      const used=(filter:(x:typeof usage[number])=>boolean)=>usage.filter(filter).reduce((n,x)=>n+Number(x.n),0)
-      const total=used(()=>true)
+      const available=capacity()
       let changed=false
       for(const item of ready.all(Date.now())) {
         const row=unpack(item)
@@ -312,7 +400,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
         const defer=(reason:string)=>{if(mark(row.id,'queued',reason)) changed=true}
         if(!lead?.active) {defer('等待恢复原主会话');continue}
         const spec=row.job
-        if(!lead.agents.includes(spec.agent)) {
+        if(!allowed(lead,spec,row.targetSession)) {
           failed(row,'此类成员的派发权限已收回。')
           changed=true
           continue
@@ -322,17 +410,15 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
         if(member && (member.last==='unknown'||['blocked','waiting_user','waiting_peer'].includes(String(member.lifecycle)))) {
           defer('等待核对原成员状态'); continue
         }
-        const dep=spec.after.find(key=>byKey(lead,key)?.verdict!=='accepted' || byKey(lead,key)?.stale)
+        const dep=waitingOn(lead,spec)
         if(dep) {defer('等待验收 '+dep);continue}
-        try {validate(lead,spec)} catch {
+        try {validate(lead,spec,row.targetSession)} catch {
           failed(row,'成员、权限或资料版本已变化，请重新核对。')
           changed=true
           continue
         }
         const launch=member?{model:member.model,effort:member.effort}:modelFor(spec)
-        const limit=Math.max(1,Math.min(24,lead.maxParallel))
-        if(total>=32 || used(x=>x.project===lead.projectId)>=limit ||
-           used(x=>x.agent===spec.agent)>=16 || used(x=>x.agent===spec.agent && x.model===launch.model)>=12) {
+        if(!available(lead,spec.agent,launch.model)) {
           defer('等待并行名额');continue
         }
         const params={requestId:row.id,coordinatorId:lead.owner,
@@ -340,9 +426,11 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
           ...(!member && spec.projectTest?{projectTest:spec.projectTest}:{}),
           ...(spec.context?{context:spec.context}:{}),
           ...(row.retry?.taskId?{taskId:row.retry.taskId,version:row.retry.version}:{}),
-          text:row.retry?.taskId?row.retry.text:assignmentText(spec)+(row.retry?'\n\n补充说明\n'+row.retry.text:'')}
+          text:instructions(row)}
         mark(row.id,'starting')
         bump(db)
+        if(spec.mode==='desktop') return {changed:true,job:{id:row.id,projectId:lead.projectId,method:'desktop' as const,
+          params:{...params,provider:spec.agent,sessionId:row.targetSession}}}
         return {changed:true,job:{id:row.id,projectId:lead.projectId,method:member?'follow' as const:'start' as const,params}}
       }
       if(changed) bump(db)
@@ -359,7 +447,16 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     })
   }
   return {
-    execute,inspect,snapshot,take,settled,expecting,approve,retry,
+    execute,inspect,snapshot,take,settled,expecting,approve,retry,agents,canDeliver,
+    closeResident(row:Order,resolve:boolean) {
+      if(row.job.mode!=='desktop' || !row.messageId) return conflict('请核对原桌面派发。')
+      // Delivery may have left the local queue after the dialog opened.
+      const {changes}=db.prepare(`UPDATE deliveries SET delivery=?,error=? WHERE message_id=? AND delivery=?`).run(
+        resolve?'cancelled':'withdrawn',resolve?'已人工核对并结束等待，未停止原会话或重发。':null,
+        row.messageId,resolve?'unknown':'scheduled')
+      if(!changes) return conflict('投递状态已改变，请在原软件核对。')
+      return {id:row.messageId}
+    },
     confirmQueued(lead:Lead) {
       db.prepare(`UPDATE lead_orders SET state='suggested',reason='派发策略已更改，请确认后再启动。',updated=?
         WHERE conversation=? AND state='queued'`).run(Date.now(),lead.conversation)
@@ -392,7 +489,7 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     busy(project:string) {
       return !!db.prepare(`SELECT 1 FROM lead_orders o JOIN lead_turns t ON t.id=o.turn_id LEFT JOIN receipts r ON r.request_id=o.id
       LEFT JOIN deliveries d ON d.message_id=r.result_id WHERE t.project_id=? AND
-      (o.state IN ('suggested','queued','starting','unknown') OR d.delivery IN ('running','unknown'))`).get(project)
+      (o.state IN ('suggested','queued','starting','unknown') OR d.delivery IN ('scheduled','sending','queued','running','unknown'))`).get(project)
     },
     recover() {
       let changed=false
@@ -410,7 +507,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx) {
     view(project:string) {
       return all.all(project).map(unpack).map(row=>{
         const {owner,retry,...fields}=row
-        return {...fields,status:status(row),supplement:retry?.text}
+        return {...fields,status:status(row),supplement:retry?.text,
+          ...(row.job.mode==='desktop'?{dispatchText:preview(row)}:{})}
       })
     },
     proposals(project:string) {

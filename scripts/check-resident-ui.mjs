@@ -19,7 +19,7 @@ let browser
 before(async()=>{browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})})
 after(()=>browser?.close())
 
-async function fixture(t) {
+async function fixture(t,accounts) {
   const root=mkdtempSync(join(tmpdir(),'threads-resident-ui-'))
   const home=join(root,'workbench'), pathA=join(root,'a'), pathB=join(root,'b')
   for (const path of [home,pathA,pathB]) mkdirSync(path,{mode:0o700})
@@ -80,7 +80,7 @@ async function fixture(t) {
   chmodSync(socket,0o600)
   const forbidden=()=>{throw Error('Resident fixture must not launch a native process or a model')}
   app=createWorkbenchServer(home,socket,{dir:join(home,'empty-registry')},
-    {claudeProjects:join(home,'empty-claude'),antigravityBrain:join(home,'empty-agy')},forbidden,forbidden,forbidden)
+    {claudeProjects:join(home,'empty-claude'),antigravityBrain:join(home,'empty-agy')},forbidden,forbidden,accounts??forbidden)
   app.server.listen(0,'127.0.0.1')
   await once(app.server,'listening')
   const origin='http://127.0.0.1:'+app.server.address().port
@@ -335,4 +335,94 @@ test('the right-side connection selector cannot unbind a member replaced in anot
   const saved=(await f.project(projectId)).threads.find(row=>row.id===threadId).sessionId
   assert.deepEqual({expectedSessionId:action.expectedSessionId,expectedProvider:action.expectedProvider,code:result.status(),saved},
     {expectedSessionId:f.codexA.id,expectedProvider:'codex-desktop',code:409,saved:f.codexTwin.id})
+})
+
+test('the Coordinator dispatches an approved Antigravity assignment across a sidecar reconnect',
+    {timeout:50_000},async t=>{
+  const profileId=randomUUID(),provider='codex-subscription',model='synthetic-coordinator'
+  const calls=[]
+  let target
+  const question='请让常驻成员核对合成库存。',result='合成库存准确值为 181 件。'
+  const summary='常驻成员已完成合成库存核对，结果为 181 件。'
+  const privateQuestion='只在右侧查看补充条件。',privateAnswer='私下增加五件。'
+  const accounts=()=>({
+    state:()=>({accounts:[{provider,profileId,status:'ready',canInfer:true,models:[{id:model,label:model}]}]}),
+    provider:(id,profile)=>id===provider && profile===profileId?{id,async *streamTurn(turn) {
+      calls.push(structuredClone(turn.messages))
+      const input=turn.messages.at(-1)
+      const dispatch=input.role==='user' && input.text===question
+      const job={key:'count',title:'库存核对',agent:'antigravity',mode:'desktop',member:target,
+        goal:'复算 126 + 55',scope:'只处理合成题。',deliverable:'给出件数。',acceptance:'核对加法。'}
+      const toolCalls=dispatch?[{name:'dispatch',callId:randomUUID(),arguments:JSON.stringify(job)}]:[]
+      const text=dispatch?'':JSON.stringify(turn.messages).includes(result)?summary:'派单等待批准。'
+      yield {type:'completed',responseId:randomUUID(),actualModel:model,continuation:{},toolCalls,text,
+        opaqueCharacters:JSON.stringify(toolCalls).length}
+    }}:undefined,
+    close() {},
+  })
+  const f=await fixture(t,accounts)
+  const {page,gravityA:original,gravitySends:sends}=f
+  const name='常驻派发',project=await f.create(name,f.pathA)
+  await f.connectGravity()
+  await f.settings(name)
+  await f.list('antigravity')
+  await f.inviteButton(original.id).click()
+  await f.waitComposer(original.id)
+  target=(await f.project(project)).threads.find(row=>row.sessionId===original.id).id
+  await page.locator('#coordinator-setup [value="lead"]').click()
+  await page.locator('#lead-profile').selectOption(profileId)
+  await page.locator('#lead-model').selectOption(model)
+  await page.locator('#lead-policy').selectOption('auto')
+  const check=page.locator('input[name=resident]')
+  assert.equal(await check.count(),1)
+  assert.equal(await check.isChecked(),false)
+  await check.check()
+  await page.locator('.lead-setup [name=consent]').check()
+  await page.locator('.lead-setup [type=submit]').click()
+  const input=page.locator('#write textarea')
+  await input.fill(question)
+  await input.press('Enter')
+  await page.locator('.lead-task [data-action=lead-approve]').click()
+  const preview=page.locator('#dialog-form .lead-dispatch-preview')
+  await preview.waitFor()
+  assert.ok((await preview.innerText()).includes(original.id.slice(-8)))
+  const order=(await f.project(project)).coordination.orders[0]
+  assert.ok((await preview.textContent()).includes(order.dispatchText))
+  assert.equal(sends.length,0)
+  await f.disconnectGravity()
+  await page.locator('#dialog-form button[type=submit]').click()
+  await f.until('not scheduled',s=>s.projects.find(p=>p.id===project)?.coordination.orders[0]?.status==='scheduled')
+  assert.equal(sends.length,0)
+  await f.connectGravity()
+  await f.until('not sent to original session',()=>sends.length===1)
+  const first=sends[0]
+  assert.equal(first.sessionId,original.id)
+  assert.equal(first.sender,'coordinator')
+  assert.equal(first.text,order.dispatchText)
+  await f.send(privateQuestion)
+  assert.equal(sends.length,1)
+  await f.replyGravity(original.id,first.messageId,result)
+  await page.locator('#timeline').getByText(summary,{exact:true}).waitFor()
+  await f.until('direct chat did not resume',()=>sends.length===2)
+  assert.equal(sends[1].sender,'user')
+  await f.replyGravity(original.id,sends[1].messageId,privateAnswer)
+  await page.locator('#workers .timeline').getByText(privateAnswer,{exact:true}).waitFor()
+  const child=page.locator('#workers .exchange-entry')
+  assert.equal(await child.count(),2)
+  assert.equal(await child.locator('.exchange-body:visible').count(),0)
+  assert.equal(await page.locator('#timeline').getByText(result,{exact:true}).isVisible(),false)
+  assert.ok(!JSON.stringify(calls).includes(original.id))
+  assert.ok(!JSON.stringify(calls).includes(privateQuestion))
+  assert.ok(!JSON.stringify(calls).includes(privateAnswer))
+  const done=await f.project(project)
+  assert.equal(done.coordination.turns.filter(r=>r.origin==='reports').length,1)
+  const card=page.locator('.lead-task[data-order="'+order.id+'"]')
+  await card.locator('[data-action=lead-review]').click()
+  await page.locator('#dialog-form').getByText('成员原始回报').click()
+  await page.locator('#dialog-form').getByText(result,{exact:true}).waitFor()
+  await page.locator('#dialog-form [name=verdict]').selectOption('accept')
+  await page.locator('#dialog-form [name=text]').fill('已复算 126 + 55。')
+  await page.locator('#dialog-form button[type=submit]').click()
+  await card.getByText('已验收',{exact:true}).waitFor()
+  assert.equal(sends.length,2)
 })

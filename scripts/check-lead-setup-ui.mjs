@@ -23,7 +23,7 @@ const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
   <button id="open">打开</button><div id="saved"></div>
   <script type="module">
     import {openLeadSetup} from '/lead-setup.js'
-    window.project = {id:'example', name:'合成项目'}
+    window.project = {id:'example', name:'合成项目',residentDispatch:true}
     document.querySelector('#open').onclick = () => openLeadSetup({project:window.project,onSaved:result=>{
       document.querySelector('#saved').textContent = JSON.stringify(result)
     }})
@@ -144,6 +144,7 @@ try {
   assert.equal(await label('执行策略').inputValue(),'confirm')
   assert.equal(await label('并行任务上限').inputValue(),'2')
   assert.equal(await dialog.getByRole('checkbox',{checked:true}).count(),0)
+  assert.equal(await dialog.locator('.lead-residents').count(),0)
   await connectPopup('登录 ChatGPT')
   assert.ok(await dialog.isVisible())
   await waitOption('账号','222222')
@@ -402,6 +403,109 @@ try {
   assert.equal(Object.hasOwn(mutations.at(-1).action,'queueStamp'),false)
   await button('取消').click()
   await page.locator('dialog.lead-setup').waitFor({state:'detached'})
+
+  const codex = {id:'desk-a',title:'同名成员',status:'open',provider:'codex-desktop',sessionId:'session-aaaabbbb',sessionStatus:'idle'}
+  const twin = {...codex,id:'desk-b',sessionId:'session-ccccdddd'}
+  const gravity = {id:'desk-c',title:'离线成员'+ 'OfflineWorker'.repeat(8),status:'open',provider:'antigravity',
+    sessionId:'session-eeeeffff',sessionStatus:'offline'}
+  const archived = {...codex,id:'archived',status:'done',sessionId:'session-11111111'}
+  const unbound = {...codex,id:'unbound',sessionId:undefined}
+  const claude = {...codex,id:'claude',provider:'claude',sessionId:'session-22222222'}
+  const cli = {...codex,id:'cli',provider:'codex-cli',sessionId:'session-33333333'}
+  const threads = [codex,twin,gravity,archived,unbound,claude,cli]
+  const residentPanel = dialog.getByRole('group',{name:'可派发的常驻成员'})
+  const resident = suffix=>residentPanel.getByRole('checkbox',{name:new RegExp(suffix+'$','u')})
+  const setThreads = rows=>page.evaluate(value=>{window.project.threads=value},rows)
+  const codexGrant = {threadId:codex.id,provider:codex.provider,sessionId:codex.sessionId}
+  const gravityGrant = {threadId:gravity.id,provider:gravity.provider,sessionId:gravity.sessionId}
+  const grants = [codexGrant,gravityGrant]
+  nativeCatalog = [...nativeCatalog,{id:'codex-alternative',label:'Alternative',efforts:['low']}]
+  await page.setViewportSize({width:320,height:570})
+  await setLead(undefined)
+  await setThreads(threads)
+  await open.click()
+  assert.equal(await residentPanel.getByRole('checkbox').count(),3)
+  assert.equal(await residentPanel.getByRole('checkbox',{checked:true}).count(),0)
+  await residentPanel.getByText(/每次派发都需确认/u).waitFor()
+  assert.match(await residentPanel.innerText(),/同名成员\s+Codex Desktop · aaaabbbb/u)
+  assert.match(await residentPanel.innerText(),/Antigravity Desktop · eeeeffff/u)
+  assert.equal(await resident('aaaabbbb').isDisabled(),true)
+  await waitOption('账号','222222')
+  await label('账号').selectOption(nativeId)
+  await label('模型').selectOption('codex-fixture')
+  assert.equal(await residentPanel.evaluate(node=>node.scrollWidth>node.clientWidth),false)
+  await consent.check()
+  await resident('aaaabbbb').check()
+  await resident('eeeeffff').check()
+  assert.equal(await resident('ccccdddd').isChecked(),false)
+  assert.equal(await save.isDisabled(),true)
+  await consent.check()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  const withResidents = mutations.at(-1).action.config
+  assert.deepEqual(withResidents,{...defaults,effort:'default',residents:grants})
+
+  await page.setViewportSize({width:1200,height:900})
+  await setLead({...withResidents,version:15})
+  await open.click()
+  await waitOption('模型','Codex synthetic')
+  assert.equal(await resident('aaaabbbb').isChecked(),true)
+  assert.equal(await resident('eeeeffff').isChecked(),true)
+  await label('服务').selectOption('openrouter')
+  await label('账号').selectOption(routerId)
+  assert.equal(await residentPanel.getByRole('checkbox',{checked:true}).count(),0)
+  await resident('aaaabbbb').check()
+  await label('账号').selectOption(otherRouterId)
+  assert.equal(await residentPanel.getByRole('checkbox',{checked:true}).count(),0)
+  await label('服务').selectOption('codex-subscription')
+  await label('账号').selectOption(nativeId)
+  assert.equal(await residentPanel.getByRole('checkbox',{checked:true}).count(),0)
+  await button('取消').click()
+  await page.locator('dialog.lead-setup').waitFor({state:'detached'})
+
+  const reboundCodex = {...codex,sessionId:'session-55556666'}
+  await setThreads([reboundCodex,...threads.slice(1)])
+  await open.click()
+  await waitOption('模型','Codex synthetic')
+  assert.equal(await resident('aaaabbbb').count(),0)
+  assert.equal(await resident('55556666').isChecked(),false)
+  assert.equal(await resident('ccccdddd').isChecked(),false)
+  assert.equal(await resident('eeeeffff').isChecked(),true)
+  await resident('eeeeffff').uncheck()
+  await consent.check()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(Object.hasOwn(mutations.at(-1).action.config,'residents'),false)
+
+  const residentQueue = {...withResidents,version:16,queueChange:{stamp:'resident-queue-stamp',users:1,reports:0}}
+  await setThreads(threads)
+  await setLead(residentQueue)
+  await open.click()
+  await waitOption('模型','Alternative')
+  await label('模型').selectOption('codex-alternative')
+  await consent.check()
+  await carryQueue.check()
+  for (const [update,restore] of [
+    [()=>resident('ccccdddd').check(),()=>resident('ccccdddd').uncheck()],
+    [()=>resident('aaaabbbb').uncheck(),()=>resident('aaaabbbb').check()],
+  ]) {
+    await update()
+    await unchanged.waitFor()
+    assert.equal(await carryQueue.isDisabled(),true)
+    await consent.check()
+    assert.equal(await save.isDisabled(),true)
+    await restore()
+    await unchanged.waitFor({state:'hidden'})
+    assert.equal(await carryQueue.isChecked(),false)
+    await carryQueue.check()
+    await consent.check()
+  }
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  const residentCarry = mutations.at(-1).action
+  assert.equal(residentCarry.queueStamp,residentQueue.queueChange.stamp)
+  assert.deepEqual(residentCarry.config,{...withResidents,model:'codex-alternative'})
+
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
   assert.deepEqual(unexpected,[])
   assert.deepEqual(errors,[])

@@ -67,8 +67,12 @@ export function installLead(db:DatabaseSync) {
 
     -- The CLI receipt is written before execution. Even if the workbench
     -- exits before a UI notification, this event commits with the delivery.
-    CREATE TRIGGER IF NOT EXISTS lead_terminal AFTER UPDATE OF delivery ON deliveries
+    -- A resident acknowledgement only ends local waiting. It is not a
+    -- cancellation report from the remote app. Preserve the CLI stop flow.
+    DROP TRIGGER IF EXISTS lead_terminal;
+    CREATE TRIGGER lead_terminal AFTER UPDATE OF delivery ON deliveries
     WHEN OLD.delivery<>NEW.delivery AND NEW.delivery IN ('answered','failed','cancelled','unknown')
+      AND NOT (NEW.provider IN ('codex-desktop','antigravity') AND OLD.delivery='unknown' AND NEW.delivery='cancelled')
     BEGIN
       INSERT OR IGNORE INTO lead_inbox(event_id,project_id,conversation,message_id,kind,order_id,created)
         SELECT NEW.message_id||':'||NEW.delivery,t.project_id,t.conversation,NEW.message_id,NEW.delivery,o.id,
@@ -78,6 +82,26 @@ export function installLead(db:DatabaseSync) {
         WHERE c.message_id=NEW.message_id;
     END;
     CREATE INDEX IF NOT EXISTS receipts_by_result ON receipts(result_id);
+    -- An approved desktop message may still be waiting locally while the
+    -- member is offline. Withdraw that exact revision and its dependents
+    -- in the revision transaction, including revisions from the team CLI.
+    CREATE TRIGGER IF NOT EXISTS lead_withdraw_outdated AFTER UPDATE OF version ON project_tasks
+    WHEN OLD.version<>NEW.version AND EXISTS (SELECT 1 FROM deliveries WHERE delivery='scheduled')
+    BEGIN
+      UPDATE deliveries SET delivery='withdrawn',error='任务或前置要求已修订，原派单已撤回，请重新核对。'
+        WHERE delivery='scheduled' AND message_id IN (
+          WITH RECURSIVE affected(conversation,task_key) AS (
+            SELECT o.conversation,o.task_key FROM task_attempts a
+              JOIN receipts r ON r.result_id=a.message_id JOIN lead_orders o ON o.id=r.request_id
+              WHERE a.task_id=NEW.id AND a.attempt=NEW.attempt
+            UNION
+            SELECT o.conversation,o.task_key FROM affected p JOIN lead_orders o ON o.conversation=p.conversation
+              JOIN json_each(o.spec,'$.after') dep ON dep.value=p.task_key
+          )
+          SELECT r.result_id FROM affected a JOIN lead_orders o USING (conversation,task_key)
+            JOIN receipts r ON r.request_id=o.id
+        );
+    END;
     -- Next-turn model changes do not change the resource already in use.
     CREATE TABLE IF NOT EXISTS member_launch (
       message_id TEXT PRIMARY KEY REFERENCES deliveries(message_id) ON DELETE CASCADE,

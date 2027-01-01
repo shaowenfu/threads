@@ -40,6 +40,10 @@
 .lead-task dt { color:var(--muted) }
 .lead-task dd { min-width:0; margin:0 }
 .lead-original { padding:10px; background:var(--sidebar); white-space:pre-wrap; overflow:auto; max-height:32vh; font-size:13px; overflow-wrap:anywhere }
+.lead-dispatch-preview { margin-top:12px; border-top:1px solid var(--line) }
+.lead-dispatch-preview details { margin-block:8px }
+.lead-dispatch-preview summary { cursor:pointer; font-size:12px; color:var(--low) }
+.lead-dispatch-note { margin-block-start:5px; font-size:12px; color:var(--muted) }
 .project-mode-inner { container-type:inline-size }
 @container (max-width: 505px) {
   .project-mode-inner:has(.lead-bar) #project-mode-hint {display:none}

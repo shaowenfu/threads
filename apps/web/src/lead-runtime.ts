@@ -1,6 +1,7 @@
 import {coordinate} from '../../../packages/coordinator/src/index.ts'
 import {errorMessages,failure,type ModelProvider,type ProviderId,type ModelInfo} from '../../../packages/adapters/src/model-provider.ts'
-import {readId,readText,WorkbenchError,type openWorkbench} from './workbench-store.ts'
+import {readId,readRequest,readText,WorkbenchError,type openWorkbench} from './workbench-store.ts'
+import {retrySpec} from './project-brief.ts'
 import type {createCliRunner} from './cli-tasks.ts'
 import {conflict,readConfig,type Input,type Lead,type LeadConfig,type LeadTurn} from './lead-store.ts'
 
@@ -54,7 +55,7 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     try {
       const result=await coordinate({
         ...data.context(lead,row),profileId:lead.profileId,model:lead.model,effort:lead.effort,
-        conversationId:lead.conversation,provider,signal:task.stop.signal,agents:lead.agents,
+        conversationId:lead.conversation,provider,signal:task.stop.signal,agents:orders.agents(lead),
         trace:t=>{if(valid()) data.trace(row.id,t)},
         execute:commands=>{
           if(!valid() || task.stop.signal.aborted || provider.sessionSignal?.aborted) return []
@@ -103,7 +104,16 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       if(changed) dirty=true
       if(!job) break
       let reason:string|undefined
-      try {cli.request(job.method,job.params)}
+      try {
+        if(job.method==='desktop') {
+          const {coordinatorId,sessionId}=job.params
+          const request=readRequest({...job.params,projectId:job.projectId,type:'sendThread',mode:'queue'})
+          if(request.action.type!=='sendThread') throw Error('Unexpected dispatch type')
+          request.action.retry=retrySpec(job.params)
+          store.action(request,{path:store.location(job.projectId),coordinatorId:String(coordinatorId),
+            session:{id:String(sessionId),name:''}})
+        } else cli.request(job.method,job.params)
+      }
       catch(e) {reason=e instanceof WorkbenchError?e.message:'成员启动未得到确认。'}
       orders.settled(job.id,reason)
       kick()
@@ -139,6 +149,10 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
         return data.transact(requestId,p,()=>orders.resolve(lead,row.id))
       }
       if(!row.threadId || !row.messageId || p.messageId!==row.messageId) return conflict('请核对原始派发和成员。')
+      if(row.job.mode==='desktop') {
+        if(p.type==='resolve' && p.confirm===true) return data.transact(requestId,p,()=>orders.closeResident(row,true))
+        return conflict('请在原客户端管理常驻成员。')
+      }
       if(p.type==='archive' && (!row.verdict || row.stale || row.delivery!=='answered' || !orders.canArchive(lead,row))) {
         return conflict('先核对该次交付，再归档成员。')
       }
@@ -179,7 +193,8 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       if(p.type==='cancel') {
         const row=orders.expecting(lead,id)
         if(row.messageId && (row.messageId!==p.messageId || p.confirm!==true)) return conflict('请核对本次派发并确认停止。')
-        const result=row.messageId?cli.cancel({coordinatorId:lead.owner,messageId:row.messageId}):orders.withdraw(lead,id)
+        const result=!row.messageId?orders.withdraw(lead,id):row.job.mode==='desktop'?orders.closeResident(row,false):
+          cli.cancel({coordinatorId:lead.owner,messageId:row.messageId})
         orders.fulfilled(row.id,'cancel')
         return result
       }
@@ -190,6 +205,11 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
   }
   return {
     kick,
+    readyToDispatch(lead:Lead) {
+      if(!started || closed) return false
+      const provider=available(lead)
+      return !!provider && !quotaHold(lead,provider)
+    },
     start() {
       if(started || closed) return
       data.recover()

@@ -7,6 +7,8 @@ import {coordinatorUnbindHint,readId,readText,WorkbenchError} from './workbench-
 
 type Params = Record<string,unknown>
 export type Retry = {taskId:string;version:number}
+export const retryInstructions=(version:number,requirements:string,note:string)=>
+  `当前任务要求（第 ${version} 版，以本版为准）\n${requirements}\n\n补充说明\n${note}`
 
 function positive(value:unknown,label:string) {
   if (typeof value!=='number' || !Number.isSafeInteger(value) || value<1) {
@@ -225,7 +227,7 @@ export function projectBrief(db:DatabaseSync, transaction:<T>(fn:()=>T,mode?:'BE
           WHERE last.message_id=? AND next.message_id=?`).get(row.message_id,messageId)
         if (!same) throw new WorkbenchError(409,'原任务的会话绑定已变更。')
         attempt=Number(row.attempt)+1
-        text=readText(`当前任务要求（第 ${version} 版，以本版为准）\n${row.text}\n\n补充说明\n${text}`,'任务',32000)
+        text=readText(retryInstructions(version,String(row.text),text),'任务',32000)
         db.prepare('UPDATE messages SET text=? WHERE id=?').run(text,messageId)
         db.prepare('UPDATE project_tasks SET attempt=? WHERE id=?').run(attempt,id)
       } else {

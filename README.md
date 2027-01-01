@@ -207,7 +207,11 @@ The right pane expands the current turn with elapsed time, public progress notes
 
 In **Project settings → Invite existing session**, select Codex Desktop or Antigravity and verify the ID. Codex lists Desktop sessions in the saved local directory. Antigravity uses the connected sidecar’s scope and also accepts an exact ID. Invitations take effect immediately. The original app keeps the conversation context. Threads does not copy the previous transcript or send a greeting.
 
-Use the right pane to chat. After restart, pending local messages wait for the original session to become available and idle. Reopen the original app if necessary. Threads never launches a replacement. Removing the binding withdraws unsent local messages and keeps the conversation records. The custom Coordinator’s automatic CLI task pool is separate.
+Use the right pane to chat. After restart, pending local messages wait for the original session to become available and idle. Reopen the original app if necessary. Threads never launches a replacement. Removing the binding withdraws unsent local messages and keeps the conversation records.
+
+An invitation alone does not authorize dispatch. In the custom Coordinator settings, select individual resident members. The main model can see their display names, Threads IDs, availability and assignment reports. Direct chats are excluded from the main model's input. The underlying agent still has its original history and may refer to it in its answer. Every desktop assignment and retry requires confirmation of the destination and full message, even when text reviews run automatically. The app adds a sender and correlation marker. The original client's permissions apply, without a separate working copy. Model changes and stopping a task already handed off are managed in that client.
+
+After restart, reconnect the Coordinator account before its scheduled assignments can leave the local queue. Revoking permission cancels unsent assignments for that binding while preserving direct chats. Revising a requirement withdraws affected desktop assignments still waiting locally. For uncertain delivery, check the original session before closing the receipt or retrying.
 
 ### Connect an existing Antigravity conversation
 

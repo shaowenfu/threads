@@ -1,7 +1,9 @@
 const providers = {'codex-subscription':'ChatGPT 订阅',openrouter:'OpenRouter'}
 const agents = [['claude-cli','Claude Code'],['codex-cli','Codex CLI'],['agy-cli','Antigravity']]
+const residentProviders = {'codex-desktop':'Codex Desktop',antigravity:'Antigravity Desktop'}
 const efforts = {none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高',ultra:'超高',persistent:'持续'}
 const effortName = value => value==='default' ? '默认' : Object.hasOwn(efforts,value) ? efforts[value] : value
+const sameResident = (a,b) => a.threadId===b.threadId && a.provider===b.provider && a.sessionId===b.sessionId
 let activeDialog
 
 async function request(path, signal, body) {
@@ -31,6 +33,8 @@ function modelLabel({id,label}) {
 export function openLeadSetup({project,onSaved}) {
   if (activeDialog?.open) return activeDialog
   const restoreFocus = document.activeElement
+  const members = (project.threads ?? []).filter(thread=>project.residentDispatch && thread.status==='open' && thread.sessionId &&
+    Object.hasOwn(residentProviders,thread.provider))
   const dialog = document.createElement('dialog')
   dialog.className = 'lead-setup'
   dialog.setAttribute('aria-labelledby','lead-setup-title')
@@ -90,11 +94,16 @@ export function openLeadSetup({project,onSaved}) {
             <div><label for="lead-policy">执行策略</label><select id="lead-policy" name="policy"><option value="confirm">逐项确认</option><option value="auto">自动执行文本任务</option></select></div>
             <label>并行任务上限<input name="maxParallel" type="number" min="1" max="24" step="1" required></label>
           </div>
-          <p>自动模式仅直接执行文本任务。仓库任务和归档仍需逐项确认。</p>
+          <p>仅 CLI 文本任务可自动执行。工作副本、常驻派单和归档都要先确认。</p>
           <fieldset>
             <legend>可派发的成员</legend>
             <div class="lead-agents">${agents.map(([value,label])=>`<label><input type="checkbox" name="agent" value="${value}">${label}</label>`).join('')}</div>
           </fieldset>
+          ${members.length ? `<fieldset class="lead-residents">
+            <legend>可派发的常驻成员</legend>
+            <p>所选模型可见勾选成员的名称、Threads 编号、状态和派单回报。成员沿用原软件的权限与会话上下文。每次派发都需确认。</p>
+            <div class="lead-resident-list"></div>
+          </fieldset>` : ''}
         </section>
         <section aria-labelledby="lead-sharing-title">
           <h3 id="lead-sharing-title">发送范围</h3>
@@ -128,7 +137,6 @@ export function openLeadSetup({project,onSaved}) {
   const status = dialog.querySelector('.lead-account-status')
   const errorBox = dialog.querySelector('.lead-error')
   const save = form.querySelector('[type=submit]')
-  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,...form.querySelectorAll('[name=agent]')]
   const buttons = Object.fromEntries(Array.from(form.querySelectorAll('[data-account]'),button=>[button.dataset.account,button]))
   const owner = project.coordinator?.id ?? null
   const version = project.lead?.version ?? 0
@@ -136,6 +144,27 @@ export function openLeadSetup({project,onSaved}) {
   const queueChange = lead?.queueChange
   const oldEffort = lead?.effort ?? 'default'
   const oldAgents = lead?.agents ?? []
+  const oldResidents = lead?.residents ?? []
+  const residentList = form.querySelector('.lead-resident-list')
+  const residents = members.map(({id,provider,sessionId,title,sessionName})=>{
+    const grant = {threadId:id,provider,sessionId}
+    const label = document.createElement('label')
+    label.className = 'lead-checkbox'
+    const input = document.createElement('input')
+    input.type = 'checkbox'
+    input.name = 'resident'
+    input.checked = Boolean(lead?.profileId && Object.hasOwn(providers,lead.provider) &&
+      oldResidents.some(previous=>sameResident(grant,previous)))
+    const name = document.createElement('span')
+    name.textContent = sessionName || title || '未命名成员'
+    const detail = document.createElement('small')
+    detail.textContent = residentProviders[provider]+' · '+sessionId.slice(-8)
+    label.append(input,name,detail)
+    residentList.append(label)
+    return {grant,input}
+  })
+  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,
+    ...form.querySelectorAll('[name=agent]'),...residents.map(({input})=>input)]
   if (queueChange) {
     queueSummary.textContent = '原模型 '+lead.model+' · '+effortName(oldEffort)+'。未发送的用户消息 '+queueChange.users+
       ' 条，未汇总事件 '+queueChange.reports+' 条。'
@@ -163,13 +192,17 @@ export function openLeadSetup({project,onSaved}) {
   const changingQueue = () => Boolean(queueChange && sameAccount() && selectedModel &&
     (selectedModel!==lead.model || selectedEffort!==oldEffort))
   const selectedAgents = () => Array.from(form.querySelectorAll('[name=agent]:checked'),input=>input.value)
+  const selectedResidents = () => residents.filter(({input})=>input.checked).map(({grant})=>grant)
 
   function changedPermissions() {
     const activeAgents = selectedAgents()
+    const activeResidents = selectedResidents()
     return policy.value!==lead.policy || maxParallel.valueAsNumber!==lead.maxParallel ||
       shareReports.checked!==Boolean(lead.shareReports) || shareMembers.checked!==Boolean(lead.shareMembers) ||
       shareDetails.checked!==Boolean(lead.shareDetails) ||
-      activeAgents.length!==oldAgents.length || activeAgents.some(agent=>!oldAgents.includes(agent))
+      activeAgents.length!==oldAgents.length || activeAgents.some(agent=>!oldAgents.includes(agent)) ||
+      activeResidents.length!==oldResidents.length ||
+      activeResidents.some(grant=>!oldResidents.some(previous=>sameResident(grant,previous)))
   }
 
   function error(message = '') {
@@ -240,7 +273,7 @@ export function openLeadSetup({project,onSaved}) {
     keyField.disabled = busy
     buttons.connect.disabled = busy || !keyField.value.trim()
     provider.disabled = busy
-    permissions.forEach(input=>{input.disabled=saving})
+    permissions.forEach(input=>{input.disabled=saving || (input.name==='resident' && (busy || !selected?.canInfer))})
     consent.disabled = saving
     status.textContent = loadFailed ? '暂时无法读取账号，请刷新。' :
       !isOpenRouter() && login?.status==='pending' ? '请在登录窗口完成授权。这里会自动更新。' :
@@ -324,6 +357,7 @@ export function openLeadSetup({project,onSaved}) {
 
   const resetSharing = () => {
     shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
+    residents.forEach(({input})=>{input.checked=false})
   }
   provider.onchange = () => {
     selectedProfile = selectedModel = ''
@@ -384,10 +418,12 @@ export function openLeadSetup({project,onSaved}) {
     event.preventDefault()
     if (save.disabled) return
     const queueStamp = changingQueue() ? {queueStamp:queueChange.stamp} : {}
+    const residentGrants = queueStamp.queueStamp ? oldResidents : selectedResidents()
     const config = {provider:provider.value,profileId:selectedProfile,model:selectedModel,effort:effort.value,
       policy:policy.value,maxParallel:maxParallel.valueAsNumber,
       agents:queueStamp.queueStamp ? oldAgents : selectedAgents(),
-      shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked}
+      shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked,
+      ...(residentGrants.length ? {residents:residentGrants} : {})}
     const signature = JSON.stringify({config,...queueStamp})
     if (attempt?.signature!==signature) attempt = {signature,requestId:crypto.randomUUID()}
     busy = saving = true

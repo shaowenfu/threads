@@ -9,8 +9,14 @@ export type Exchange = {
 // The two panes are projections of the same receipt. Never use message text,
 // timestamps or the presence of a provider to classify a user's direct chat.
 export function exchangeIndex(db:DatabaseSync) {
+  // A thread may have had several residents. Only the dispatch receipt
+  // identifies the recipient at that time. CLI receipts store model settings
+  // here and incoming notices store the Coordinator's name.
   const deliveries=db.prepare(`
     SELECT d.message_id,d.reply_id,d.delivery,t.id,t.title,c.coordinator_id,
+           CASE WHEN c.message_id IS NOT NULL AND d.provider IN ('codex-desktop','antigravity')
+             THEN CASE WHEN instr(d.session_name,d.session_id)=0 THEN d.session_name ELSE '' END
+           END AS resident,
            a.task_id,a.version,a.attempt
     FROM deliveries d JOIN messages m ON m.id=d.message_id
     LEFT JOIN coordinator_requests c ON c.message_id=m.id
@@ -31,7 +37,8 @@ export function exchangeIndex(db:DatabaseSync) {
     for (const d of deliveries.all()) {
       const notice=!d.coordinator_id
       const runId=String(d.message_id)
-      const [from,to]=notice?[String(d.title),'Coordinator']:['Coordinator',String(d.title)]
+      const member=d.resident==null?String(d.title):String(d.resident).trim() || '桌面成员'
+      const [from,to]=notice?[member,'Coordinator']:['Coordinator',member]
       const link={threadId:String(d.id),runId,status:String(d.delivery),
         ...(d.task_id?{taskId:String(d.task_id),version:Number(d.version),attempt:Number(d.attempt)}:{})}
       index.set(runId,{...link,from,to,messageId:runId,kind:notice?'notice':'assignment'})

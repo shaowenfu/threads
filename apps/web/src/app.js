@@ -334,9 +334,12 @@ function render() {
     return stale || batchReport ? {...m, stale: m.stale || stale, batchReport} : m
   })
   if(leadUI) entries=leadUI.centerRows(project,entries,earlier.has(projectId))
-  $('#center').classList.toggle('empty', !entries.length)
-  renderCoordinatorSetup(!entries.length && !project.coordinator &&
-    !sessionStorage.getItem(notesKey(projectId)) && !sessionStorage.getItem(draftKey()))
+  // Inviting a member creates an audit entry, not a main conversation.
+  // Leave onboarding available when the user added the team first.
+  const setup = !project.coordinator && entries.every(m=>m.threadId && Object.hasOwn(verbs,m.kind)) &&
+    !sessionStorage.getItem(notesKey(projectId)) && !sessionStorage.getItem(draftKey())
+  $('#center').classList.toggle('empty', setup || !entries.length)
+  renderCoordinatorSetup(setup)
   composer($('#write'))
   const timeline = $('#timeline')
   feed(timeline, entries, preserveScroll)

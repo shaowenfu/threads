@@ -1,6 +1,6 @@
 import {installExecution,execution} from './execution.ts'
 import {installLead} from './lead-schema.ts'
-import {leadStore} from './lead-store.ts'
+import {leadStore,type Lead} from './lead-store.ts'
 import {exchangeIndex,type Exchange} from './exchange-index.ts'
 import {installLifecycle} from './member-lifecycle.ts'
 import {cliTasks,settings,type CliProvider} from './cli-tasks.ts'
@@ -820,10 +820,19 @@ export function openWorkbench(home: string) {
       const existing = pending.all().filter(d=>d.threadId === threadId)
       if (action.type === 'sendThread' && action.mode === 'queue') {
         if (!same || !sessionId || thread.status !== 'open') throw new WorkbenchError(409,'子会话已关闭或绑定已改变。')
+        const owner=checked?.coordinatorId
+        if (owner && (!selection?.active || selection.owner!==owner || !selection.residents?.some(g=>
+            g.threadId===threadId && g.sessionId===sessionId && g.provider===provider))) {
+          throw new WorkbenchError(409,'桌面会话授权已更改，请重新核对。')
+        }
         if (existing.filter(d=>d.delivery === 'scheduled').length >= 12) throw new WorkbenchError(409,'请先撤回部分排队消息。')
         const id = record(projectId,threadId,'message',action.text)
         db.prepare(`INSERT INTO deliveries(message_id,session_id,session_name,delivery,provider)
           SELECT ?,session_id,session_name,'scheduled',provider FROM child_bindings WHERE thread_id=?`).run(id,threadId)
+        if (owner) {
+          db.prepare('INSERT INTO coordinator_requests VALUES (?,?)').run(id,owner)
+          brief.attach(projectId,owner,threadId,id,action.text,action.retry)
+        }
         return {id,changed:true}
       }
       if (existing.some(d=>action.type === 'sendThread' || d.delivery !== 'scheduled')) throw new WorkbenchError(409,'子会话仍在等待回复。')
@@ -1005,17 +1014,19 @@ export function openWorkbench(home: string) {
       })
     },
     pending: () => pending.all() as Delivery[],
-    claim(d:Delivery) {
+    claim(d:Delivery,online?:(lead:Lead)=>boolean) {
       return transaction(() => {
         // Re-check the head and binding under the write lock, after asynchronous availability checks.
         if (!d.threadId && hasCoordinatorConflict(d.projectId,d.sessionId)) return
         const tasks = (pending.all() as Delivery[]).filter(row=>row.sessionId===d.sessionId)
         if (tasks[0]?.messageId !== d.messageId || tasks[0].delivery !== 'scheduled' ||
             tasks.some(row=>row.delivery !== 'scheduled' && row.delivery !== 'waiting')) return
+        const assigned=!!d.threadId && !!db.prepare('SELECT 1 FROM coordinator_requests WHERE message_id=?').get(d.messageId)
+        if (assigned && !lead.orders.canDeliver(lead.get(d.projectId),d.messageId,online)) return
         const createdAt = Date.now()
         db.prepare("UPDATE deliveries SET delivery='sending',dispatched_at=? WHERE message_id=?").run(createdAt,d.messageId)
         db.exec('UPDATE state SET version=version+1')
-        return {...d,delivery:'sending' as const,createdAt}
+        return {...d,delivery:'sending' as const,createdAt,assigned}
       })
     },
     outgoing(messageId:string) {
@@ -1156,6 +1167,10 @@ export function openWorkbench(home: string) {
         }
         if (result.changed && ['bindThread','bindCoordinator','editProject','setStatus'].includes(action.type)) {
           if (action.type==='bindThread') brief.bindingChanged(action.threadId)
+          if (action.type==='bindThread' || action.type==='setStatus' && action.status==='done') {
+            const current=lead.get(action.projectId)
+            if(current) lead.detachResident(current,action.threadId)
+          }
           cancelDetached.run()
           cancelScheduled.run()
           db.prepare(`DELETE FROM child_activity WHERE message_id NOT IN (SELECT a.message_id ${boundActivity})`).run()
