@@ -81,7 +81,11 @@ test('an online sidecar only marks the original Antigravity session online',{tim
   }
   const threadId=await post({type:'inviteMember'})
   const status=s=>s.projects[0].threads.find(t=>t.id===threadId).sessionStatus
-  await fetch(origin+'/api/events',{signal:abort.signal})
+  // Session probes run while a UI is subscribed. Keep the response alive
+  // throughout the test so GC cannot silently close the event stream.
+  const feed=await fetch(origin+'/api/events',{signal:abort.signal})
+  assert.equal(feed.status,200)
+  assert.match(feed.headers.get('content-type'),/^text\/event-stream/u)
   await until(s=>status(s)==='idle')
   current=other
   await until(s=>s.antigravityConnected && status(s)==='offline')
@@ -92,6 +96,7 @@ test('an online sidecar only marks the original Antigravity session online',{tim
   current=sessionId
   await until(s=>status(s)==='idle' && sent.length===1)
   assert.ok(sent[0].includes(sessionId))
+  await feed.body.cancel()
 })
 
 test('resident Desktop invitation reconnects only to the original ID and never imports or resends history',{timeout:30000},async t=>{
