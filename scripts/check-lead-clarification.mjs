@@ -27,13 +27,24 @@ const correctedGoal='复述目标：仅处理三条合成记录'
 const initialGoal='复述目标：解释两人如何查看示例'
 const pickedGoal='复述目标：用所选术语解释避免重复'
 const restatement={problem:'复述问题：需要先核对范围',understanding:'复述理解标记：等待用户确认。',questions:['要保留哪个示例？']}
-const finalAnswer='已收到编辑后的最终要求。'
+const finalAnswer='已收到最终要求。两项核对建议等待批准。'
+const question='两项核对现在进展如何？'
+const progressAnswer='两项核对都在进行。'
+const reviewNote='独立核对三条记录，验收通过。'
+const jobs=[
+  {key:'retry',title:'核对重复提交',goal:'解释记录 A 和 A 的重复提交。',report:'回报 A：只保存一条 A。'},
+  {key:'distinct',title:'核对不同提交',goal:'解释第三条记录 B 是否应保留。',report:'回报 B：B 应单独保留。'},
+].map(({report,...job})=>({spec:{...job,agent:'claude-cli',mode:'review',scope:'仅使用给定纯文字，不读写文件或调用工具。',
+  deliverable:'一行解释。',acceptance:'可独立核对。'},report,gate:Promise.withResolvers()}))
+const reports=[]
 const calls=[],requests=[],responses=[],launches=[],external=[],pageErrors=[],fixtureErrors=[]
 let confirmGate
 let app,browser,context
 
-function completed(text) {
-  const output=[{type:'message',role:'assistant',content:[{type:'output_text',text}]}]
+function completed(text,proposals=[]) {
+  const output=proposals.length?proposals.map(spec=>({type:'function_call',name:'dispatch',status:'completed',
+    id:'item-'+spec.key,call_id:'call-'+spec.key,arguments:JSON.stringify(spec)})):
+    [{type:'message',role:'assistant',content:[{type:'output_text',text}]}]
   const event={type:'response.completed',response:{id:'resp-'+randomUUID(),status:'completed',model,output,
     usage:{input_tokens:24,output_tokens:12,cost:0}}}
   return new Response('data: '+JSON.stringify(event)+'\n\n',{headers:{'Content-Type':'text/event-stream'}})
@@ -48,8 +59,23 @@ async function upstream(url,init) {
     const request=JSON.parse(init.body)
     calls.push(request)
     const prompt=request.input.at(-1)
-    assert.equal(prompt.role,'user')
     assert.equal(request.store,false)
+    if(prompt.type==='function_call_output') {
+      const receipts=request.input.filter(item=>item.type==='function_call_output').map(item=>JSON.parse(item.output))
+      assert.equal(receipts.length,2)
+      assert.equal(new Set(receipts.map(r=>r.id)).size,2)
+      assert.ok(receipts.every(r=>r.status==='suggested'))
+      return completed(finalAnswer)
+    }
+    if(prompt.role==='assistant') {
+      assert.deepEqual(request.tools.map(tool=>tool.name),['inspect'])
+      const events=JSON.parse(prompt.content.slice(prompt.content.indexOf('[',1)))
+      const userInputs=request.input.filter(item=>item.role==='user').map(item=>item.content)
+      assert.deepEqual(userInputs,[finalText,question])
+      reports.push(...events)
+      return completed('已汇总成员回报，等待用户验收。')
+    }
+    assert.equal(prompt.role,'user')
     if(prompt.content===finalText) {
       assert.ok(request.tools.some(tool=>tool.name==='dispatch'),'Ordinary turns can suggest dispatch')
       assert.deepEqual(request.input.filter(item=>item.role==='user').map(item=>item.content),[finalText])
@@ -57,7 +83,13 @@ async function upstream(url,init) {
       for(const privateText of [first,correction,terminology,restatement.understanding,...concepts.map(c=>c.meaning)]) {
         assert.ok(!payload.includes(privateText),'An ordinary request carried unconfirmed discussion text')
       }
-      return completed(finalAnswer)
+      return completed('',jobs.map(job=>job.spec))
+    }
+    if(prompt.content===question) {
+      const snapshot=request.input.at(-2).content
+      const {tasks}=JSON.parse(snapshot.slice(snapshot.indexOf('{')))
+      assert.equal(tasks.filter(task=>task.status==='running').length,2)
+      return completed(progressAnswer)
     }
     assert.deepEqual(request.tools,[])
     assert.equal(request.input.length,1)
@@ -74,9 +106,25 @@ async function upstream(url,init) {
   }
 }
 
-async function member(task) {
-  launches.push(task)
-  throw Error('No member should launch during this check')
+async function member(task,progress) {
+  const matches=jobs.filter(job=>task.text.includes(job.spec.goal))
+  const launch={session:task.sessionId,key:matches[0]?.spec.key,released:false}
+  launches.push(launch)
+  try {
+    assert.equal(matches.length,1,'Each member prompt must carry exactly one task goal')
+    assert.equal(task.path,work)
+    assert.notEqual(task.execution,'workspace')
+    assert.equal(task.resume,false)
+    assert.match(task.text,/仅使用给定纯文字，不读写文件或调用工具。/u)
+  } catch(error) {
+    fixtureErrors.push(error.message)
+    throw error
+  }
+  const [job]=matches
+  progress('agent','正在核对合成记录。')
+  await job.gate.promise
+  launch.released=true
+  return job.report
 }
 
 try {
@@ -97,7 +145,8 @@ try {
       if(check(project)) return project
       await wait(30)
     } while(Date.now()<deadline)
-    assert.fail(label+' '+JSON.stringify({turns:project?.coordination?.turns.map(t=>[t.status,t.error?.code,t.clarification?.state]),fixtureErrors}))
+    assert.fail(label+' '+JSON.stringify({turns:project?.coordination?.turns.map(t=>[t.status,t.error?.code,t.clarification?.state]),
+      orders:project?.coordination?.orders.map(order=>[order.key,order.status]),launches,fixtureErrors}))
   }
 
   browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})
@@ -176,7 +225,10 @@ try {
   await settings.locator('#lead-profile').selectOption({index:1})
   await settings.getByLabel('模型',{exact:true}).selectOption(model)
   await settings.locator('[value=claude-cli]').check()
-  await settings.getByLabel('执行策略',{exact:true}).selectOption('auto')
+  const policy=settings.getByLabel('执行策略',{exact:true})
+  const defaultPolicy=await policy.inputValue()
+  assert.equal(defaultPolicy,'confirm')
+  await policy.selectOption('auto')
   await settings.locator('[name=consent]').check()
   await settings.getByRole('button',{name:'保存设置',exact:true}).click()
   await settings.waitFor({state:'hidden'})
@@ -217,6 +269,13 @@ try {
   await confirmation(other).getByRole('button',{name:'取消',exact:true}).click()
   assert.equal(confirmations().length,1)
   assert.equal((await protectedState(2)).coordination.turns.at(-1).clarification.state,'dismissed')
+
+  await page.locator('#write [data-action=lead-setup]:visible').click()
+  await policy.selectOption(defaultPolicy)
+  await settings.locator('[name=consent]').check()
+  await settings.getByRole('button',{name:'保存设置',exact:true}).click()
+  await settings.waitFor({state:'hidden'})
+  await until('Default approval policy was not restored',p=>p?.lead?.policy===defaultPolicy)
 
   await page.setViewportSize({width:320,height:720})
   await discuss(page,'reframe',terminology)
@@ -292,7 +351,9 @@ try {
   const results=(await Promise.all(replies)).map(response=>response.status())
   assert.deepEqual(results.toSorted(),[200,409])
   await confirmation(tabs[results.indexOf(200)]).waitFor({state:'hidden'})
-  await confirmation(tabs[results.indexOf(409)]).getByRole('alert').filter({hasText:/讨论稿已变化/u}).waitFor()
+  const stale=confirmation(tabs[results.indexOf(409)])
+  await stale.getByRole('alert').filter({hasText:/讨论稿已变化/u}).waitFor()
+  await stale.getByRole('button',{name:'取消',exact:true}).click()
   const accepted=await until('Final requirement did not complete',p=>p?.coordination?.turns.some(t=>t.input===finalText&&t.status==='completed'))
   await page.locator('#timeline').getByText(finalAnswer,{exact:true}).waitFor()
   assert.equal(confirmations().length,4)
@@ -304,16 +365,72 @@ try {
   assert.equal(accepted.coordination.turns.find(t=>t.id===contenders[0].id).clarification.state,'confirmed')
   assert.equal(accepted.coordination.turns.find(t=>t.id===contenders[0].id).clarification.confirmedTurn,
     accepted.coordination.turns.find(t=>t.input===finalText).id)
-  assert.deepEqual(accepted.coordination.orders,[])
+  const orders=accepted.coordination.orders
+  assert.deepEqual(orders.map(order=>[order.key,order.status,order.job.mode,order.messageId??null]),
+    jobs.map(job=>[job.spec.key,'suggested','review',null]))
   assert.deepEqual(launches,[])
-  assert.equal(calls.length,6)
+  assert.equal(calls.length,7)
+  assert.equal(requests.filter(request=>request.type==='approve').length,0)
   assert.deepEqual(responses.filter(row=>row.type==='confirmClarification').map(row=>row.status).sort(),
     [200,409,409,409])
+
+  await page.setViewportSize({width:1440,height:920})
+  const card=order=>page.locator('.lead-task[data-order="'+order.id+'"]')
+  for(const order of orders) await card(order).getByText(order.job.title,{exact:true}).waitFor()
+  await page.getByRole('button',{name:'全部启动',exact:true}).click()
+  await until('Both members must start while their results are still held',p=>launches.length===2 &&
+    p?.coordination?.orders.filter(order=>order.status==='running').length===2)
+  assert.deepEqual(launches.map(row=>row.key).sort(),jobs.map(job=>job.spec.key).sort())
+  assert.ok(launches.every(row=>!row.released))
+  assert.equal(new Set(launches.map(row=>row.session)).size,2)
+  assert.deepEqual(requests.filter(request=>request.type==='approve').map(request=>request.ids),[orders.map(order=>order.id)])
+
+  await input(page).fill(question)
+  await input(page).press('Enter')
+  await page.locator('#timeline').getByText(progressAnswer,{exact:true}).waitFor()
+  assert.ok(launches.every(row=>!row.released))
+  for(const job of jobs) job.gate.resolve()
+  const delivered=await until('Both reports must finish without accepting delivery',p=>reports.length===2 &&
+    p?.coordination?.orders.every(order=>order.status==='review') &&
+    p.coordination.turns.filter(turn=>turn.origin==='reports').every(turn=>turn.status==='completed'))
+  const summaries=delivered.coordination.turns.filter(turn=>turn.origin==='reports')
+  assert.equal(summaries.reduce((total,turn)=>total+turn.events.length,0),2)
+  assert.equal(new Set(reports.map(report=>report.eventId)).size,2)
+  assert.ok(reports.every(report=>report.kind==='answered'))
+  assert.deepEqual(delivered.coordination.turns.filter(turn=>turn.origin==='user'&&!turn.clarification).map(turn=>turn.input),
+    [finalText,question])
+  assert.equal(requests.filter(request=>request.type==='review').length,0)
+  for(const order of delivered.coordination.orders) {
+    const {report}=jobs.find(job=>job.spec.key===order.key)
+    assert.equal(reports.find(row=>row.taskKey===order.key)?.excerpt,report)
+    const entry=page.locator('#timeline .exchange-entry[data-entry="report-'+order.messageId+'"]')
+    const toggle=entry.locator('.exchange-toggle')
+    await toggle.waitFor()
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false')
+    assert.equal(await entry.locator('.exchange-body').isVisible(),false)
+    await toggle.click()
+    assert.equal(await toggle.getAttribute('aria-expanded'),'true')
+    await entry.getByText(report,{exact:true}).waitFor()
+    await card(order).locator('[data-action=lead-review]').waitFor()
+  }
+
+  const [reviewed,pending]=delivered.coordination.orders
+  await card(reviewed).locator('[data-action=lead-review]').click()
+  const review=page.getByRole('dialog',{name:'核验交付',exact:true})
+  await review.locator('[name=verdict]').selectOption('accept')
+  await review.locator('[name=text]').fill(reviewNote)
+  await review.getByRole('button',{name:'记录结论',exact:true}).click()
+  await until('Only explicitly reviewed delivery may be accepted',p=>
+    p?.coordination?.orders.find(order=>order.id===reviewed.id)?.status==='accepted' &&
+    p?.coordination?.orders.find(order=>order.id===pending.id)?.status==='review')
+  assert.deepEqual(requests.filter(request=>request.type==='review').map(({id,verdict,text})=>({id,verdict,text})),
+    [{id:reviewed.id,verdict:'accept',text:reviewNote}])
+  assert.equal(launches.length,2)
   assert.deepEqual(responses.filter(row=>row.status>=400 && row.type!=='confirmClarification'),[])
   assert.deepEqual(pageErrors,[])
   assert.deepEqual(external,[])
   assert.deepEqual(fixtureErrors,[])
-  console.log('Clarification UI passed with offline Chromium, including stale and concurrent confirmation.')
+  console.log('Clarification UI passed with offline Chromium, including stale and concurrent confirmation, parallel approval, and explicit acceptance.')
 } catch(error) {
   const details=await Promise.all((context?.pages()??[]).map(tab=>tab.evaluate(()=>({
     dialog:document.querySelector('#modal[open]')?.innerText,
@@ -323,6 +440,7 @@ try {
   console.error('Offline fixture diagnostics',JSON.stringify({details,fixtureErrors,pageErrors,responses}))
   throw error
 } finally {
+  for(const job of jobs) job.gate.resolve()
   await browser?.close()
   if(app?.server.listening) {
     const closed=once(app.server,'close')
