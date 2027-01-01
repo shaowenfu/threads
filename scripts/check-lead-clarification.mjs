@@ -185,6 +185,38 @@ try {
   const confirmations=()=>requests.filter(request=>request.type==='confirmClarification')
   const image=async(tab,name)=>{if(shots) await tab.screenshot({path:join(shots,'clarification-'+name+'.png')})}
 
+  async function checkHeader(width,{compact=false,openActions=true}={}) {
+    const header=page.locator('main > .topbar')
+    const name=header.getByRole('button',{name:projectName,exact:true})
+    const fit=await name.evaluate(button=>{
+      const range=document.createRange()
+      range.selectNode(button.lastChild)
+      const label=range.getBoundingClientRect(),bounds=button.getBoundingClientRect()
+      const crumb=button.parentElement.getBoundingClientRect()
+      return {label:label.width,button:bounds.width,fits:label.left>=Math.max(bounds.left,crumb.left)-1 &&
+        label.right<=Math.min(bounds.right,crumb.right)+1 && label.height<=bounds.height}
+    })
+    assert.ok(fit.fits && fit.label>0,`Project name is clipped at ${width}: ${JSON.stringify(fit)}`)
+    assert.equal(await header.getByText('Coordinator',{exact:true}).isVisible(),!compact)
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),`Page overflows at ${width}`)
+    if(!openActions) return
+    for(const [button,title] of [[name,'项目设置'],[header.locator('#brief-button'),'项目简报'],
+      [header.getByRole('button',{name:'项目动态',exact:true}),'项目动态']]) {
+      await button.click()
+      const dialog=page.getByRole('dialog',{name:title,exact:true})
+      await dialog.getByRole('button',{name:'关闭',exact:true}).click()
+      await dialog.waitFor({state:'hidden'})
+    }
+    const panel=page.locator('#workers')
+    const wasVisible=await panel.isVisible()
+    const toggle=header.getByRole('button',{name:'子会话面板',exact:true})
+    await toggle.click()
+    await panel.waitFor({state:wasVisible?'hidden':'visible'})
+    if(wasVisible) await toggle.click()
+    else await page.getByRole('button',{name:'关闭导航',exact:true}).click({position:{x:5,y:120}})
+    await panel.waitFor({state:wasVisible?'visible':'hidden'})
+  }
+
   async function discuss(tab,kind,text) {
     await intent(tab).selectOption(kind)
     await input(tab).fill(text)
@@ -281,6 +313,7 @@ try {
   await discuss(page,'reframe',terminology)
   const suggestions=answer(page,'8 个相关概念')
   await suggestions.waitFor()
+  await checkHeader('320px',{compact:true})
   assert.equal(await suggestions.getByRole('checkbox').count(),8)
   assert.equal(await suggestions.getByRole('button',{name:'带入复述',exact:true}).isDisabled(),true)
   assert.equal(await suggestions.getByRole('button',{name:'确认并继续',exact:true}).count(),0)
@@ -291,6 +324,10 @@ try {
     return box.width>=12 && box.left>row.left && box.right<row.right && box.left>=0 && box.right<=innerWidth
   })),'Each choice must be fully inside its row on narrow screens')
   await image(page,'terms-narrow')
+  await page.setViewportSize({width:375,height:720})
+  await checkHeader('375px',{compact:true})
+  await image(page,'terms-375')
+  await page.setViewportSize({width:320,height:720})
   await suggestions.getByRole('button',{name:'带入复述 · 2',exact:true}).click()
   const selectedTerms=await input(page).inputValue()
   for(const choice of [concepts[0],concepts[2]]) assert.ok(selectedTerms.includes(choice.term+'（'+choice.meaning+'）'))
@@ -374,7 +411,17 @@ try {
   assert.deepEqual(responses.filter(row=>row.type==='confirmClarification').map(row=>row.status).sort(),
     [200,409,409,409])
 
+  await page.setViewportSize({width:1024,height:830})
+  const splitter=page.getByRole('separator',{name:'调整项目栏宽度',exact:true})
+  await splitter.press('Home')
+  for(let step=0;step<4;step++) await splitter.press('Shift+ArrowRight')
+  await page.waitForFunction(()=>document.querySelector('main').clientWidth<=398)
+  await checkHeader('396px center',{compact:true,openActions:false})
+  await image(page,'orders-narrow-center')
+  await splitter.press('Home')
   await page.setViewportSize({width:1440,height:920})
+  await checkHeader('1440px')
+  await image(page,'orders-wide')
   const card=order=>page.locator('.lead-task[data-order="'+order.id+'"]')
   for(const order of orders) await card(order).getByText(order.job.title,{exact:true}).waitFor()
   await page.getByRole('button',{name:'全部启动',exact:true}).click()
@@ -430,7 +477,11 @@ try {
   assert.deepEqual(pageErrors,[])
   assert.deepEqual(external,[])
   assert.deepEqual(fixtureErrors,[])
-  console.log('Clarification UI passed with offline Chromium, including stale and concurrent confirmation, parallel approval, and explicit acceptance.')
+  await card(reviewed).locator('[data-status=accepted]').waitFor()
+  await card(pending).locator('[data-status=review]').waitFor()
+  await card(reviewed).scrollIntoViewIfNeeded()
+  await image(page,'review-wide')
+  console.log('Clarification UI passed with offline Chromium, including headers at 320px, 375px, 396px center and 1440px, concurrent confirmation, parallel approval, and explicit acceptance.')
 } catch(error) {
   const details=await Promise.all((context?.pages()??[]).map(tab=>tab.evaluate(()=>({
     dialog:document.querySelector('#modal[open]')?.innerText,
