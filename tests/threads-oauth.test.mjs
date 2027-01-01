@@ -48,8 +48,11 @@ async function fixture(t, options = {}) {
       iat:time, exp:time + 3600, ...f.claims}
     let id = jwt(claims, f.header)
     if (f.tamper) id = id.replace(/\.([^.]+)$/, (_, s) => '.' + (s[0] === 'a' ? 'b' : 'a') + s.slice(1))
-    return json({token_type:'Bearer', access_token:'private-access', refresh_token:'private-refresh',
+    const response=json({token_type:'Bearer', access_token:'private-access', refresh_token:'private-refresh',
       expires_in:3600, scope, id_token:id, ...f.grant})
+    if(f.date) response.headers.set('Date',f.date)
+    if(f.age) response.headers.set('Age',f.age)
+    return response
   }
   f.open = () => {
     const auth = createThreadsOAuth(home, {fetch:fake, now:() => f.now, ...options})
@@ -140,6 +143,48 @@ test('foreign callbacks, denial and invalid state do not exchange a code', async
   await assert.rejects(f.login(), invalid)
   assert.equal(f.calls.length, 0)
   assert.deepEqual(f.auth.profiles(), [])
+})
+
+test('only the current HTTPS grant can account for a small local clock lag at sign-in and refresh',async t=>{
+  const f=await fixture(t)
+  const now=f.now/1000
+  f.claims={iat:now+139,nbf:now+139}
+  await assert.rejects(f.login(),{...invalid,stage:'time'})
+  f.date=new Date(f.now+139000).toUTCString()
+  f.age='10'
+  await assert.rejects(f.login(),{...invalid,stage:'time'})
+  f.age='0'
+  f.tamper=true
+  await assert.rejects(f.login(),{...invalid,stage:'signature'})
+  f.tamper=false
+  const {profileId}=await f.login()
+  assert.equal(await f.auth.token(profileId),'private-access')
+  const nonce=f.params.nonce
+  f.advance()
+  const at=f.now/1000+139
+  f.refresh=()=>Response.json({token_type:'Bearer',access_token:'renewed',expires_in:3600,
+    id_token:jwt({iss:issuer,sub:'synthetic-subject',nonce,aud:client,iat:at,nbf:at,exp:at+200})},
+    {headers:{Date:new Date(f.now+139000).toUTCString()}})
+  assert.equal(await f.auth.token(profileId),'renewed')
+  f.date=undefined
+  f.claims={iat:at,nbf:at}
+  await assert.rejects(f.login(profileId),{...invalid,stage:'time'})
+})
+
+test('grant time never extends expired identity or accepts arbitrary clock discrepancies',async t=>{
+  const f=await fixture(t)
+  const now=f.now/1000
+  for(const [skew,claims] of [
+    [-90000,{iat:now-150,exp:now-20}],
+    [139000,{iat:now,exp:now+100}],
+    [139000,{iat:now+139,nbf:now+180}],
+    [181000,{iat:now+181}],
+  ]) {
+    f.date=new Date(f.now+skew).toUTCString()
+    f.claims=claims
+    await assert.rejects(f.login(),{...invalid,stage:'time'})
+  }
+  assert.deepEqual(f.auth.profiles(),[])
 })
 
 test('OIDC checks signature, key, signing algorithm, issuer, audiences, subject, nonce and dates', async t => {

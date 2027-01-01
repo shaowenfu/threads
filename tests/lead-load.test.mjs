@@ -294,6 +294,10 @@ test('36 auto reviews enforce project, agent and model limits and group ordered 
   assert.equal(f.lookup.result.key,'review-0')
   assert.equal(f.lookup.result.excerpt,'Evidence for '+orders.find(o=>o.key==='review-0').messageId)
   const snapshot=JSON.parse(f.lookup.snapshot.slice(f.lookup.snapshot.indexOf('{')))
+  assert.ok(snapshot.firstCompletedUserRequest.excerpt.startsWith('history-0'))
+  assert.ok(snapshot.firstCompletedUserRequest.truncated)
+  assert.equal(snapshot.firstCompletedUserRequest.turn,turns[0].id)
+  assert.ok(JSON.stringify(snapshot).length<=18000)
   assert.equal(snapshot.lastCompletedUserRequest.excerpt,'after')
   assert.equal(snapshot.counts.review,36)
   for(const scope of ['tasks','members']) {

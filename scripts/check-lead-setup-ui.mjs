@@ -36,6 +36,8 @@ try {
   const unexpected = []
   let nativeStatus = 'absent'
   let routerStatus = 'absent'
+  let nativeCatalog = [{id:'codex-fixture',label:'Codex synthetic',efforts:['low','high']},
+    {id:'codex-default',label:'Codex default'}]
   let login = false
   let reads = 0
   let loginViews = 0
@@ -68,8 +70,7 @@ try {
         const accounts = []
         if (nativeStatus!=='absent') accounts.push({provider:'codex-subscription',profileId:nativeId,
           status:nativeStatus,canInfer:nativeStatus==='ready',
-          models:nativeStatus==='ready'?[{id:'codex-fixture',label:'Codex synthetic',efforts:['low','high']},
-            {id:'codex-default',label:'Codex default'}]:[]})
+          models:nativeStatus==='ready'?nativeCatalog:[]})
         if (routerStatus==='ready') accounts.push(
           {provider:'openrouter',profileId:routerId,status:'ready',canInfer:true,models:routerCatalog},
           {provider:'openrouter',profileId:otherRouterId,status:'ready',canInfer:true,
@@ -297,6 +298,110 @@ try {
   await page.keyboard.press('Escape')
   await page.locator('dialog.lead-setup').waitFor({state:'detached'})
   assert.equal(await retainedInput.evaluate(input=>input.value),'')
+
+  const queued = {...defaults,version:12,agents:['agy-cli','claude-cli'],shareDetails:true,shareMembers:true,
+    modelMissing:true,queueChange:{stamp:'first-queue-stamp',users:3,reports:2}}
+  const carryQueue = dialog.locator('[name=carryQueue]')
+  const queuePanel = dialog.locator('.lead-queue-change')
+  const setLead = lead=>page.evaluate(value=>{window.project.lead=value},lead)
+  nativeCatalog = [{id:'codex-replacement',label:'Replacement',efforts:['low','high']},
+    {id:'codex-spare',label:'Spare',efforts:['low']}]
+  await setLead(queued)
+  await open.click()
+  await dialog.getByText(/原模型 codex-fixture 已不在可用目录/u).waitFor()
+  assert.equal(await label('模型').inputValue(),'')
+  assert.equal(await queuePanel.isVisible(),false)
+  await label('模型').selectOption('codex-replacement')
+  await queuePanel.getByText(/未发送的用户消息 3 条，未汇总事件 2 条/u).waitFor()
+  await queuePanel.getByText(/已发送的请求不会重试。保存后仍须点击「继续队列」/u).waitFor()
+  assert.equal(await label('推理等级').inputValue(),'high')
+  assert.equal(await carryQueue.isChecked(),false)
+  await carryQueue.check()
+  assert.equal(await save.isDisabled(),true)
+  await consent.check()
+  assert.ok(await save.isEnabled())
+  const unchanged = queuePanel.getByText(/请保持成员、共享权限、执行策略和并行任务上限不变/u)
+  const forbiddenChanges = [
+    [()=>label('Codex CLI').check(),()=>label('Codex CLI').uncheck()],
+    [()=>label('允许按需查阅本次协调中已派任务的完整要求和回报').uncheck(),
+      ()=>label('允许按需查阅本次协调中已派任务的完整要求和回报').check()],
+    [()=>label('执行策略').selectOption('auto'),()=>label('执行策略').selectOption('confirm')],
+    [()=>label('并行任务上限').fill('3'),()=>label('并行任务上限').fill('2')],
+  ]
+  for (const [update,restore] of forbiddenChanges) {
+    await update()
+    await unchanged.waitFor()
+    assert.ok(await carryQueue.isDisabled())
+    await consent.check()
+    assert.ok(await save.isDisabled())
+    await restore()
+    await unchanged.waitFor({state:'hidden'})
+    assert.equal(await carryQueue.isChecked(),false)
+    await carryQueue.check()
+    await consent.check()
+  }
+  await label('模型').selectOption('codex-spare')
+  assert.equal(await carryQueue.isChecked(),false)
+  await dialog.getByText(/所选模型不支持推理等级「高」/u).waitFor()
+  assert.equal(await label('推理等级').inputValue(),'')
+  assert.ok(await carryQueue.isDisabled())
+  await label('推理等级').selectOption('low')
+  await carryQueue.check()
+  await label('模型').selectOption('codex-replacement')
+  assert.equal(await carryQueue.isChecked(),false)
+  await label('推理等级').selectOption('high')
+  await carryQueue.check()
+  await label('推理等级').selectOption('low')
+  assert.equal(await carryQueue.isChecked(),false)
+  assert.ok(await save.isDisabled())
+  await carryQueue.check()
+  conflicts = 1
+  await save.click()
+  await dialog.getByText('设置已变化，请重试。').waitFor()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  const switchedQueue = mutations.at(-1).action
+  assert.deepEqual(mutations.at(-2),mutations.at(-1))
+  assert.deepEqual(switchedQueue,{type:'configure',requestId:switchedQueue.requestId,
+    projectId:'example',expectedOwner:'original-owner',version:queued.version,consent:true,queueStamp:queued.queueChange.stamp,
+    config:{...defaults,model:'codex-replacement',effort:'low',agents:queued.agents,shareDetails:true,shareMembers:true}})
+
+  nativeCatalog = [{id:'codex-fixture',label:'Codex synthetic'}]
+  const effortQueue = {...queued,version:13,queueChange:{stamp:'effort-queue-stamp',users:1,reports:0}}
+  await setLead(effortQueue)
+  await open.click()
+  await dialog.getByText(/原模型 codex-fixture 的推理等级「高」已不可用/u).waitFor()
+  assert.equal(await label('模型').inputValue(),'codex-fixture')
+  assert.equal(await label('推理等级').inputValue(),'')
+  assert.equal(await queuePanel.isVisible(),false)
+  await consent.check()
+  assert.ok(await save.isDisabled())
+  await label('推理等级').selectOption('default')
+  await queuePanel.getByText(/未发送的用户消息 1 条，未汇总事件 0 条/u).waitFor()
+  assert.equal(await carryQueue.isChecked(),false)
+  assert.ok(await save.isDisabled())
+  await carryQueue.check()
+  await save.click()
+  await dialog.waitFor({state:'hidden'})
+  const switchedEffort = mutations.at(-1).action
+  assert.deepEqual(switchedEffort,{type:'configure',requestId:switchedEffort.requestId,
+    projectId:'example',expectedOwner:'original-owner',version:effortQueue.version,consent:true,queueStamp:effortQueue.queueChange.stamp,
+    config:{...defaults,effort:'default',agents:queued.agents,shareDetails:true,shareMembers:true}})
+
+  await open.click()
+  await label('账号').selectOption('')
+  assert.equal(await queuePanel.isVisible(),false)
+  await label('服务').selectOption('openrouter')
+  await label('账号').selectOption(routerId)
+  await label('模型').selectOption('fixture/router')
+  assert.equal(await queuePanel.isVisible(),false)
+  await consent.check()
+  conflicts = 1
+  await save.click()
+  await dialog.getByText('设置已变化，请重试。').waitFor()
+  assert.equal(Object.hasOwn(mutations.at(-1).action,'queueStamp'),false)
+  await button('取消').click()
+  await page.locator('dialog.lead-setup').waitFor({state:'detached'})
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0)
   assert.deepEqual(unexpected,[])
   assert.deepEqual(errors,[])

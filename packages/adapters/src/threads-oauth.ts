@@ -7,7 +7,7 @@ import {setTimeout as sleep} from 'node:timers/promises'
 
 import {
   asObject, authorize, check, digest, discovery, issuer, jwks, OAuthFailure, opaque,
-  resource, revocation, tokenEndpoint, verifyIdentity,
+  resource, revocation, tokenEndpoint, verifyIdentity, type LoginStage,
 } from './threads-oidc.ts'
 
 const dynamic = 'dynamic_agent_client'
@@ -100,13 +100,26 @@ function wait<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 function transport(options: ThreadsOAuthOptions) {
   const request = options.fetch ?? fetch
+  const now = options.now ?? Date.now
+  // Only use a fresh Date on the pinned HTTPS token response. Local machine
+  // clocks can lag the issuer. Never roll the clock back, prolong expiry,
+  // derive time from token claims, or retain an adjustment across requests.
+  function issuerOffset(headers: Headers) {
+    const raw = headers.get('date')
+    if (!raw || (headers.get('age') ?? '0') !== '0') return 0
+    const time = Date.parse(raw)
+    if (!Number.isFinite(time) || new Date(time).toUTCString() !== raw) return 0
+    const offset = time - now()
+    if (offset > 180000) throw new OAuthFailure('auth_invalid', 'time')
+    return Math.max(offset, 0)
+  }
   async function send(url: string, form: URLSearchParams | undefined, outer: AbortSignal) {
     active(outer)
     const signal = AbortSignal.any([outer, AbortSignal.timeout(options.requestTimeoutMs ?? 15000)])
     try {
       const res = await wait(request(url, {
         method: form ? 'POST' : 'GET', body: form, redirect: 'error', credentials: 'omit',
-        headers: {accept: 'application/json'}, signal,
+        headers: {accept: 'application/json'}, cache:'no-store', signal,
       }), signal)
       check(!res.redirected && (!res.url || res.url === url))
       if (res.status >= 500 || res.status === 429) throw new OAuthFailure('upstream_unavailable')
@@ -114,7 +127,7 @@ function transport(options: ThreadsOAuthOptions) {
       const body = await wait(res.text(), signal)
       if (url === revocation) {
         check(res.status === 200 && body === '')
-        return {}
+        return {data: {} as Record<string,unknown>, offset:0}
       }
       let data
       try { data = asObject(JSON.parse(body)) } catch { throw new OAuthFailure('auth_invalid') }
@@ -125,7 +138,7 @@ function transport(options: ThreadsOAuthOptions) {
         }
         throw new OAuthFailure('auth_rejected')
       }
-      return data
+      return {data, offset:url===tokenEndpoint ? issuerOffset(res.headers) : 0}
     } catch (e) {
       active(signal)
       throw e instanceof OAuthFailure ? e : new OAuthFailure('upstream_unavailable')
@@ -136,7 +149,7 @@ function transport(options: ThreadsOAuthOptions) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         if (attempt) await sleep(250, undefined, {signal})
-        const metadata = await send(discovery, undefined, signal)
+        const {data:metadata} = await send(discovery, undefined, signal)
         check(metadata.issuer === issuer && metadata.revocation_endpoint === revocation)
         await send(revocation, new URLSearchParams({
           token: record.refreshToken, token_type_hint: 'refresh_token', client_id: record.clientId,
@@ -294,26 +307,36 @@ export function createThreadsOAuth(home: string, options: ThreadsOAuthOptions = 
     })
     if (!prior) params.set('agent_name_hint', 'Threads')
     const done = (async () => {
+      let stage: LoginStage = 'callback'
       try {
         const result = await response
         active(combined)
         for (const key of ['state', 'code', 'client_id', 'error', 'iss']) check(result.getAll(key).length <= 1)
+        stage = 'state'
         check(result.get('state') === state)
+        stage = 'issuer'
         check(!result.has('iss') || result.get('iss') === issuer)
+        stage = 'callback'
         if (result.has('error')) throw new OAuthFailure(result.get('error') === 'access_denied' ? 'auth_denied' : 'auth_invalid')
         const code = result.get('code')
+        check(opaque(code))
+        stage = 'client'
         const clientId = result.get('client_id') ?? prior?.clientId
-        check(opaque(code) && issued(clientId))
+        check(issued(clientId))
         check(prior ? prior.clientId === clientId : ![...records.values()].some(r => r.clientId === clientId))
-        const data = await send(tokenEndpoint, new URLSearchParams({
+        stage = 'exchange'
+        const {data,offset} = await send(tokenEndpoint, new URLSearchParams({
           grant_type: 'authorization_code', client_id: clientId, code, code_verifier: verifier, redirect_uri: redirect, resource,
         }), combined)
         check(opaque(data.id_token))
-        const keys = await send(jwks, undefined, combined)
+        stage = 'keys'
+        const {data:keys} = await send(jwks, undefined, combined)
         const nonceHash = digest(nonce)
-        const subjectHash = verifyIdentity(data.id_token, keys, clientId, nonceHash, now(), false)
+        const subjectHash = verifyIdentity(data.id_token, keys, clientId, nonceHash, now()+offset, false)
+        stage = 'identity'
         check(!prior || prior.subjectHash === subjectHash)
         const r = prior ?? {profileId: randomUUID(), clientId, subjectHash}
+        stage = 'grant'
         const record = credentials(data, r, nonceHash)
         active(combined)
         if (!prior) register(r)
@@ -322,7 +345,7 @@ export function createThreadsOAuth(home: string, options: ThreadsOAuthOptions = 
         return {profileId: r.profileId, canInfer: record.scopes.includes(direct)}
       } catch (e) {
         active(combined)
-        throw e instanceof OAuthFailure ? e : new OAuthFailure('auth_invalid')
+        throw e instanceof OAuthFailure && (e.code!=='auth_invalid' || e.stage) ? e : new OAuthFailure('auth_invalid',stage)
       } finally {
         login = undefined
         close()
@@ -346,18 +369,19 @@ export function createThreadsOAuth(home: string, options: ThreadsOAuthOptions = 
       check(record.expiresAt > now(), 'auth_expired')
       return record.accessToken
     }
-    let data
+    let response
     try {
-      data = await send(tokenEndpoint, new URLSearchParams({
+      response = await send(tokenEndpoint, new URLSearchParams({
         grant_type: 'refresh_token', client_id: record.clientId, refresh_token: record.refreshToken, resource,
       }), signal)
     } catch (e) {
       if (e instanceof OAuthFailure && e.code === 'auth_expired' && !signal.aborted) await clear(profileId)
       throw e
     }
+    const {data,offset} = response
     if (data.id_token !== undefined) {
-      const keys = await send(jwks, undefined, signal)
-      check(verifyIdentity(data.id_token, keys, record.clientId, record.nonceHash, now(), true) === record.subjectHash)
+      const {data:keys} = await send(jwks, undefined, signal)
+      check(verifyIdentity(data.id_token, keys, record.clientId, record.nonceHash, now()+offset, true) === record.subjectHash)
     }
     active(signal)
     check(sessions.get(profileId)?.generation === record.generation, 'auth_expired')

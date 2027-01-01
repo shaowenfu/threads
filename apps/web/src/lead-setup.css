@@ -29,6 +29,10 @@
 .lead-key p { grid-column: 1 / -1 }
 .lead-setup fieldset { min-width: 0; padding: 0; margin: 0; border: 0 }
 .lead-setup legend { padding: 4px 0; font-size: 13px }
+.lead-setup .lead-queue-change { margin-top: 3px; padding: 5px 9px 9px; border: 1px solid var(--edge); border-radius: 8px }
+.lead-setup .lead-queue-change p + p { margin-top: 3px }
+.lead-setup .lead-queue-change label { margin-top: 7px }
+.lead-setup :is(.lead-queue-conflict,.lead-model-unavailable) { color: var(--brief-alert) }
 .lead-setup :is(.lead-checkbox,.lead-agents label) { display: flex; gap: 8px; align-items: flex-start; cursor: pointer }
 .lead-setup .lead-agents label { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px }
 .lead-setup input[type=checkbox] { flex: none; width: 15px; height: 15px; padding: 0; margin: 2px 0 0; accent-color: var(--blue) }

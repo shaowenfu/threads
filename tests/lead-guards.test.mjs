@@ -34,6 +34,7 @@ function fixture(t,options={}) {
     agents:['codex-cli'],shareReports:false,shareMembers:false,...options}
   const workers=[],calls=[],plans=new Map(),gates=new Map()
   let runtime,cli,store,projectId,notifications=0,online=true
+  let models=[{id:'test',label:'Test'},{id:'next',label:'Next'}]
   function changed() {
     notifications++
     runtime.kick()
@@ -52,7 +53,7 @@ function fixture(t,options={}) {
     async *streamTurn(turn) {
       const last=turn.messages.at(-1)
       const input=last.role==='user'?last.text:undefined
-      calls.push({input,profileId:turn.profileId,model:turn.model})
+      calls.push({input,profileId:turn.profileId,model:turn.model,messages:turn.messages.slice()})
       if(gates.has(input)) await gates.get(input).promise
       if(input==='uncertain') {
         yield {type:'failed',error:{code:'delivery_unknown',message:'Synthetic provider interruption'}}
@@ -61,13 +62,14 @@ function fixture(t,options={}) {
       const toolCalls=(plans.get(input)??[]).map(spec=>({
         name:'dispatch',callId:randomUUID(),arguments:JSON.stringify(spec)
       }))
+      const reply=last.role==='assistant'?'A synthetic report summary.':'Acknowledged.'
       yield {type:'completed',responseId:randomUUID(),actualModel:turn.model,continuation:{},
-        toolCalls,text:toolCalls.length?'':'Acknowledged.'}
+        toolCalls,text:toolCalls.length?'':reply}
     }
   }
   const accounts={
     state:()=>({accounts:(online?[profileId,other]:[other]).map(id=>({
-      profileId:id,provider,canInfer:true,status:'ready',models:[{id:'test',label:'Test'},{id:'next',label:'Next'}]
+      profileId:id,provider,canInfer:true,status:'ready',models
     }))}),
     provider:(p,id)=>p===provider && (id===other || (online && id===profileId))?model:undefined
   }
@@ -92,8 +94,8 @@ function fixture(t,options={}) {
   const view=()=>store.lead.view(projectId)
   const action=(type,fields={})=>runtime.action({type,requestId:randomUUID(),projectId,
     version:store.lead.get(projectId)?.version??0,...fields})
-  const configure=(fields={})=>action('configure',{expectedOwner:store.lead.get(projectId)?.owner??null,
-    config:{...config,...fields},consent:true})
+  const configure=(fields={},queueStamp)=>action('configure',{expectedOwner:store.lead.get(projectId)?.owner??null,
+    config:{...config,...fields},consent:true,queueStamp})
   const direct=(type,fields)=>store.action(readRequest({requestId:randomUUID(),projectId,type,...fields}))
   function send(text,jobs=[]) {
     plans.set(text,jobs)
@@ -124,9 +126,39 @@ function fixture(t,options={}) {
   return {action,configure,direct,send,settle,delivered,accept,workers,calls,profileId,other,view,
     lead:()=>runtime.view(projectId).lead,
     restart(){close();open()},
+    catalog(value){models=value;runtime.kick()},
     connect(value){online=value;runtime.kick()},
     hold(text){const gate=Promise.withResolvers();gates.set(text,gate);return gate.resolve}}
 }
+
+test('a bounded historical request survives restart without carrying old grants to another account',async t=>{
+  const f=fixture(t)
+  const open=f.send('Original goal '+('🚉"\\\n'.repeat(2800))+' end constraint')
+  for(let i=0;i<8;i++) f.send('Correction '+i)
+  await f.settle()
+  const snapshot=()=>{
+    const text=f.calls.at(-1).messages.at(-2).text
+    const raw=text.slice(text.indexOf('{'))
+    assert.ok(raw.length<=18000 && !raw.includes('�') && raw.isWellFormed())
+    return JSON.parse(raw)
+  }
+  assert.equal(snapshot().firstCompletedUserRequest,undefined)
+  f.restart()
+  f.send('Apply the latest correction only.')
+  await f.settle()
+  const {firstCompletedUserRequest:first,lastCompletedUserRequest:last}=snapshot()
+  assert.equal(first.turn,open.id)
+  assert.ok(first.truncated && JSON.stringify(first.excerpt).length<=1150)
+  assert.ok(first.excerpt.startsWith('Original goal ') && first.excerpt.endsWith(' end constraint'))
+  assert.equal(last.excerpt,'Correction 7')
+  assert.ok(!f.calls.at(-1).messages.some(m=>m.role==='user' && m.text.includes('Original goal')))
+  f.configure({profileId:f.other})
+  f.send('New conversation.')
+  await f.settle()
+  assert.equal(snapshot().firstCompletedUserRequest,undefined)
+  assert.equal(snapshot().lastCompletedUserRequest,undefined)
+  assert.ok(!JSON.stringify(f.calls.at(-1).messages).includes('Original goal'))
+})
 
 test('detaching and rebinding cannot make an old tab valid for a different account',async t=>{
   const f=fixture(t)
@@ -193,6 +225,106 @@ test('a provider hold survives restart until resume and does not replay uncertai
   await f.settle()
   assert.ok(!f.lead().hold)
   assert.deepEqual(f.calls.map(c=>c.input),['uncertain','queued'])
+})
+
+test('a missing model can move only the exact pending queue with separate consent and explicit resume',async t=>{
+  const f=fixture(t)
+  f.send('previous',[job('one')])
+  await f.settle()
+  f.catalog([{id:'next',label:'Next'}])
+  f.send('new question')
+  await f.settle()
+  assert.ok(f.lead().modelMissing)
+  const before=f.lead().queueChange
+  assert.equal(before.users,1)
+  assert.equal(before.reports,0)
+  f.workers[0].finish()
+  await f.settle()
+  const {users,reports,stamp}=f.lead().queueChange
+  assert.deepEqual([users,reports],[1,1])
+  assert.notEqual(stamp,before.stamp)
+  const next={model:'next'}
+  for(const stale of [undefined,'modified',before.stamp]) conflict(()=>f.configure(next,stale))
+  for(const change of [{profileId:f.other},{policy:'confirm'},{shareReports:true},{shareDetails:true},
+    {shareMembers:true},{agents:[]},{maxParallel:2}]) conflict(()=>f.configure({...next,...change},stamp))
+  const start=f.calls.length
+  f.configure(next,stamp)
+  assert.ok(f.lead().hold && f.lead().connected && !f.lead().modelMissing)
+  f.restart()
+  assert.ok(f.lead().hold)
+  assert.deepEqual((await f.settle()).turns.map(t=>t.status),['completed','queued','queued'])
+  assert.equal(f.calls.length,start)
+  f.action('resume')
+  const finished=await f.settle()
+  assert.deepEqual(finished.turns.map(t=>t.status),['completed','completed','completed'])
+  assert.deepEqual(f.calls.slice(start).map(c=>[c.input,c.model,c.profileId]),[
+    ['new question','next',f.profileId],[undefined,'next',f.profileId]])
+  assert.equal(f.workers.length,1)
+  assert.equal(f.lead().queueChange,undefined)
+})
+
+test('new receipts and replacement messages invalidate queue approval even when counts match',async t=>{
+  const f=fixture(t)
+  f.send('uncertain')
+  const {id}=f.send('older')
+  await f.settle()
+  const old=f.lead().queueChange
+  f.action('stop',{id})
+  f.send('newer')
+  const current=f.lead().queueChange
+  assert.equal(current.users,old.users)
+  assert.notEqual(current.stamp,old.stamp)
+  conflict(()=>f.configure({model:'next'},old.stamp))
+  f.configure({model:'next'},current.stamp)
+  assert.ok(f.lead().hold)
+  assert.equal(f.calls.length,1)
+  f.action('resume')
+  await f.settle()
+  assert.deepEqual(f.calls.map(c=>c.input),['uncertain','newer'])
+})
+
+test('a pause blocks new member claims even when a slot clears before explicit resume',async t=>{
+  const f=fixture(t)
+  f.send('pair',[job('one'),job('two')])
+  await f.settle()
+  f.send('uncertain')
+  f.send('hold this question')
+  await f.settle()
+  const version=f.lead().version
+  assert.ok(f.lead().hold)
+  f.workers[0].finish()
+  const {orders}=await f.settle()
+  assert.deepEqual(orders.map(o=>o.status),['review','queued'])
+  f.configure({model:'next'},f.lead().queueChange.stamp)
+  conflict(()=>f.action('resume',{version}))
+  assert.equal((await f.settle()).orders[1].status,'queued')
+  assert.equal(f.workers.length,1)
+  f.action('resume')
+  assert.equal((await f.settle()).orders[1].status,'running')
+  assert.equal(f.workers.length,2)
+})
+
+test('earlier summaries and replies stay local when permission is revoked, even after re-enabling it',async t=>{
+  const f=fixture(t,{shareDetails:true})
+  await f.delivered('check-figures')
+  const summary='A synthetic report summary.'
+  assert.ok(f.view().turns.some(t=>t.output===summary))
+  f.send('Before revocation.')
+  await f.settle()
+  assert.ok(f.calls.at(-1).messages.some(m=>m.text===summary))
+  f.configure({shareDetails:false})
+  f.restart()
+  f.send('After revocation.')
+  await f.settle()
+  const messages=f.calls.at(-1).messages
+  assert.ok(messages.some(m=>m.role==='user' && m.text==='Before revocation.'))
+  assert.ok(!messages.some(m=>[summary,'Acknowledged.'].includes(m.text)))
+  assert.ok(f.view().turns.some(t=>t.output===summary))
+  f.configure({shareDetails:true})
+  f.send('Current policy.')
+  await f.settle()
+  assert.ok(!f.calls.at(-1).messages.some(m=>m.text===summary))
+  assert.equal(f.calls.at(-1).messages.filter(m=>m.text==='Acknowledged.').length,1)
 })
 
 test('an interrupted local turn does not create a provider hold for unsent input',async t=>{

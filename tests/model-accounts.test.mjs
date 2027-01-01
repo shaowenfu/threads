@@ -141,6 +141,15 @@ test('denial, timeout and missing inference scope leave no callable provider',as
   assert.equal(timed.calls.length,0)
 })
 
+test('the failed sign-in names the validation step without echoing callback data',async t=>{
+  const f=await setup(t)
+  const callback=await f.begin()
+  await callback({state:'private-unrelated-attempt',error_description:'private-description'})
+  assert.match(f.manager.state().login.error,/本次登录标识/)
+  assert.equal(f.calls.length,0)
+  assert.doesNotMatch(JSON.stringify(f.states),privateData)
+})
+
 test('OpenRouter validates keys before discovery, rejects arbitrary providers and never echoes credentials',async t=>{
   const f = await setup(t)
   for (const bad of [null,'sk-proj-unsupported',key+'\n',key+'\r\nAuthorization: private-value','',123]) {

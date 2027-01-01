@@ -18,6 +18,7 @@ const work=join(home,'fixture')
 mkdirSync(work,{mode:0o700})
 
 const model='example/edges'
+let catalogModel=model
 const goal='为合成示例准备三项任务。'
 const hold='保持这轮运行，等待我手动停止。'
 const withdrawn='这条排队消息稍后撤回。'
@@ -43,7 +44,7 @@ const completed=(text,tools=[])=>{
     status:'completed',name:'dispatch',arguments:JSON.stringify(spec)})):
     [{type:'message',role:'assistant',content:[{type:'output_text',text}]}]
   return new Response('data: '+JSON.stringify({type:'response.completed',response:{
-    id:'resp-'+randomUUID(),status:'completed',model,output,usage}})+'\n\n',
+    id:'resp-'+randomUUID(),status:'completed',model:catalogModel,output,usage}})+'\n\n',
   {headers:{'Content-Type':'text/event-stream'}})
 }
 async function upstream(url,{body,signal}) {
@@ -53,7 +54,7 @@ async function upstream(url,{body,signal}) {
     accountExpired=false
     return Response.json({data:{disabled:false}})
   }
-  if (url.endsWith('/models')) return Response.json({data:[{id:model,name:'离线复核模型'}]})
+  if (url.endsWith('/models')) return Response.json({data:[{id:catalogModel,name:'离线复核模型'}]})
   const request=JSON.parse(body)
   const last=request.input.at(-1)
   if (last.type==='function_call_output') return completed('三项工作已列出，均待确认。')
@@ -65,7 +66,7 @@ async function upstream(url,{body,signal}) {
     return completed('已收到成员证据。')
   }
   assert.equal(last.role,'user')
-  prompts.push({text:last.content,input:request.input})
+  prompts.push({text:last.content,input:request.input,model:request.model})
   if (last.content===goal) return completed('',jobs)
   if (last.content===hold) {
     await new Promise((_,reject)=>signal.addEventListener('abort',()=>{
@@ -332,6 +333,32 @@ try {
   assert.equal(new Set(reportCalls.filter(event=>event.kind==='answered').map(e=>e.eventId)).size,2)
   assert.ok(reportCalls.every(event=>event.kind!=='notice'))
   assert.equal(launches.length,3)
+
+  // An authorized account loses the selected model, but not its identity.
+  // Queued messages can move only on explicit approval. Saving never sends.
+  catalogModel='example/replacement'
+  await click('[data-action=lead-setup]')
+  await settings.locator('[data-account=refresh]').click()
+  await until('vanished selection is distinct from sign-out',p=>p.lead.modelMissing && !p.lead.connected)
+  await settings.getByRole('button',{name:'关闭',exact:true}).click()
+  await page.getByText('请重新选择模型或等级',{exact:true}).waitFor()
+  const whenMissing='仅在确认后交给替代模型。'
+  await send(whenMissing)
+  const pending=await until('input waits for explicit approval',p=>p.lead.queueChange?.users===1)
+  await click('[data-action=lead-setup]')
+  await settings.locator('#lead-model').selectOption(catalogModel)
+  await settings.locator('[name=consent]').check()
+  assert.ok(await settings.locator('[type=submit]').isDisabled())
+  await settings.locator('[name=carryQueue]').check()
+  await settings.locator('[type=submit]').click()
+  await settings.waitFor({state:'detached'})
+  assert.equal(actionLog.at(-1).queueStamp,pending.lead.queueChange.stamp)
+  await page.getByText('队列已暂停',{exact:true}).waitFor()
+  assert.ok(!prompts.some(p=>p.text===whenMissing))
+  await click('[data-action=lead-resume]')
+  const moved=await until('replacement handles pending prompt',p=>turn(p,whenMissing)?.status==='completed')
+  assert.equal(moved.lead.conversation,pending.lead.conversation)
+  assert.deepEqual(prompts.filter(p=>p.text===whenMissing).map(p=>p.model),[catalogModel])
   assert.deepEqual(errors,[])
   assert.deepEqual(external,[])
   console.log('Lead edge UI passed with offline Chromium and synthetic members.')

@@ -37,13 +37,19 @@ For a connected desktop member, paste images in the right-hand input, with or wi
 4. Use task cards to inspect originals, run IDs, status, errors and evidence. Accept or return a delivery after review. Dependencies wait for acceptance. Retrying retains old records. A missing session identity requires explicit replacement. Archived members can be restored. Repository work starts from a committed snapshot in a separate copy. A person decides whether to merge. A new workspace may request `node --test` or `npm test`. The confirmation dialog names the selected test. Compare baseline and candidate results in the right pane and check acceptance separately.
 5. Changing accounts or services opens a fresh context. **全部历史** preserves previous records. The model gets bounded recent history, task state and excerpts from authorized deliveries. Direct member chat stays out of the main input. Existing Desktop bindings remain in place. Matching internal exchanges fold inside Threads only.
 
+Recent context reserves space for the last eight completed user turns and four summaries. When the opening request leaves that window, a short excerpt of its beginning and end stays in the project snapshot as historical context. Later instructions take precedence. Restate changes and important constraints explicitly.
+
 Search large model lists by name or ID. Threads excludes OpenRouter entries that explicitly lack text input or output, Responses or tools. Older entries can lack capability metadata. A `~` alias may change over time. Check the returned model on each receipt. A listing alone does not guarantee access.
+
+If the selected model or effort disappears or the queue pauses, you can choose another option on the same account. Confirm the unsent messages and reports separately in **模型设置**. Keep the agents, permissions and parallel limit unchanged. After saving, check pending work and click **继续队列**. A changed queue needs fresh confirmation. Previously submitted requests stay untouched and active members continue running.
 
 Each report has its own space in a batch. Reading beyond the excerpts by task key requires opting into full requirements and reports in **模型设置**. Switching accounts resets the sharing choices. After a failed summary, check the evidence and choose **重新汇总** to request another summary of that batch. This makes a new model request without dispatching the work again. A rate limit also requires **继续队列** to resume the queue.
 
 Look for task cards marked **待确认** before launching proposed work. A written plan alone creates no cards. A model can hold an individual text task for review even with automatic dispatch enabled. Select **逐项确认** to require approval every time.
 
 The service keeps tokens and OpenRouter keys in memory. After restart, sign in again with the original account or reenter the same OpenRouter key. Only subscription registration metadata, local account identifiers and work records persist. No uncertain request is replayed automatically. Review pending work before signing out.
+
+If login fails, check the named step. A time error calls for synchronizing the device clock. Only for identity checks, Threads can account for up to three minutes of local lag using the current OpenAI token response time. This never sets the system clock or extends an expired identity.
 
 The built-in path runs independently of CC Switch and Codex Desktop. Codex members still require a local App Server. The subscription adapter uses the [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) personal local flow. Catalog access and inference are separate. Provider eligibility, limits and charges vary. MITNC distribution eligibility is unconfirmed. There is no Desktop credential import or automatic account fallback.
 

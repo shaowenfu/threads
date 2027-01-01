@@ -1,6 +1,7 @@
 import {createHmac,randomUUID} from 'node:crypto'
 import {realpathSync} from 'node:fs'
 import {createThreadsOAuth, type ThreadsOAuthOptions} from '../../../packages/adapters/src/threads-oauth.ts'
+import {OAuthFailure,type LoginStage} from '../../../packages/adapters/src/threads-oidc.ts'
 import {CodexSubscriptionProvider, OpenRouterProvider} from '../../../packages/adapters/src/responses-provider.ts'
 import {
   assertActive, errorMessages, failure, ProviderError,
@@ -31,7 +32,17 @@ type Login = {
   link?: {path:string; url:string}
 }
 
+// Keep diagnostics useful without retaining a URL, provider error text,
+// authorization code, identity claim or any token value.
+const loginChecks: Record<LoginStage,string>={
+  callback:'授权回调',state:'本次登录标识',client:'应用注册编号',exchange:'授权响应',keys:'验证公钥',
+  signature:'身份签名',issuer:'签发方',audience:'应用身份',nonce:'本次登录凭据绑定',identity:'账号一致性',
+  time:'签发时间或有效期',grant:'授权格式',
+}
 function message(error: unknown) {
+  if (error instanceof OAuthFailure && error.code==='auth_invalid' && error.stage) {
+    return '登录未通过核对（'+loginChecks[error.stage]+'）。'+(error.stage==='time'?'请先同步设备时间。':'请重新授权。')
+  }
   if (error && typeof error === 'object' && 'code' in error) {
     if (error.code === 'auth_denied') return '本次登录未授权。'
     if (error.code === 'timeout') return '等待授权超时，请重新登录。'

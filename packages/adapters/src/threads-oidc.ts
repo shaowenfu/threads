@@ -15,11 +15,16 @@ export function digest(value: string) {
 export type AuthCode = 'auth_invalid' | 'auth_expired' | 'auth_rejected' | 'auth_denied' |
   'auth_busy' | 'cancelled' | 'timeout' | 'credential_store_error' | 'upstream_unavailable'
 
+export type LoginStage = 'callback' | 'state' | 'client' | 'exchange' | 'keys' | 'signature' |
+  'issuer' | 'audience' | 'nonce' | 'identity' | 'time' | 'grant'
+
 export class OAuthFailure extends Error {
   readonly code: AuthCode
-  constructor(code: AuthCode) {
+  readonly stage?: LoginStage
+  constructor(code: AuthCode, stage?: LoginStage) {
     super(code)
     this.code = code
+    this.stage = stage
   }
 }
 
@@ -47,6 +52,7 @@ function part(value: string) {
 // Never use a key, URL or algorithm supplied by an unverified token.
 export function verifyIdentity(token: unknown, keys: unknown, clientId: string, nonceHash: string,
   now: number, refreshing: boolean) {
+  let stage: LoginStage = 'signature'
   try {
     check(opaque(token))
     const parts = token.split('.')
@@ -69,17 +75,23 @@ export function verifyIdentity(token: unknown, keys: unknown, clientId: string, 
     check(verify('RSA-SHA256', Buffer.from(head + '.' + body), publicKey, part(sig)))
 
     const claims = decode(body)
+    stage = 'issuer'
+    check(claims.iss === issuer)
+    stage = 'audience'
     const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud]
-    check(claims.iss === issuer && audience.every(opaque) && audience.includes(clientId))
+    check(audience.every(opaque) && audience.includes(clientId))
     if (audience.length !== 1 || claims.azp !== undefined) check(claims.azp === clientId)
+    stage = 'nonce'
     if (!refreshing || claims.nonce !== undefined) check(opaque(claims.nonce) && digest(claims.nonce) === nonceHash)
+    stage = 'identity'
     check(opaque(claims.sub) && claims.sub.length <= 255)
+    stage = 'time'
     const {iat, exp, nbf} = claims
     check(typeof iat === 'number' && Number.isSafeInteger(iat) && iat > 0 && iat <= now / 1000 + 30)
     check(typeof exp === 'number' && Number.isSafeInteger(exp) && exp > now / 1000 && exp > iat)
     check(nbf === undefined || (typeof nbf === 'number' && Number.isSafeInteger(nbf) && nbf <= now / 1000))
     return digest(issuer + '\0' + claims.sub)
   } catch {
-    throw new OAuthFailure('auth_invalid')
+    throw new OAuthFailure('auth_invalid',stage)
   }
 }

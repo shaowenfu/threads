@@ -93,6 +93,9 @@ async function readJson(request: IncomingMessage, response: ServerResponse, limi
     }
     chunks.push(chunk)
   }
+  // A pipelined response can be destroyed before it owns the socket. Its
+  // remaining bytes must not turn a discarded request into an operation.
+  if (response.destroyed || !request.complete) throw new WorkbenchError(400, '请求已中断。')
   try {
     return JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(Buffer.concat(chunks, bytes)))
   } catch {
@@ -555,7 +558,17 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     return owner ? send(owner.rpc) : connectDesktop(socketPath,send)
   }
 
+  let stopping = false, httpClosed = false, handlers = 0
+  let flushTimer: NodeJS.Timeout | undefined
+  const responses = new Set<ServerResponse>()
   const server = createServer(async (request, response) => {
+    if (stopping) return response.writeHead(503, {Connection: 'close'}).end()
+    handlers++
+    responses.add(response)
+    response.once('close', () => {
+      responses.delete(response)
+      if (stopping && !responses.size) server.closeAllConnections()
+    })
     response.setHeader('Content-Security-Policy', contentPolicy)
     response.setHeader('X-Content-Type-Options', 'nosniff')
     response.setHeader('Referrer-Policy', 'no-referrer')
@@ -666,12 +679,25 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
       if (response.destroyed || response.headersSent) return
       if (error instanceof WorkbenchError) sendJson(response, error.status, {error: error.message})
       else sendJson(response, 500, {error: '工作台暂时无法处理此操作。'})
+    } finally {
+      handlers--
+      if (stopping || httpClosed) finishShutdown()
     }
   })
 
   const heartbeat = setInterval(() => notifySubscribers(': keepalive\n\n'), 20_000)
   heartbeat.unref()
-  server.once('close', () => {
+  // A disconnected client can leave an accepted operation awaiting its
+  // receipt. Keep the store open until both HTTP and those handlers drain.
+  function finishShutdown() {
+    if (handlers || closed) return
+    if (!httpClosed) {
+      // Bound the final write to a client that stopped reading. This timer
+      // never interrupts an operation still waiting for its receipt.
+      flushTimer ??= setTimeout(() => server.closeAllConnections(), 1000).unref()
+      return
+    }
+    clearTimeout(flushTimer)
     closed = true
     runtime.close()
     accounts?.close()
@@ -683,14 +709,26 @@ export function createWorkbenchServer(home = process.env.THREADS_HOME || join(ho
     clearInterval(activityMonitor)
     clearInterval(heartbeat)
     store.close()
+  }
+  server.once('close', () => {
+    httpClosed = true
+    finishShutdown()
   })
 
   return {
     server,
     antigravitySocketPath,
     close() {
-      for (const subscriber of subscribers) subscriber.end()
+      if (stopping) return
+      stopping = true
       server.close()
+      for (const subscriber of subscribers) subscriber.end()
+      subscribers.clear()
+      // Node's idle sweep misses preconnects and partially parsed requests.
+      // Finish complete requests before dropping any remaining sockets.
+      for (const response of responses) if (!response.req.complete) response.destroy()
+      if (!responses.size) server.closeAllConnections()
+      else finishShutdown()
     },
   }
 }

@@ -23,12 +23,15 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
   let started=false,closed=false,scheduled=false
   let revision=0
   const notify=()=>{revision++;changed()}
-  function available(cfg:LeadConfig) {
+  function selection(cfg:LeadConfig) {
     const account=accounts.state().accounts.find(a=>a.provider===cfg.provider && a.profileId===cfg.profileId)
     const model=account?.models.find(m=>m.id===cfg.model)
-    return account?.canInfer && account.status==='ready' && model &&
-      (cfg.effort==='default'||model.efforts?.includes(cfg.effort))?accounts.provider(cfg.provider,cfg.profileId):undefined
+    const ready=account?.canInfer && account.status==='ready'
+    const supported=model && (cfg.effort==='default'||model.efforts?.includes(cfg.effort))
+    return {modelMissing:!!ready && !supported,
+      provider:ready && supported?accounts.provider(cfg.provider,cfg.profileId):undefined}
   }
+  const available=(cfg:LeadConfig)=>selection(cfg).provider
   function check(project:string,p:Input) {
     const lead=data.get(project)
     if(!lead?.active || p.version!==lead.version) return conflict('请刷新主会话，确认项目、账号及设置后继续。')
@@ -114,7 +117,12 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
     if(p.type==='configure') {
       const cfg=readConfig(p.config)
       if(!available(cfg)) return conflict('请先授权，并从该账号的可用清单选择模型和推理等级。')
-      return data.transact(requestId,p,()=>data.configure(project,p,cfg))
+      return data.transact(requestId,p,()=>{
+        const old=p.queueStamp!==undefined && data.get(project)
+        const current=old?available(old):undefined
+        const canMove=!!old && (!current || !!data.pause(old.conversation) || !!quotaHold(old,current))
+        return data.configure(project,p,cfg,canMove)
+      })
     }
     const lead=check(project,p)
     // Existing review and CLI actions already own their transactions and
@@ -201,9 +209,10 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       if(!view) return
       const {lead,turns,...details}=view
       const task=active.get(project)
-      const provider=lead && available(lead)
+      const {provider,modelMissing}=lead?selection(lead):{}
       const hold=lead && (data.pause(lead.conversation)??quotaHold(lead,provider))
-      return {lead:lead?{...lead,connected:!!provider,hold}:null,coordination:{...details,
+      const queueChange=lead && (!provider || hold)?data.queueChange(lead):undefined
+      return {lead:lead?{...lead,connected:!!provider,modelMissing,hold,queueChange}:null,coordination:{...details,
         turns:turns.map(t=>t.id===task?.id?{...t,partial:task.partial,stopping:task.stop.signal.aborted}:t)}}
     },
     close() {

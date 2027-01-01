@@ -179,7 +179,7 @@ export function leadBar(root,project,earlier) {
     const pending=project.coordination.turns.filter(t=>t.status==='queued').length
     const count=project.coordination.orders.filter(t=>t.conversation===l.conversation && t.status==='suggested').length
     const held=l.hold || !l.connected
-    const note=held?(l.connected?'队列已暂停':'请重新连接原账号'):pending?pending+' 轮排队':count?count+' 项待确认':''
+    const note=l.modelMissing?'请重新选择模型或等级':held?(l.connected?'队列已暂停':'请重新连接原账号'):pending?pending+' 轮排队':count?count+' 项待确认':''
     bar.innerHTML=`${note?`<span class="lead-indicator" title="${html(l.hold||note)}">${html(note)}</span>`:''}
       ${held && l.connected?control('resume','继续队列'):''}${control('history',earlier?'本次对话':'全部历史')}${control('setup','模型设置')}`
   }

@@ -1,6 +1,7 @@
 const providers = {'codex-subscription':'ChatGPT 订阅',openrouter:'OpenRouter'}
 const agents = [['claude-cli','Claude Code'],['codex-cli','Codex CLI'],['agy-cli','Antigravity']]
 const efforts = {none:'无',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高',ultra:'超高',persistent:'持续'}
+const effortName = value => value==='default' ? '默认' : Object.hasOwn(efforts,value) ? efforts[value] : value
 let activeDialog
 
 async function request(path, signal, body) {
@@ -73,7 +74,15 @@ export function openLeadSetup({project,onSaved}) {
             <div><label for="lead-effort">推理等级</label><select id="lead-effort" name="effort"></select></div>
           </div>
           <p class="lead-model-alias" hidden>可变别名 <code></code> 由上游解析，实际模型以回执为准。</p>
+          <p class="lead-model-unavailable" role="status" hidden></p>
           <p id="lead-model-note">授权后可选择账号与模型。更换账号或服务会开启一段新的主对话上下文。</p>
+          <fieldset class="lead-queue-change" hidden>
+            <legend>保留未发送的队列</legend>
+            <p class="lead-queue-summary"></p>
+            <p>已发送的请求不会重试。保存后仍须点击「继续队列」。</p>
+            <p class="lead-queue-conflict" role="status" hidden>切换队列模型时，请保持成员、共享权限、执行策略和并行任务上限不变。</p>
+            <label class="lead-checkbox"><input type="checkbox" name="carryQueue">我同意未发送的队列使用新模型或推理等级</label>
+          </fieldset>
         </section>
         <section aria-labelledby="lead-work-title">
           <h3 id="lead-work-title">派单权限</h3>
@@ -104,7 +113,7 @@ export function openLeadSetup({project,onSaved}) {
     </form>`
   dialog.querySelector('.lead-project').textContent = project.name || ''
   const form = dialog.querySelector('form')
-  const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,shareDetails,consent} = form.elements
+  const {provider,profile,model,effort,policy,maxParallel,shareReports,shareMembers,shareDetails,consent,carryQueue} = form.elements
   const keyBox = dialog.querySelector('.lead-key')
   const keyField = keyBox.querySelector('input')
   const modelFilter = dialog.querySelector('.lead-model-filter')
@@ -112,14 +121,29 @@ export function openLeadSetup({project,onSaved}) {
   const searchStatus = modelFilter.querySelector('p')
   const aliasNote = dialog.querySelector('.lead-model-alias')
   const aliasId = aliasNote.querySelector('code')
+  const unavailable = dialog.querySelector('.lead-model-unavailable')
+  const queuePanel = dialog.querySelector('.lead-queue-change')
+  const queueSummary = queuePanel.querySelector('.lead-queue-summary')
+  const queueConflict = queuePanel.querySelector('.lead-queue-conflict')
   const status = dialog.querySelector('.lead-account-status')
   const errorBox = dialog.querySelector('.lead-error')
   const save = form.querySelector('[type=submit]')
-  const permissions = form.querySelectorAll('[name=policy],[name=maxParallel],input[type=checkbox]')
+  const permissions = [policy,maxParallel,shareReports,shareMembers,shareDetails,...form.querySelectorAll('[name=agent]')]
   const buttons = Object.fromEntries(Array.from(form.querySelectorAll('[data-account]'),button=>[button.dataset.account,button]))
   const owner = project.coordinator?.id ?? null
   const version = project.lead?.version ?? 0
   const lead = project.lead
+  const queueChange = lead?.queueChange
+  const oldEffort = lead?.effort ?? 'default'
+  const oldAgents = lead?.agents ?? []
+  if (queueChange) {
+    queueSummary.textContent = '原模型 '+lead.model+' · '+effortName(oldEffort)+'。未发送的用户消息 '+queueChange.users+
+      ' 条，未汇总事件 '+queueChange.reports+' 条。'
+    const unknown=project.coordination?.turns.filter(t=>t.conversation===lead.conversation && t.status==='unknown').length
+    const waiting=project.coordination?.orders.filter(o=>o.conversation===lead.conversation && o.status==='queued').length
+    if(unknown) queueSummary.textContent+='另有 '+unknown+' 轮历史请求结果不明，不会重发。'
+    if(waiting) queueSummary.textContent+='继续队列也会恢复 '+waiting+' 项待派任务的调度。'
+  }
   provider.value = Object.hasOwn(providers,lead?.provider) ? lead.provider : 'codex-subscription'
   policy.value = lead?.policy === 'auto' ? 'auto' : 'confirm'
   maxParallel.value = lead?.maxParallel ?? 2
@@ -129,12 +153,24 @@ export function openLeadSetup({project,onSaved}) {
   form.querySelectorAll('[name=agent]').forEach(input=>{input.checked = lead?.agents?.includes(input.value) ?? false})
   let selectedProfile = lead?.profileId ?? ''
   let selectedModel = lead?.model ?? ''
-  let selectedEffort = lead?.effort ?? 'default'
+  let selectedEffort = oldEffort
   let accounts = [], login, timer, pendingPopup, attempt
   let reading = false, busy = false, saving = false, closed = false, loadFailed = false, sequence = 0
   const stop = new AbortController()
   const isOpenRouter = () => provider.value==='openrouter'
   const selectedAccount = () => accounts.find(row=>row.provider===provider.value && row.profileId===selectedProfile)
+  const sameAccount = () => lead?.provider===provider.value && lead.profileId===selectedProfile
+  const changingQueue = () => Boolean(queueChange && sameAccount() && selectedModel &&
+    (selectedModel!==lead.model || selectedEffort!==oldEffort))
+  const selectedAgents = () => Array.from(form.querySelectorAll('[name=agent]:checked'),input=>input.value)
+
+  function changedPermissions() {
+    const activeAgents = selectedAgents()
+    return policy.value!==lead.policy || maxParallel.valueAsNumber!==lead.maxParallel ||
+      shareReports.checked!==Boolean(lead.shareReports) || shareMembers.checked!==Boolean(lead.shareMembers) ||
+      shareDetails.checked!==Boolean(lead.shareDetails) ||
+      activeAgents.length!==oldAgents.length || activeAgents.some(agent=>!oldAgents.includes(agent))
+  }
 
   function error(message = '') {
     errorBox.textContent = message
@@ -168,9 +204,30 @@ export function openLeadSetup({project,onSaved}) {
     aliasNote.hidden = !alias
     aliasId.textContent = alias
     const modelEfforts = [...new Set((modelInfo?.efforts ?? []).filter(value=>typeof value==='string' && value!=='default'))]
-    options(effort,[['default','默认'],...modelEfforts.map(value=>[value,Object.hasOwn(efforts,value)?efforts[value]:value])],
-      modelEfforts.includes(selectedEffort) ? selectedEffort : 'default')
-    effort.disabled = !modelEfforts.length || busy
+    const effortMissing = Boolean(modelInfo && selectedEffort!=='default' && !modelEfforts.includes(selectedEffort))
+    options(effort,[...(effortMissing?[['','选择推理等级']]:[]),['default','默认'],
+      ...modelEfforts.map(value=>[value,effortName(value)])],modelInfo?selectedEffort:'default')
+    effort.disabled = busy || !modelInfo || (!modelEfforts.length && !effortMissing)
+    let unavailableMessage = ''
+    if (sameAccount() && lead.model) {
+      const original = models.find(row=>row.id===lead.model)
+      if (selected?.canInfer && !original) unavailableMessage = '原模型 '+lead.model+' 已不在可用目录中，请手动选择模型。'
+      else if (original && oldEffort!=='default' && !original.efforts?.includes(oldEffort)) {
+        unavailableMessage = '原模型 '+lead.model+' 的推理等级「'+effortName(oldEffort)+'」已不可用，请手动选择等级。'
+      } else if (!selected?.canInfer && lead.modelMissing) {
+        unavailableMessage = '原模型 '+lead.model+' 或其推理等级已不可用，请检查账号的模型目录。'
+      }
+    }
+    const explainSelectedEffort = effortMissing &&
+      (!unavailableMessage || selectedModel!==lead?.model || selectedEffort!==oldEffort)
+    unavailable.textContent = [unavailableMessage,explainSelectedEffort ?
+      '所选模型不支持推理等级「'+effortName(selectedEffort)+'」，请手动选择等级。':''].filter(Boolean).join(' ')
+    unavailable.hidden = !unavailable.textContent
+    const queueSwitch = changingQueue()
+    const conflict = queueSwitch && changedPermissions()
+    queuePanel.hidden = !queueSwitch
+    queueConflict.hidden = !conflict
+    carryQueue.disabled = busy || conflict || !modelInfo || effortMissing
     buttons.add.textContent = isOpenRouter() ? '添加 OpenRouter 账号' : '登录 ChatGPT'
     buttons.add.disabled = busy || (!isOpenRouter() && login?.status==='pending')
     buttons.login.hidden = isOpenRouter() || !selected
@@ -184,13 +241,15 @@ export function openLeadSetup({project,onSaved}) {
     buttons.connect.disabled = busy || !keyField.value.trim()
     provider.disabled = busy
     permissions.forEach(input=>{input.disabled=saving})
+    consent.disabled = saving
     status.textContent = loadFailed ? '暂时无法读取账号，请刷新。' :
       !isOpenRouter() && login?.status==='pending' ? '请在登录窗口完成授权。这里会自动更新。' :
       selected?.status==='loading' ? '正在加载账号的模型…' :
       selected?.error || (!isOpenRouter() && login?.status==='error' && login.error) ||
       (reading && accounts.length===0 ? '正在读取已授权的账号…' :
         selected?.canInfer ? '账号已授权' : accountRows.length ? '选择账号后可查看模型。' : '先授权一个账号，再选择模型。')
-    save.disabled = busy || loadFailed || !modelInfo || !consent.checked
+    save.disabled = busy || loadFailed || !modelInfo || effortMissing || !consent.checked ||
+      (queueSwitch && (!carryQueue.checked || conflict))
     save.textContent = saving ? '正在保存…' : '保存设置'
   }
 
@@ -264,7 +323,7 @@ export function openLeadSetup({project,onSaved}) {
   }
 
   const resetSharing = () => {
-    shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = false
+    shareDetails.checked = shareMembers.checked = shareReports.checked = consent.checked = carryQueue.checked = false
   }
   provider.onchange = () => {
     selectedProfile = selectedModel = ''
@@ -286,15 +345,21 @@ export function openLeadSetup({project,onSaved}) {
   }
   model.onchange = () => {
     selectedModel = model.value
-    selectedEffort = 'default'
+    if (!queueChange || !sameAccount()) selectedEffort = 'default'
+    carryQueue.checked = false
     render()
   }
-  effort.onchange = () => {selectedEffort = effort.value}
+  effort.onchange = () => {
+    selectedEffort = effort.value
+    carryQueue.checked = false
+    render()
+  }
   modelSearch.oninput = render
   modelSearch.onkeydown = event => { if (event.key==='Enter') event.preventDefault() }
   consent.onchange = render
-  for(const control of permissions) if(control!==consent) control.addEventListener('change',()=>{
-    consent.checked=false
+  carryQueue.onchange = render
+  for (const control of permissions) control.addEventListener(control===maxParallel?'input':'change',()=>{
+    consent.checked = carryQueue.checked = false
     render()
   })
   keyField.oninput = render
@@ -318,11 +383,12 @@ export function openLeadSetup({project,onSaved}) {
   form.onsubmit = async event => {
     event.preventDefault()
     if (save.disabled) return
+    const queueStamp = changingQueue() ? {queueStamp:queueChange.stamp} : {}
     const config = {provider:provider.value,profileId:selectedProfile,model:selectedModel,effort:effort.value,
       policy:policy.value,maxParallel:maxParallel.valueAsNumber,
-      agents:Array.from(form.querySelectorAll('[name=agent]:checked'),input=>input.value),
+      agents:queueStamp.queueStamp ? oldAgents : selectedAgents(),
       shareReports:shareReports.checked,shareMembers:shareMembers.checked,shareDetails:shareDetails.checked}
-    const signature = JSON.stringify(config)
+    const signature = JSON.stringify({config,...queueStamp})
     if (attempt?.signature!==signature) attempt = {signature,requestId:crypto.randomUUID()}
     busy = saving = true
     error()
@@ -330,7 +396,7 @@ export function openLeadSetup({project,onSaved}) {
     let result
     try {
       result = await request('/api/lead',stop.signal,{type:'configure',requestId:attempt.requestId,
-        projectId:project.id,expectedOwner:owner,version,config,consent:true})
+        projectId:project.id,expectedOwner:owner,version,config,consent:true,...queueStamp})
     } catch (issue) {
       if (!closed) {
         busy = saving = false

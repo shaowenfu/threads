@@ -15,6 +15,7 @@ export type LeadConfig={
 }
 export type Lead=LeadConfig & {
   projectId:string;owner:string;version:number;conversation:string;active:boolean;local:boolean
+  assistantSince?:number
 }
 export type Input=Record<string,unknown>
 export type Tx=<T>(op:()=>T)=>T
@@ -47,6 +48,25 @@ function workspace(home:string) {
 
 const turnFields='id,seq,project_id AS projectId,conversation,origin,input,status,output,error,model,provider,created,updated'
 const alive="('queued','running')"
+
+// Keep both the opening goal and trailing constraints visible when an old
+// request leaves the history window. Bound JSON size even for escaped data.
+function requestExcerpt(row:Record<string,unknown>|undefined,budget:number) {
+  if(!row) return
+  const text=String(row.input),turn=String(row.id)
+  if(JSON.stringify(text).length<=budget) return {turn,excerpt:text}
+  const characters=Array.from(text)
+  let low=0,high=Math.min(budget,characters.length)
+  const crop=(size:number)=>characters.slice(0,Math.ceil(size/2)).join('')+'…[截断]…'+
+    characters.slice(characters.length-Math.floor(size/2)).join('')
+  while(low<high) {
+    const mid=Math.ceil((low+high)/2)
+    if(JSON.stringify(crop(mid)).length<=budget) low=mid
+    else high=mid-1
+  }
+  return {turn,excerpt:crop(low),truncated:true}
+}
+
 export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typeof projectBrief>) {
   const query=db.prepare(`SELECT s.*,m.mode FROM lead_settings s
     JOIN coordinators c ON c.project_id=s.project_id AND c.session_id=s.owner
@@ -60,6 +80,10 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
   }
   const orders=leadOrders(db,tx)
   const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
+  const completed=` FROM lead_turns WHERE project_id=? AND conversation=? AND seq<?
+    AND status='completed' AND origin=? ORDER BY seq`
+  const recent=db.prepare('SELECT id,seq,input,output,revision'+completed+' DESC LIMIT ?')
+  const earliest=db.prepare('SELECT id,input'+completed+' ASC LIMIT 1')
   const next=db.prepare('SELECT '+turnFields+" FROM lead_turns WHERE conversation=? AND status='queued' ORDER BY seq LIMIT 1")
   const running=db.prepare("SELECT 1 FROM lead_turns WHERE project_id=? AND status='running'")
   const pending=db.prepare(`SELECT count(*) AS n FROM lead_turns WHERE project_id=? AND status IN ${alive}`)
@@ -78,7 +102,23 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     return id
   }
 
-  function configure(project:string,p:Input,config:LeadConfig) {
+  // A model can disappear between two requests. Capture the exact unsent
+  // turns and receipt IDs the user is consenting to move, never their text.
+  // An existing batch can still grow while the settings dialog is open.
+  function queueChange(lead:Lead) {
+    if(running.get(lead.projectId)) return
+    const queued=db.prepare(`SELECT id,origin FROM lead_turns
+      WHERE project_id=? AND conversation=? AND status='queued' ORDER BY seq`).all(lead.projectId,lead.conversation)
+    const records=db.prepare(`SELECT i.event_id FROM lead_inbox i WHERE i.conversation=? AND i.kind<>'local' AND
+      (i.turn_id IS NULL OR i.turn_id IN (SELECT coalesce(r.source_id,t.id) FROM lead_turns t
+        LEFT JOIN lead_report_retries r ON r.turn_id=t.id
+        WHERE t.project_id=? AND t.conversation=? AND t.status='queued')) ORDER BY i.seq`)
+      .all(lead.conversation,lead.projectId,lead.conversation)
+    if(!queued.length && !records.length) return
+    const stamp=createHash('sha256').update(JSON.stringify([lead.conversation,lead.version,queued,records])).digest('hex')
+    return {stamp,users:queued.filter(t=>t.origin==='user').length,reports:records.length}
+  }
+  function configure(project:string,p:Input,config:LeadConfig,canMove=false) {
     const row=db.prepare('SELECT p.path,c.session_id FROM projects p LEFT JOIN coordinators c ON c.project_id=p.id WHERE p.id=?').get(project)
     if(!row) throw new WorkbenchError(404,'找不到项目。')
     const old=get(project)
@@ -93,11 +133,22 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     if((fresh && (busy(project) || old && orders.unreviewed(old))) || nativePending.get(project)) {
       return conflict('请先处理未结消息、派发和待验收的交付，再更换账号或启用创造模式。')
     }
-    if(!fresh && (backlog(project) || unclaimed.get(project)) &&
-      (old.model!==config.model || old.effort!==config.effort || old.shareReports!==config.shareReports ||
+    const pending=!fresh && !!(backlog(project) || unclaimed.get(project))
+    if(pending && (old.shareReports!==config.shareReports ||
        old.shareMembers!==config.shareMembers || old.shareDetails!==config.shareDetails || old.policy!==config.policy ||
-       JSON.stringify(old.agents)!==JSON.stringify(config.agents))) {
-      return conflict('请先结束当前协调轮次或撤回排队消息，再更换模型或授权。')
+       old.agents.length!==config.agents.length || old.agents.some(agent=>!config.agents.includes(agent)))) {
+      return conflict('主会话有未结消息，请先处理队列再更换授权。')
+    }
+    const move=pending && (old.model!==config.model || old.effort!==config.effort)
+    if(move || p.queueStamp!==undefined) {
+      if(!move || !canMove || typeof p.queueStamp!=='string' || config.maxParallel!==old.maxParallel ||
+        p.queueStamp!==queueChange(old)?.stamp) {
+        return conflict('请重新打开模型设置，核对队列和当前轮次。更换模型需要单独确认未发内容。')
+      }
+      // Saving the new selection must not itself send pending input. Keep
+      // any rate limit or uncertain-delivery warning until explicit resume.
+      db.prepare('INSERT OR IGNORE INTO lead_pauses VALUES (?,?,?)')
+        .run(project,old.conversation,'模型设置已更改，请核对未发送的内容后继续队列。')
     }
     if(!row.path) db.prepare('UPDATE projects SET path=? WHERE id=?').run(workspace(home),project)
     if(!row.session_id) db.prepare('INSERT INTO coordinators VALUES (?,?,?)').run(project,owner,'Threads Coordinator')
@@ -110,8 +161,14 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     const conversation=fresh?randomUUID():old.conversation
     if(!fresh && old.policy==='auto' && config.policy==='confirm') orders.confirmQueued(old)
     if(fresh) db.prepare('DELETE FROM lead_pauses WHERE project_id=?').run(project)
+    // Replies may quote a previous report or a privileged tool result.
+    // After a reduction in scope, retain the local timeline and the user's
+    // own requests, but don't replay old assistant text to the model.
+    const reduced=!fresh && (old.shareReports && !config.shareReports || old.shareMembers && !config.shareMembers ||
+      old.shareDetails && !config.shareDetails || old.agents.some(agent=>!config.agents.includes(agent)))
+    const assistantSince=fresh?undefined:reduced?version:old.assistantSince
     db.prepare('INSERT OR REPLACE INTO lead_settings VALUES (?,?,?,?,?,?)')
-      .run(project,owner,local?1:0,conversation,version,JSON.stringify(config))
+      .run(project,owner,local?1:0,conversation,version,JSON.stringify({...config,assistantSince}))
     brief.plans.set(project,'create',String(p.requestId))
     return {id:conversation,version}
   }
@@ -206,7 +263,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     })
   }
   return {
-    get,list,busy,orders,current,receive,enqueue,retryReports,configure,finish,
+    get,list,busy,orders,current,receive,enqueue,retryReports,configure,queueChange,finish,
     pause:(conversation:string)=>db.prepare('SELECT reason FROM lead_pauses WHERE conversation=?').get(conversation)?.reason as string|undefined,
     resume:(conversation:string)=>db.prepare('DELETE FROM lead_pauses WHERE conversation=?').run(conversation),
     transact(requestId:string,raw:Input,fn:()=>object) {
@@ -259,16 +316,16 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,brief:ReturnType<typ
     context(lead:Lead,row:LeadTurn) {
       // A burst of member summaries must not evict all user decisions. These
       // are prior completed turns in this account's conversation only.
-      const recent=db.prepare(`SELECT id,seq,input,output FROM lead_turns WHERE conversation=? AND seq<?
-        AND status='completed' AND origin=? ORDER BY seq DESC LIMIT ?`)
-      const users=recent.all(lead.conversation,row.seq,'user',8)
-      const summaries=recent.all(lead.conversation,row.seq,'reports',4)
+      const users=recent.all(lead.projectId,lead.conversation,row.seq,'user',8)
+      const summaries=recent.all(lead.projectId,lead.conversation,row.seq,'reports',4)
       const history=[...users,...summaries].sort((a,b)=>Number(a.seq)-Number(b.seq)).flatMap(item=>[
-          ...(item.input?[{role:'user' as const,text:String(item.input)}]:[]),{role:'assistant' as const,text:String(item.output)}])
+        ...(item.input?[{role:'user' as const,text:String(item.input)}]:[]),
+        ...(Number(item.revision)>=Number(lead.assistantSince??0)?[{role:'assistant' as const,text:String(item.output)}]:[])])
       const input=row.origin==='user'?{origin:'user' as const,text:row.input}:{origin:'reports' as const,reports:reports(lead,row.id)}
-      const lastRequest=users[0]
-      const focus=lastRequest?{turn:lastRequest.id,excerpt:String(lastRequest.input).slice(0,250)}:undefined
-      return {history,input,snapshot:{...orders.snapshot(lead),lastCompletedUserRequest:focus}}
+      const prior=users.at(-1)
+      const first=users.length===8 && prior?earliest.get(lead.projectId,lead.conversation,prior.seq,'user'):undefined
+      return {history,input,snapshot:{...orders.snapshot(lead),
+        firstCompletedUserRequest:requestExcerpt(first,1150),lastCompletedUserRequest:requestExcerpt(users[0],600)}}
     },
     view(projectId:string) {
       const lead=get(projectId)

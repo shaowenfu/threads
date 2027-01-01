@@ -879,7 +879,8 @@ function composer(el, id = '') {
     el.querySelector('textarea').value = sessionStorage.getItem(key) || ''
   }
   const area = el.querySelector('textarea')
-  area.placeholder = lead ? (!lead.connected?'原账号未连接，发送后将在本机排队…':'告诉 Coordinator 目标，或继续讨论正在进行的任务…') : main && coordinator ? coordinator.managed
+  area.placeholder = lead ? (lead.modelMissing?'请先更换模型或等级，消息将在本机排队…':!lead.connected?'原账号未连接，发送后将在本机排队…':
+    lead.hold?'队列暂停中，消息将在本机排队…':'告诉 Coordinator 目标，或继续讨论正在进行的任务…') : main && coordinator ? coordinator.managed
     ? '告诉 Coordinator 目标和验收条件，也可以请它分派子任务…'
     : '发给 Codex Desktop，输入 @ 指定本地子会话…'
     : main && !dest ? '记录想法或任务，输入 @ 指定子会话…'
