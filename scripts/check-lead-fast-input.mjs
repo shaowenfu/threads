@@ -1,107 +1,6 @@
-// Offline workbench UI test. Every API request, including message delivery, is intercepted.
 import assert from 'node:assert/strict'
-import {readFile} from 'node:fs/promises'
-import {after,before,test} from 'node:test'
-import {setTimeout as wait} from 'node:timers/promises'
-
-const {chromium}=await import(process.env.THREADS_UI_PLAYWRIGHT_MODULE||'playwright')
-const origin='http://localhost:43198'
-const vendors={
-  '/vendor/marked.js':new URL('marked.umd.js',import.meta.resolve('marked')),
-  '/vendor/purify.js':new URL('purify.min.js',import.meta.resolve('dompurify')),
-  '/vendor/highlight.js':new URL(import.meta.resolve('@highlightjs/cdn-assets/highlight.min.js')),
-  '/vendor/katex.js':new URL('katex.min.js',import.meta.resolve('katex')),
-}
-let browser
-before(async()=>{browser=await chromium.launch({executablePath:process.env.THREADS_UI_CHROMIUM})})
-after(()=>browser?.close())
-
-function example(id,title) {
-  return {id,name:title,environment:'Fixture',path:'/synthetic',mode:'create',
-    coordinator:{id:'owner-'+id,name:'Coordinator'},lead:{active:true,connected:true,version:1,
-      conversation:'lead-'+id,provider:'openrouter',model:'fixture/model',effort:'default',policy:'confirm',maxParallel:2},
-    coordination:{turns:[],orders:[],proposals:[],noticeIds:[]},brief:{seq:1,tasks:[],inbox:[]},messages:[],
-    threads:[{id:'worker-'+id,title:'合成成员 '+id,status:'open',provider:'claude-cli',sessionId:'session-'+id,
-      confirmed:true,model:'sonnet',effort:'medium',execution:'review',lifecycle:'working',lastDelivery:'running',createdAt:Date.now()}]}
-}
-
-async function fixture(t) {
-  const context=await browser.newContext({viewport:{width:1400,height:850}})
-  const page=await context.newPage()
-  page.setDefaultTimeout(7000)
-  const state={version:1,leadRevision:1,projects:[example('first','第一个项目'),example('second','第二个项目')]}
-  state.antigravityConnected=true
-  state.projects[0].threads.push({id:'desktop-first',title:'合成 Desktop 成员',status:'open',
-    provider:'antigravity',sessionId:'desktop-session',sessionStatus:'idle',createdAt:Date.now()})
-  const errors=[],unexpected=[],calls=[]
-  let stateGate
-  t.after(async()=>{
-    stateGate?.resolve()
-    for (const call of calls) call.reply(200)
-    await context.close()
-    assert.deepEqual(errors,[])
-    assert.deepEqual(unexpected,[])
-  })
-  page.on('pageerror',error=>errors.push(error.message))
-  await page.addInitScript(()=>{
-    const NativeEventSource=window.EventSource
-    window.EventSource=class extends NativeEventSource {
-      constructor(...args) {
-        super(...args)
-        window.fixtureRefresh=()=>this.onmessage?.(new MessageEvent('message',{data:'change'}))
-      }
-    }
-  })
-  await context.route('**/*',async route=>{
-    const url=new URL(route.request().url())
-    if(url.origin!==origin) {
-      unexpected.push(url.origin)
-      return route.abort()
-    }
-    if(url.pathname==='/api/state') {
-      if(stateGate) await stateGate.promise
-      return route.fulfill({json:state})
-    }
-    if(url.pathname==='/api/events') return route.fulfill({contentType:'text/event-stream',body:': fixture\n\n'})
-    if(['/api/lead','/api/action','/api/action/images'].includes(url.pathname) && route.request().method()==='POST') {
-      const gate=Promise.withResolvers()
-      const action=route.request().postDataJSON()
-      calls.push({action,path:url.pathname,reply:gate.resolve})
-      const code=await gate.promise
-      if (code==='network') return route.abort('failed')
-      return route.fulfill({status:code,json:code===200?{id:'accepted-'+action.requestId}:{error:'合成拒绝'}})
-    }
-    if(vendors[url.pathname]) return route.fulfill({contentType:'text/javascript',body:await readFile(vendors[url.pathname])})
-    const file=url.pathname==='/'?'index.html':url.pathname.slice(1)
-    if(!/^[-a-z]+\.(?:js|css|html|svg)$/u.test(file)) {
-      unexpected.push(url.pathname)
-      return route.abort()
-    }
-    const type={js:'text/javascript',css:'text/css',html:'text/html; charset=utf-8',svg:'image/svg+xml'}[file.split('.').at(-1)]
-    return route.fulfill({contentType:type,body:await readFile(new URL('../apps/web/src/'+file,import.meta.url))})
-  })
-  await page.goto(origin)
-  const primary=()=>page.getByRole('textbox',{name:'Coordinator 消息'})
-  const child=()=>page.getByRole('textbox',{name:'子会话消息'})
-  const note=area=>area.locator('..').locator('[data-outbox-note]')
-  const send=async(area,text)=>{await area.fill(text);await area.press('Enter')}
-  async function count(n) {
-    const end=Date.now()+4000
-    while(calls.length<n && Date.now()<end) await wait(10)
-    assert.equal(calls.length,n)
-  }
-  const holdRefresh=()=>{
-    stateGate=Promise.withResolvers()
-    return ()=>{stateGate.resolve();stateGate=undefined}
-  }
-  const refresh=async()=>{
-    state.version++
-    state.leadRevision++
-    await page.evaluate(()=>window.fixtureRefresh())
-  }
-  const openMember=()=>page.locator('#workers .thread-row[data-id="worker-first"]').click()
-  return {page,state,calls,primary,child,note,send,count,holdRefresh,refresh,openMember}
-}
+import {test} from 'node:test'
+import {fixture} from './lead-input-fixture.mjs'
 
 for (const cli of [false,true]) {
   test((cli?'CLI member':'self-hosted lead')+' accepts a second Enter during a delayed receipt and refresh',async t=>{
@@ -249,3 +148,118 @@ for (const cli of [false,true]) {
     assert.equal(cli?f.calls[1].action.sessionId:f.calls[1].action.version,cli?'replacement-session':2)
   })
 }
+
+test('a fast chain of corrections follows only the prior receipt, even before a refresh',async t=>{
+  const f=await fixture(t)
+  const area=f.primary()
+  const release=f.holdRefresh()
+  await f.send(area,'/in-your-own-words 我想先澄清需求。')
+  await f.count(1)
+  await f.send(area,'补充一，只做研究。')
+  await f.send(area,'补充二，先不改代码。')
+  await f.note(area).getByText(/2 条本机待发/u).waitFor()
+  for(let i=0;i<3;i++) {
+    await f.count(i+1)
+    assert.equal(f.calls[i].action.clarification,'in-your-own-words')
+    assert.equal(f.calls[i].action.clarifyFrom,i?'accepted-'+f.calls[i-1].action.requestId:undefined)
+    f.calls[i].reply(200)
+  }
+  await f.note(area).waitFor({state:'hidden'})
+  await f.send(area,'/reframe 我需要哪些术语？')
+  await f.count(4)
+  assert.equal(f.calls[3].action.clarification,'reframe')
+  assert.equal(f.calls[3].action.clarifyFrom,'accepted-'+f.calls[2].action.requestId)
+  release()
+})
+
+test('unsent and unknown drafts retain discussion-only mode after a binding change and reload',async t=>{
+  const f=await fixture(t)
+  const area=f.primary(),mode=f.page.locator('.draft-intent')
+  await mode.selectOption('in-your-own-words')
+  await f.send(area,'取回后请复述，不能执行。')
+  await f.count(1)
+  await mode.selectOption('reframe')
+  await area.fill('列出可能的概念。')
+  f.state.projects[0].lead.version++
+  await f.refresh()
+  const note=f.note(area)
+  await note.getByText(/1 条草稿待取回/u).waitFor()
+  f.calls[0].reply('network')
+  await note.getByText(/待核对/u).first().waitFor()
+  await f.page.reload()
+  await mode.selectOption('')
+  await note.getByRole('button',{name:'取回待核对原文'}).click()
+  assert.equal(await mode.inputValue(),'in-your-own-words')
+  assert.equal(await area.inputValue(),'取回后请复述，不能执行。')
+  await area.fill('')
+  await note.getByRole('button',{name:'取回草稿'}).click()
+  assert.equal(await mode.inputValue(),'reframe')
+  assert.equal(f.calls.length,1)
+  await area.press('Enter')
+  await f.count(2)
+  assert.equal(f.calls[1].action.clarification,'reframe')
+  assert.equal(f.calls[1].action.version,2)
+})
+
+test('a different tab cannot silently redirect corrections to a new discussion',async t=>{
+  const f=await fixture(t)
+  const area=f.primary()
+  const coordination=f.state.projects[0].coordination
+  coordination.clarification={id:'one',kind:'in-your-own-words',draft:'原来的描述',version:1,status:'completed'}
+  await f.refresh()
+  await f.page.locator('.draft-view').waitFor()
+  await area.fill('补充的内容。')
+  coordination.clarification={...coordination.clarification,id:'two',draft:'另一份描述'}
+  await f.refresh()
+  await f.page.getByText(/讨论稿已变化/u).first().waitFor()
+  await area.press('Enter')
+  await f.page.getByText('另一份描述').waitFor()
+  assert.equal(f.calls.length,0)
+  await f.page.getByRole('button',{name:'作为补充'}).click()
+  assert.equal(f.calls.length,0)
+  await area.press('Enter')
+  await f.count(1)
+  assert.equal(f.calls[0].action.clarification,'in-your-own-words')
+  assert.equal(f.calls[0].action.clarifyFrom,'two')
+})
+
+test('changing account does not expose another conversation’s unsent discussion or receipt',async t=>{
+  const f=await fixture(t)
+  const lead=f.state.projects[0].lead,prior=lead.conversation
+  const area=f.primary(),note=f.note(area),mode=f.page.locator('.draft-intent')
+  await mode.selectOption('reframe')
+  await f.send(area,'此前的术语题。')
+  await f.count(1)
+  f.calls[0].reply('network')
+  await note.getByText(/发送结果待核对/u).waitFor()
+  await area.fill('私人补充。')
+  lead.conversation='other-account'
+  await f.refresh()
+  await f.page.locator('#write [data-lead="other-account"]').waitFor()
+  for(const reload of [false,true]) {
+    if(reload) await f.page.reload()
+    assert.equal(await area.inputValue(),'')
+    assert.equal(await mode.inputValue(),'')
+    assert.equal(await note.isHidden(),true)
+  }
+  lead.conversation=prior
+  await f.refresh()
+  await note.getByText(/发送结果待核对/u).waitFor()
+  assert.equal(await area.inputValue(),'私人补充。')
+  assert.equal(await mode.inputValue(),'reframe')
+  assert.equal(f.calls.length,1)
+})
+
+test('a pre-upgrade outbox with no original recipient can be viewed but never posted',async t=>{
+  const f=await fixture(t)
+  await f.page.evaluate(()=>sessionStorage.setItem('draft:first:outbox:lead',JSON.stringify({
+    items:[{text:'这是升级前的待核对内容。',status:'sending'}],
+  })))
+  await f.page.reload()
+  await f.note(f.primary()).getByRole('button',{name:'核对旧版草稿'}).click()
+  await f.page.getByText('这是升级前的待核对内容。').waitFor()
+  await f.page.getByRole('button',{name:'已核对，移出待取回'}).click()
+  await f.note(f.primary()).waitFor({state:'hidden'})
+  assert.equal(await f.primary().inputValue(),'')
+  assert.equal(f.calls.length,0)
+})

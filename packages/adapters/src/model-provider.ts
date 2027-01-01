@@ -58,6 +58,7 @@ export const errorMessages={
   cancelled:'已停止本轮，不再处理未执行的工具请求。',
   delivery_unknown:'模型请求的结果待核对，未自动重发。',
   budget_exhausted:'本轮已到执行上限，请先查看已完成的派发。',
+  invalid_clarification:'未收到完整的复述或 8 至 12 个不同的术语。请补充说明或重新提问，本轮没有派发任务。',
   invalid_tool:'未执行无效或未经授权的工具请求。',
 } as const
 export type FailureCode=keyof typeof errorMessages

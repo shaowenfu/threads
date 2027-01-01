@@ -4,6 +4,8 @@ import {mkdirSync,mkdtempSync,realpathSync} from 'node:fs'
 import {join} from 'node:path'
 import {cliAgentIds,type AgentId} from '../../../packages/coordinator/src/commands.ts'
 import {residentAlias,readResidents,residentPermissions,sameGrant,type ResidentGrant} from './lead-residents.ts'
+import {projectClarifications} from './lead-clarifications.ts'
+import type {Clarification} from '../../../packages/coordinator/src/clarification.ts'
 import type {ExchangeTrace} from '../../../packages/coordinator/src/index.ts'
 import {errorMessages,validModelId,type ModelFailure,type ProviderId} from '../../../packages/adapters/src/model-provider.ts'
 import {WorkbenchError,readId,readText} from './workbench-store.ts'
@@ -87,13 +89,15 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     return {shareDetails:false,...JSON.parse(String(row.config)),projectId,owner:String(row.owner),version:Number(row.version),
       local:!!row.local,conversation:String(row.conversation),active:row.role==='member',handoff:control.describe(projectId)}
   }
+  const clarifications=projectClarifications(db,post)
   const work=projectWork(db,queueChange)
   const guides=projectGuides(db)
   const orders=leadOrders(db,tx,guides)
   const grants=residentPermissions(db)
   const turnById=db.prepare('SELECT '+turnFields+' FROM lead_turns WHERE id=?')
   const completed=` FROM lead_turns WHERE project_id=? AND conversation=? AND seq<?
-    AND status='completed' AND origin=? ORDER BY seq`
+    AND status='completed' AND origin=?
+    AND NOT EXISTS(SELECT 1 FROM lead_clarifications c WHERE c.turn_id=lead_turns.id) ORDER BY seq`
   const recent=db.prepare('SELECT id,seq,input,output,revision'+completed+' DESC LIMIT ?')
   const earliest=db.prepare('SELECT id,input'+completed+' ASC LIMIT 1')
   const next=db.prepare('SELECT '+turnFields+" FROM lead_turns WHERE conversation=? AND status='queued' ORDER BY seq LIMIT 1")
@@ -146,6 +150,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       return conflict('此主会话仍绑定其他项目，无法使用。')
     }
     const fresh=!old || old.provider!==config.provider || old.profileId!==config.profileId
+    if(fresh && old && clarifications.open(old)) return conflict('请先结束需求讨论，再更换账号。')
     grants.check(project,config)
     const removed=(old?.residents??[]).filter(g=>!config.residents?.some(r=>sameGrant(g,r)))
     if((fresh && (busy(project) || old && orders.unreviewed(old))) || nativePending.get(project)) {
@@ -249,7 +254,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     }
     boundary.run(lead.projectId,lead.conversation)
   }
-  function enqueue(lead:Lead,text:string) {
+  function post(lead:Lead,text:string) {
     reserve(lead)
     return {id:record(lead,'user',readText(text,'消息',32000))}
   }
@@ -260,7 +265,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     const committed=!!db.prepare('SELECT 1 FROM lead_effects WHERE turn_id=?').get(previous.id)
     if(committed!==reviewOnly) return conflict(committed?'本轮已有派单或建议，请只读核对，避免重复派发。':'本轮没有已保存的操作。')
     if(!committed) {
-      const {id}=enqueue(lead,previous.input)
+      const {id}=clarifications.retry(lead,previous.id,previous.input)
       linkRetry.run(id,previous.id,previous.id)
       return {id}
     }
@@ -326,17 +331,18 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       (SELECT previous_id FROM lead_report_retries WHERE turn_id=lead_turns.id) AS retryOf,
       (SELECT turn_id FROM lead_report_retries WHERE previous_id=lead_turns.id) AS retriedBy
       FROM lead_turns WHERE project_id=? ORDER BY seq`).all(project) as LeadTurn[]
-    return entries.map(row=>({...row,error:row.error?JSON.parse(row.error) as ModelFailure:null,
+    return entries.map(row=>({...row,...clarifications.fields(row.id),error:row.error?JSON.parse(row.error) as ModelFailure:null,
       traces:traces.all(row.id).map(t=>JSON.parse(String(t.trace)) as ExchangeTrace),
       events:row.origin==='reports'?events(row.id):[]}))
   }
-  function finish(id:string,result:{text:string;model:string}|{error:ModelFailure},pause=false) {
+  function finish(id:string,result:{text:string;model:string;clarification?:Clarification}|{error:ModelFailure},pause=false) {
     return tx(()=>{
       const e='error' in result?result.error:null
       const state=!e?'completed':e.code==='cancelled'?'cancelled':e.code==='delivery_unknown'?'unknown':'failed'
       const {changes}=db.prepare(`UPDATE lead_turns SET status=?,output=?,model=coalesce(?,model),error=?,updated=?
         WHERE id=? AND status='running'`).run(state,'text' in result?result.text:null,'model' in result?result.model:null,
           e?JSON.stringify(e):null,Date.now(),id)
+      if(changes && 'clarification' in result && result.clarification) clarifications.save(id,result.clarification)
       if(changes && pause && e) {
         db.prepare('INSERT OR REPLACE INTO lead_pauses SELECT project_id,conversation,? FROM lead_turns WHERE id=?').run(e.message,id)
       }
@@ -345,7 +351,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     })
   }
   return {
-    get,list,busy,orders,guides,current,receive,enqueue,retryUser,retryReports,configure,queueChange,finish,detachResident:grants.detach,
+    get,list,busy,orders,guides,current,receive,clarifications,retryUser,retryReports,configure,queueChange,finish,detachResident:grants.detach,
     control,work,
     checkDelivery(lead:Lead,p:Input) {
       const row=orders.expecting(lead,readId(p.id,'任务编号'))
@@ -361,6 +367,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
     handoff(project:string,p:Input,proof?:IdleProof) {
       const lead=get(project)
       if(!lead) return conflict('当前项目没有可交接的原会话。')
+      if(clarifications.open(lead)) return conflict('请先结束需求讨论，再交接主会话。')
       return control.transfer(lead,p,proof,grants.detach)
     },
     probe(input:unknown) {
@@ -423,6 +430,8 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
         WHERE lead_calls.turn_id=excluded.turn_id`).run(value.requestId,id,JSON.stringify(value))
     },
     context(lead:Lead,row:LeadTurn) {
+      const draft=clarifications.context(row.id)
+      if(draft) return {history:[],snapshot:null,input:{origin:'user' as const,text:draft.draft,clarification:draft.kind}}
       // A burst of member summaries must not evict all user decisions. These
       // are prior completed turns in this account's conversation only.
       const users=recent.all(lead.projectId,lead.conversation,row.seq,'user',8)
@@ -445,7 +454,7 @@ export function leadStore(db:DatabaseSync,tx:Tx,home:string,createThread:(projec
       const items=orders.view(projectId,lead)
       const unbatched=lead?Number(db.prepare(`SELECT count(*) AS n FROM lead_inbox WHERE project_id=?
         AND conversation=? AND turn_id IS NULL AND kind<>'local'`).get(lead.projectId,lead.conversation)?.n):0
-      const details=lead?{unbatched,guide:guides.current(lead),guideHistory:guides.history(lead),projectPause:work.review(lead),
+      const details=lead?{unbatched,clarification:clarifications.open(lead),guide:guides.current(lead),guideHistory:guides.history(lead),projectPause:work.review(lead),
         work:workProgress(items.filter(o=>o.conversation===lead.conversation),guides.current(lead).version)}:{}
       return {lead,turns,...details,orders:items,proposals:orders.proposals(projectId),noticeIds}
     },

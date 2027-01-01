@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto'
 import {ProviderError,assertActive,failure,type ModelProvider,type ModelMessage,type ModelFailure,
   type Completed,type Usage} from '../../adapters/src/model-provider.ts'
+import {clarificationInstructions,clarificationText,parseClarification,type ClarificationKind,type Clarification} from './clarification.ts'
 import {coordinatorTools,parseCommand,type AgentId,type Command} from './commands.ts'
 
 export type ToolBatch={id:string;command:Command}[]
@@ -12,7 +13,7 @@ export type Turn={
   mode?:'create'|'work'
   provider:ModelProvider;profileId:string;conversationId:string;model:string;effort?:string
   history:{role:'user'|'assistant';text:string}[];snapshot:unknown;agents?:AgentId[]
-  input:{origin:'user';text:string}|{origin:'reports';reports:unknown[]}
+  input:{origin:'user';text:string;clarification?:ClarificationKind}|{origin:'reports';reports:unknown[]}
   signal:AbortSignal
   // Register the outbound request before sending. Only a *completed* model
   // response may pass this batch into the caller's one SQLite transaction.
@@ -89,6 +90,7 @@ function reportText(reports:unknown[]) {
 }
 
 export function turnMessages(turn:Turn):ModelMessage[] {
+  if(turn.input.origin==='user' && turn.input.clarification) return [{type:'text',role:'user',text:turn.input.text}]
   const messages:ModelMessage[]=[]
   const recent=turn.history.slice(-20)
   // Give each decision a minimum allocation first. Otherwise four lengthy
@@ -110,11 +112,12 @@ export function turnMessages(turn:Turn):ModelMessage[] {
   return messages
 }
 
-export async function coordinate(turn:Turn):Promise<{text:string;model:string}|{error:ModelFailure}> {
+export async function coordinate(turn:Turn):Promise<{text:string;model:string;clarification?:Clarification}|{error:ModelFailure}> {
+  const clarify=turn.input.origin==='user'?turn.input.clarification:undefined
   const readOnly=turn.input.origin==='reports'
   const mode=turn.mode==='work'?'\n持续工作模式。优先检查固定要求、work 和对应回执。先做依赖拆解，能独立执行且获准的步骤一次安排，保留关键验收点。汇报时点明本轮变化、当前阻碍、下一步能否自动推进。未知结果先核对原派发。':
     '\n创造模式。先回应当前想法，主动辨别讨论和执行要求。取得已授权任务的编号后继续交流，不等待成员。'
-  const tools=coordinatorTools(readOnly,turn.agents)
+  const tools=clarify?[]:coordinatorTools(readOnly,turn.agents)
   const seen=new Set<string>()
   let trace:ExchangeTrace|undefined
   let extraSize=0
@@ -132,7 +135,7 @@ export async function coordinate(turn:Turn):Promise<{text:string;model:string}|{
       for await (const event of turn.provider.streamTurn({
         profileId:turn.profileId,model:turn.model,effort:turn.effort,requestId,conversationId:turn.conversationId,
         signal:turn.signal,messages,tools:step<5?tools:[],
-        instructions:instructions+mode+(readOnly?'\n当前是成员报告。只归纳证据，必要时只读查询，不代成员提出新要求。':'')+
+        instructions:clarify?clarificationInstructions(clarify):instructions+mode+(readOnly?'\n当前是成员报告。只归纳证据，必要时只读查询，不代成员提出新要求。':'')+
           (step===5?'\n停止调用工具，总结已确认的结果。':'')
       })) {
         assertActive(turn.signal)
@@ -144,7 +147,7 @@ export async function coordinate(turn:Turn):Promise<{text:string;model:string}|{
         if(event.type==='text_delta') {
           partial+=event.text
           if(partial.length>64000) throw new ProviderError('budget_exhausted')
-          turn.publish?.(partial)
+          if(!clarify) turn.publish?.(partial)
         }
         if(event.type==='completed') completed=event
       }
@@ -154,6 +157,12 @@ export async function coordinate(turn:Turn):Promise<{text:string;model:string}|{
       Object.assign(trace,{model:actualModel,finishedAt:Date.now(),responseId,usage,serviceRequestId:completed.requestId,
         tools:toolCalls.map(({name,callId})=>({name,callId}))})
       turn.trace({...trace})
+      if(clarify) {
+        if(toolCalls.length) throw new ProviderError('invalid_tool')
+        if(text.length>64000) throw new ProviderError('budget_exhausted')
+        const clarification=parseClarification(clarify,text)
+        return {text:clarificationText(clarification),model:actualModel,clarification}
+      }
       if(!toolCalls.length) {
         if(!text.trim() || text.length>64000) throw new ProviderError('incomplete_response')
         return {text,model:actualModel}

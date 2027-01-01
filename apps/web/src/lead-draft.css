@@ -1,0 +1,71 @@
+/* Keep the mode and microphone visible while long model names contract. */
+#write .composer[data-lead]:not([data-lead=""]) {container-type:inline-size}
+#write .draft-intent {
+  font:inherit;font-size:12px;line-height:1.45;color:var(--low);background:var(--paper);
+  border:1px solid var(--edge);padding:4px 5px;border-radius:8px;cursor:pointer;flex:none;
+  margin-inline:4px auto;max-width:108px;min-width:0;height:29px
+}
+#write .draft-intent.discussing {color:var(--accent);background:var(--chosen);border-color:transparent}
+#write .draft-intent option {color:var(--ink);background:var(--paper)}
+#write .draft-intent:focus-visible,.dictate:focus-visible,.draft-banner button:focus-visible,
+.draft-actions button:focus-visible {outline:2px solid var(--accent);outline-offset:1px}
+#write .dictate {color:var(--low);width:31px;height:31px;flex:none;margin-left:3px}
+#write .dictate + .send {margin-left:2px}
+#write .dictate[aria-pressed=true] {color:var(--brief-alert);background:var(--brief-alert-bg)}
+#write [data-clarifying] .send {background:var(--accent)}
+#write [data-clarifying] .send:disabled {opacity:.45}
+#write .draft-banner,.voice-draft {font-size:12px;line-height:1.6;margin-bottom:5px;color:var(--low)}
+#write .draft-banner,.voice-draft>div,.draft-actions {display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap}
+#write .draft-banner label {display:inline-flex;align-items:center;gap:4px;color:var(--low);cursor:pointer}
+#write .draft-banner input,.draft-answer .draft-concepts input[type=checkbox] {
+  accent-color:var(--blue);margin:0;flex:none;width:14px;height:14px
+}
+#write .draft-hint,.voice-draft span {flex:1 1 130px;min-width:90px}
+.draft-banner button,.voice-draft button,.draft-actions button {font-size:12px;line-height:1.65;padding:3px 6px;color:var(--accent)}
+#write .voice-draft {border-radius:9px;background:var(--soft);padding:6px 9px}
+#write .voice-draft p {max-height:90px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:14px;color:var(--ink)}
+#write .voice-draft[data-phase=error] span {color:var(--brief-alert)}
+#write .voice-draft[data-phase=listening] span::before {
+  content:'';width:7px;height:7px;margin-right:6px;border-radius:50%;display:inline-block;background:var(--green)
+}
+#write :is(.draft-banner,.voice-draft)[hidden],#write :is(.draft-banner,.voice-draft) [hidden] {display:none}
+
+.draft-answer {max-width:100%;overflow-wrap:anywhere;color:var(--ink);font-size:14px;line-height:1.65}
+.draft-answer header {display:flex;align-items:center;gap:10px;font-weight:630;margin:0 0 7px}
+.draft-answer header span {font-size:12px;color:var(--low);border-radius:6px;padding:1px 6px;background:var(--soft);font-weight:450}
+.draft-answer dl {display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 18px;margin:0}
+.draft-answer dt {color:var(--low)}
+.draft-answer dd {white-space:pre-wrap;margin:0}
+.draft-answer .draft-concepts {display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(min(100%,298px),1fr))}
+.draft-concepts>label,.draft-concepts>div {
+  display:flex;align-items:baseline;gap:7px;padding:9px 11px;
+  border:1px solid var(--edge);border-radius:10px;min-width:0;font-size:13px
+}
+.draft-concepts>label {cursor:pointer}
+.draft-concepts>label:hover {border-color:var(--accent)}
+.draft-concepts>label:has(:checked) {border-color:var(--accent);background:color-mix(in srgb,var(--chosen) 60%,var(--paper))}
+.draft-concepts>label:focus-within {outline:2px solid var(--accent);outline-offset:1px}
+.draft-answer .draft-concepts p {margin:3px 0 0;white-space:pre-wrap}
+.draft-concepts strong {font-weight:640;font-size:14px}
+.draft-concepts .concept-difference {color:var(--low)}
+.draft-actions {margin-top:11px}
+.draft-actions span {font-size:12px;color:var(--low)}
+.draft-actions button {color:var(--low);padding:4px 9px;border:1px solid var(--edge)}
+.draft-actions button.draft-primary,.draft-actions button.draft-primary:hover {background:var(--blue);color:white;border-color:transparent}
+.draft-actions button.draft-primary:hover:enabled {filter:brightness(1.08)}
+.draft-actions button:disabled {opacity:.48}
+.draft-original {padding:0 20px 18px;white-space:pre-wrap;overflow:auto;max-height:65vh;overflow-wrap:anywhere}
+#dialog-form textarea.final-brief {min-height:175px;max-height:42vh}
+@container (max-width: 435px) {
+  #write .tools .rule, #write .tools .mode.bound>svg, #write .tools .send.queue>svg {display:none}
+  #write .tools .mode.bound {padding-inline:5px}
+  #write .draft-intent {margin-inline:1px auto;padding-inline:3px}
+  #write .dictate {margin-left:0;width:27px}
+  #write .draft-banner {gap:2px 4px}
+  #write .draft-hint {flex-basis:100%}
+}
+@media(max-width:560px) {
+  .draft-answer dl {display:block}
+  .draft-answer dd {margin-bottom:7px}
+  .draft-answer dt {font-size:12px}
+}

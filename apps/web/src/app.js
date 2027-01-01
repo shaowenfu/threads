@@ -302,6 +302,7 @@ function render() {
   project = state.projects.find(p => p.id === projectId) || state.projects[0]
   app.classList.toggle('no-project', !project)
   if (!project) {
+    leadUI?.draft.detach()
     active = projectId = threadId = target = null
     sessionStorage.removeItem('project')
     sessionStorage.removeItem('thread')
@@ -741,7 +742,8 @@ function feedEntry(m, childId) {
       ${sent && m.error ? `<p class="delivery-error">${esc(m.error)}</p>` : ''}
     </article>`
     const bubble = template.content.querySelector('.rich-message')
-    if (m.batchReply) renderBatchReply(bubble, m.batchReply)
+    if (m.detail?.clarification?.answer) bubble.append(leadUI.draft.answer(m))
+    else if (m.batchReply) renderBatchReply(bubble, m.batchReply)
     else if (m.batchReport) {
       bubble.innerHTML = `<button type="button" class="batch-report" data-action="brief-task" data-id="${esc(m.taskId)}">${icon('board')}查看交付与验收</button>`
     } else bubble.append(renderMessage(m))
@@ -929,6 +931,7 @@ function composer(el, id = '') {
     el.innerHTML = `
       <form class="composer" data-thread="${id}">
         <div class="target"></div>
+        ${lead ? leadUI.draft.banner : ''}
         ${main ? '' : '<div class="draft-images"></div>'}
         <textarea rows="2" maxlength="32000" aria-label="${main ? 'Coordinator 消息' : '子会话消息'}"></textarea>
         ${setupDraft ? '<p class="setup-draft-status" id="setup-draft-status">草稿保存在此标签页。设置后可手动发送。</p>' : ''}
@@ -941,6 +944,7 @@ function composer(el, id = '') {
             : managed ? `<button type="button" class="mode" data-action="cli-settings" aria-label="设置成员模型" aria-haspopup="dialog"></button>
                <button type="button" class="send-option member-stop" data-action="stop-member" hidden>停止</button>`
             : `<button type="button" class="mode" data-action="thread-sessions" data-id="${esc(id)}" aria-haspopup="dialog"></button>`}
+          ${lead ? leadUI.draft.tools : ''}
           ${coordinator ? `<button class="send-option steer" type="submit" value="steer" title="立即补充到 Codex 当前轮 · Ctrl + Enter">插话</button>
             <button class="send-option explicit-queue" type="submit" value="queue" title="按序排队，等当前轮结束再发送">排队</button>` : ''}
           <button ${setupDraft ? 'hidden' : ''} class="send${lead || coordinator || sessionId ? ' queue' : ''}" type="submit" value="queue">${lead || coordinator || sessionId ? '<span>排队</span>' : ''}${icon('arrow')}</button>
@@ -999,6 +1003,8 @@ function composer(el, id = '') {
   send.setAttribute('aria-label', lead ? '发送给 Coordinator' : coordinator ? (automatic ? '发送给 ' : '排队发给 ') + coordinatorLabel
     : managed ? '直接发给 ' + providerName : sessionId ? '排队发给 ' + providerName : '保存消息')
   updateSendButton(area)
+  if (main) leadUI?.draft.compose(form,project,{update:updateComposer,updateSend:updateSendButton,
+    escape:esc,dialog,notify,send:leadAction},textOutboxes.get(form.dataset.outbox)?.draft)
   if (setupDraft) return
   const mode = form.querySelector('.mode')
   if (main) mode.dataset.action = handoff?.role==='coordinator' ? 'coordinator-handoff'
@@ -1019,29 +1025,37 @@ function updateSendButton(area) {
   const {draft, coordinator, externalSession: sessionId, externalProvider: provider, thread} = form.dataset
   const status = sessionId ? childConnection(project.threads.find(t => t.id === thread)) : null
   const send = form.querySelector('.send')
-  send.disabled = form.hasAttribute('data-setup-draft') || (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
+  send.disabled = form.hasAttribute('data-listening') || form.hasAttribute('data-setup-draft') || (!area.value.trim() && !draftImages.get(draft)?.length) || sendingDrafts.has(draft)
   form.querySelectorAll('.send-option[type=submit]').forEach(button => {button.disabled = send.disabled})
   send.title = form.dataset.lead ? 'Enter 发送，忙时按顺序排队。Shift + Enter 换行' : isCli({provider}) ? '直接对话，忙时按序排队。设置在下一轮生效。' : status?.online === false ? `${childProviders[provider]} 恢复并空闲后自动发送，可撤回`
     : send.value === 'auto' ? 'Enter 优先插话，当前轮无法接收时排队。Ctrl + Enter 只插话，Shift + Enter 换行'
       : coordinator || sessionId ? 'Enter 排队发送，Shift + Enter 换行' : 'Enter 保存，Shift + Enter 换行'
 }
 function updateComposer(area) {
+  leadUI?.draft.changed(area.form)
   updateSendButton(area)
   const {draft,outbox:key,binding} = area.form.dataset
   if (area.value) sessionStorage.setItem(draft,area.value)
   else sessionStorage.removeItem(draft)
   const outbox = textOutboxes.get(key)
   if (outbox) {
-    outbox.draft = area.value ? {draft,binding,text:area.value} : null
+    outbox.draft = area.value ? {draft,binding,text:area.value,...draftProtection(area.form)} : null
     saveTextOutbox(outbox)
   }
+}
+
+// Keep the discussion intent attached to the text, even across a lost
+// response or a change of model. Never restore it as a dispatch request.
+function draftProtection(form) {
+  return form.dataset.lead ? leadUI.draft.intent(form) : {}
 }
 
 function saveTextOutbox(outbox) {
   if (textOutboxes.get(outbox.key)!==outbox) return
   // Reloading is never an instruction to send. Even an in-flight send can
   // have committed before its response was lost.
-  const items = outbox.items.map(({text,status})=>({text,status}))
+  const items = outbox.items.map(({text,status,clarification,clarifyFrom,replaceDraft,unbound})=>
+    ({text,status,clarification,clarifyFrom,replaceDraft,unbound}))
   try {
     if (items.length || outbox.draft) sessionStorage.setItem(outbox.key,JSON.stringify({items,draft:outbox.draft}))
     else sessionStorage.removeItem(outbox.key)
@@ -1060,12 +1074,23 @@ function showTextOutbox(form, outbox) {
   const saved = outbox.items.find(item=>item.status==='draft' || item.status==='unknown')
   recovery.hidden = !saved
   button.textContent = saved?.status==='unknown'?'取回待核对原文':'取回草稿'
+  if (saved?.unbound) button.textContent='核对旧版草稿'
   button.onclick = () => {
     if (!saved) return
+    if (saved.unbound) {
+      dialog('旧版草稿','<p>无法核实原账号或发送结果。请在原会话核对，需要时手动复制。</p><div class="draft-original">'+
+        esc(saved.text)+'</div>','已核对，移出待取回',()=>{
+          outbox.items.splice(outbox.items.indexOf(saved),1)
+          saveTextOutbox(outbox)
+          showTextOutbox(form,outbox)
+        })
+      return
+    }
     const area = form.querySelector('textarea')
-    if (area.value) outbox.items.push({text:area.value,status:'draft'})
+    if (area.value) outbox.items.push({text:area.value,status:'draft',...draftProtection(form)})
     outbox.items.splice(outbox.items.indexOf(saved),1)
     area.value = saved.text
+    if (form.dataset.lead) leadUI.draft.restore(form,saved)
     updateComposer(area)
     showTextOutbox(form,outbox)
     area.focus()
@@ -1074,12 +1099,28 @@ function showTextOutbox(form, outbox) {
 }
 
 function bindTextOutbox(form, lead, thread) {
-  const key = draftKey('outbox:'+(thread?.id ?? 'lead'))
+  // An account change starts a fresh model conversation. Keep recoverable
+  // text in the original conversation's tab, including unacknowledged sends.
+  const key = draftKey('outbox:'+(thread?.id ?? 'lead:'+lead.conversation))
   let outbox = textOutboxes.get(key)
   if (!outbox) {
     let saved = {}
-    try { saved = JSON.parse(sessionStorage.getItem(key)) || {} } catch { /* Ignore invalid saved state. */ }
-    const items = (saved.items || []).map(({text,status})=>({text,status:status==='sending' || status==='unknown'?'unknown':'draft'}))
+    try {
+      saved = JSON.parse(sessionStorage.getItem(key)) || {}
+      // Before discussion mode, pre-upgrade pending sends used a project
+      // key. They have no proven recipient. Never forward them on reload.
+      const legacyKey = lead && draftKey('outbox:lead')
+      const legacy = legacyKey && JSON.parse(sessionStorage.getItem(legacyKey))
+      if (legacy) {
+        const prior = JSON.parse(legacy.draft?.binding || '[]')[1]
+        if (prior===lead.conversation && !saved.draft) saved.draft=legacy.draft
+        saved.items=[...(saved.items || []),...(legacy.items || []).map(item=>({...item,unbound:true}))]
+        sessionStorage.setItem(key,JSON.stringify(saved))
+        sessionStorage.removeItem(legacyKey)
+      }
+    } catch { /* Ignore invalid saved state. */ }
+    const items = (saved.items || []).map(({text,status,clarification,clarifyFrom,replaceDraft,unbound})=>
+      ({text,clarification,clarifyFrom,replaceDraft,unbound,status:status==='sending' || status==='unknown'?'unknown':'draft'}))
     outbox = {key,items,draft:saved.draft,running:false}
     textOutboxes.set(key,outbox)
   }
@@ -1090,7 +1131,7 @@ function bindTextOutbox(form, lead, thread) {
   if (outbox.draft && outbox.draft.binding!==binding) {
     const saved = outbox.draft
     const area = form.querySelector('textarea')
-    outbox.items.push({text:saved.text,status:'draft'})
+    outbox.items.push({...saved,status:'draft'})
     if (sessionStorage.getItem(saved.draft)===saved.text) sessionStorage.removeItem(saved.draft)
     if (form.dataset.draft===saved.draft && area.value===saved.text) area.value = ''
     outbox.draft = null
@@ -1128,7 +1169,19 @@ async function drainTextOutbox(outbox) {
       }
       if (!result.id) throw Error('未收到消息回执。')
       outbox.items.splice(outbox.items.indexOf(item),1)
-      render()
+      if (item.clarification) {
+        // Only a positive receipt from this tab can advance a locally
+        // queued correction. A simultaneous edit in another tab gets a 409.
+        for (const queued of outbox.items) {
+          if (queued.status==='queued' && queued.binding===item.binding && queued.clarification && queued.clarifyFrom===item.clarifyFrom) {
+            queued.clarifyFrom = queued.data.clarifyFrom = result.id
+          }
+        }
+        const draft = outbox.draft
+        if (draft?.binding===item.binding && draft.clarification && draft.clarifyFrom===item.clarifyFrom) draft.clarifyFrom=result.id
+        const form = render()
+        if (form?.dataset.binding===item.binding) leadUI.draft.accepted(form,item,result.id)
+      } else render()
       // HTTP acceptance and UI refresh are separate. A delayed refresh must
       // not turn a confirmed send into an automatic retry.
       void refresh().catch(()=>{})
@@ -2280,6 +2333,7 @@ document.addEventListener('keydown', e => {
 app.addEventListener('input', e => {
   if (!e.target.matches('.composer textarea')) return
   if (!e.isComposing && e.target.value === '@' && !e.target.form.dataset.thread &&
+      !e.target.form.matches('[data-clarifying],[data-listening]') &&
       !e.target.form.hasAttribute('data-setup-draft')) {
     e.target.value = ''
     mention()
@@ -2293,7 +2347,7 @@ app.addEventListener('submit', async e => {
     await submitCoordinatorSetup(form, e.submitter?.value || 'create')
     return
   }
-  if (!form.matches('.composer:not([data-setup-draft])')) return
+  if (!form.matches('.composer:not([data-setup-draft]):not([data-listening])')) return
   const area = form.querySelector('textarea')
   const {draft: key, coordinator, externalSession: sessionId, externalProvider: provider, thread: rightThread} = form.dataset
   const roleProof = form.dataset.roleVersion ? {roleVersion:Number(form.dataset.roleVersion)} : {}
@@ -2319,12 +2373,16 @@ app.addEventListener('submit', async e => {
   const value = area.value
   const outbox = textOutboxes.get(form.dataset.outbox)
   if (outbox) {
+    if (form.dataset.lead && !leadUI.draft.ready(form)) return
+    const protection = draftProtection(form)
     const destination = form.dataset.lead
-      ? {type:'send',version:Number(form.dataset.leadVersion)}
+      ? {type:'send',version:Number(form.dataset.leadVersion),...protection}
       : {type:'sendMemberChat',threadId:rightThread,sessionId}
     outbox.items.push({text:value,status:'queued',owner:project.coordinator?.id,conversation:form.dataset.lead,provider,
+      binding:form.dataset.binding,...protection,
       data:{...destination,projectId:savedProject,text:value,requestId:crypto.randomUUID()}})
     area.value = ''
+    if (protection.clarification) leadUI.draft.submitted(form,protection.clarification)
     updateComposer(area)
     showTextOutbox(form,outbox)
     area.focus({preventScroll:true})

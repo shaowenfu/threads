@@ -298,7 +298,8 @@ export function leadOrders(db:DatabaseSync,tx:Tx,guides:ReturnType<typeof projec
     return tx(()=>{
       const state=db.prepare(`SELECT t.origin FROM lead_turns t JOIN lead_settings s ON s.project_id=t.project_id
         AND t.conversation=s.conversation AND t.owner=s.owner WHERE t.id=? AND t.status='running' AND t.conversation=?
-        AND s.version=? AND NOT EXISTS(SELECT 1 FROM lead_work_pauses h WHERE h.conversation=t.conversation)`).get(turn,lead.conversation,lead.version)
+        AND s.version=? AND NOT EXISTS(SELECT 1 FROM lead_clarifications c WHERE c.turn_id=t.id)
+        AND NOT EXISTS(SELECT 1 FROM lead_work_pauses h WHERE h.conversation=t.conversation)`).get(turn,lead.conversation,lead.version)
       if(!state || (state.origin!=='user' && batch.some(c=>c.command.type!=='inspect'))) invalid()
       const pending=new Map<string,Assignment>()
       for(const {command:c} of batch) if(c.type==='dispatch') {

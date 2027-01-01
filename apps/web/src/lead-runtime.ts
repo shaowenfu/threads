@@ -171,7 +171,8 @@ export function createLeadRuntime(store:ReturnType<typeof openWorkbench>,cli:Ret
       return result
     }
     return data.transact(requestId,p,()=>{
-      if(p.type==='send') return data.enqueue(lead,readText(p.text,'消息',32000))
+      if(p.type==='send') return data.clarifications.send(lead,readText(p.text,'消息',32000),p)
+      if(p.type==='confirmClarification' || p.type==='dismissClarification') return data.clarifications.decide(lead,p)
       if(p.type==='checkDelivery') return data.checkDelivery(lead,p)
       if(p.type==='confirmBasis') return orders.confirmBasis(lead,p)
       if(p.type==='resume') {

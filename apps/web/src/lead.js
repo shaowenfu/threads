@@ -1,4 +1,5 @@
 import {openLeadSetup} from './lead-setup.js'
+export * as draft from './lead-draft.js'
 
 const desktopAgents={'codex-desktop':'Codex Desktop',antigravity:'Antigravity Desktop'}
 const agents={'claude-cli':'Claude Code','codex-cli':'Codex','agy-cli':'Antigravity',...desktopAgents}
@@ -98,8 +99,13 @@ export function projectRows(project) {
         ...(reply?{replyId:reply.id,threadId:member.id}:{})}
     })
     const showText=t.status==='completed' || t.status==='running' && t.partial
-    if(showText) changes.push({...base,id:'answer-'+t.id,kind:'reply',text:t.output||t.partial,createdAt:t.updated})
-    const data={hasEffects:t.hasEffects,status:t.status,stopping:t.stopping,origin:t.origin,error:t.error,current,orders:rows,events,proposals,
+    const discussion=t.clarification
+    const visible=discussion && current && c.clarification?.id===t.id
+    const detail=discussion?{clarification:discussion,visible,revision:visible?project.lead.version:null,
+      requestedVersion:visible?c.clarification.version:null}:undefined
+    if(showText) changes.push({...base,id:'answer-'+t.id,kind:'reply',text:t.output||t.partial,createdAt:t.updated,detail})
+    const data={discussion:discussion?.kind,canRetry:discussion?visible:!c.clarification || t.origin==='reports'||!!t.hasEffects,
+      hasEffects:t.hasEffects,status:t.status,stopping:t.stopping,origin:t.origin,error:t.error,current,orders:rows,events,proposals,
       model:t.model,provider:t.provider,guideVersion:t.guideVersion,traces:t.traces,retryOf:t.retryOf,retriedBy:t.retriedBy}
     changes.push({...base,id:'turn-'+t.id,kind:'coordination',text:'协调记录',createdAt:t.updated,detail:data})
   }
@@ -271,7 +277,7 @@ export function coordinationEntry(m,project) {
   const suggestions=t.orders.filter(r=>r.current && r.status==='suggested')
   const waiting=t.status==='queued',active=t.status==='running'
   const recap=t.origin==='user' && t.hasEffects
-  const label=t.events.some(e=>e.kind==='recovery')?'核对中断记录':t.events.some(e=>e.kind==='check')?'复核交付':
+  const label=t.discussion?(t.discussion==='reframe'?'找术语':'复述确认'):t.events.some(e=>e.kind==='recovery')?'核对中断记录':t.events.some(e=>e.kind==='check')?'复核交付':
     t.origin==='reports'?(t.retryOf?'重新汇总':'汇总成员回报'):t.retryOf?'重新提问':'Coordinator'
   const command=recap?'reconcileTurn':'retryTurn'
   const retryLabel=recap?'只读核对':t.origin==='reports'?'重新汇总':'重新提问'
@@ -283,7 +289,7 @@ export function coordinationEntry(m,project) {
     ${t.current && !waiting && project.coordination?.guide?.version>(t.guideVersion||0)?'<span class="lead-indicator">按旧版要求处理</span>':''}
     ${t.error?`<span class="lead-warning">${html(t.error.message)}</span>`:''}
     ${t.retriedBy?'<span>已安排'+retryLabel+'</span>':''}
-    ${t.current && !t.retriedBy && ['failed','cancelled','unknown'].includes(t.status)?control(command,retryLabel,m.turnId):''}
+    ${t.current && t.canRetry && !t.retriedBy && ['failed','cancelled','unknown'].includes(t.status)?control(command,retryLabel,m.turnId):''}
     ${t.events.length?`<span>依据</span> ${t.events.map(e=>evidence(project,e)).join('')}`:''}
     ${trace(t)}
     </div>

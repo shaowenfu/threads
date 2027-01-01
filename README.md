@@ -67,6 +67,17 @@ If login fails, check the named step. A time error calls for synchronizing the d
 
 The built-in path runs independently of CC Switch and Codex Desktop. Codex members still require a local App Server. The subscription adapter uses the [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) personal local flow. Catalog access and inference are separate. Provider eligibility, limits and charges vary. MITNC distribution eligibility is unconfirmed. There is no Desktop credential import or automatic account fallback.
 
+### Clarify before execution
+
+In the built-in Coordinator, choose **复述确认** or **找术语** in the composer, or start a message with either command.
+
+- `/in-your-own-words` asks the model to restate the objective, problem, scope and open questions. Follow-ups append to the draft. Use **替换全文** to rewrite it. Select **确认并继续**, review or edit the final request, then choose **确认并发送** to submit it under the project's normal permissions.
+- `/reframe` lists 8 to 12 related concepts, their meanings and differences. Select one or more and choose **带入复述** to put them in the editable composer. Send when ready.
+
+A discussion uses the selected model with only the draft and explicit corrections. All tools and dispatch are disabled for these turns. Previously started work continues. Drafts are limited to 32,000 characters. **结束讨论** keeps the record. Only the latest accumulated draft is submitted when it replaces an earlier queued draft. Requests already sent upstream cannot be recalled. Ask for a new restatement after changing the guide or model settings. Finish the discussion before switching accounts or handing control back to the original coordinator.
+
+The microphone offers on-device Chinese dictation when the browser confirms support for a local `zh-CN` pack. Downloads require a separate click. Start again once installed. Only finalized text goes into the draft for editing and manual submission. Canceling, switching projects or changing bindings discards the current recording. Threads never receives the audio or falls back to a remote recognition service. The current [ChatGPT sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) does not include transcription. Support varies by browser and operating system.
+
 ### Talk to a member
 
 Open a CLI member in the right pane to chat with its original session. A busy member can queue up to 12 text messages. You can withdraw one before it starts. The member keeps its working copy and reads model and effort settings when it starts each turn. Direct chat can change that copy. Its replies stay in the member timeline and do not replace earlier task evidence or submit a patch for review. An unconfirmed stop or interrupted run requires a check before the queue can continue.

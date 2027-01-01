@@ -1,4 +1,5 @@
 import type {DatabaseSync} from 'node:sqlite'
+import {installClarifications} from './lead-clarifications.ts'
 import {installWork} from './lead-work.ts'
 import {installGuides} from './lead-guides.ts'
 
@@ -159,6 +160,7 @@ export function installLead(db:DatabaseSync) {
       WHERE m.id=NEW.message_id;
     END;
   `)
+  installClarifications(db)
   installGuides(db)
   installWork(db)
 }
